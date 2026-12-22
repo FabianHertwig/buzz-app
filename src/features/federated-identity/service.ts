@@ -508,7 +508,10 @@ class CommunitySession implements FederatedIdentity {
       this.listeners.delete(listener);
     };
   };
-  private async operation(command: string, args?: { revision?: string }) {
+  private async operation(
+    command: string,
+    args?: { revision?: string; forceLogin?: boolean },
+  ) {
     if (!nativeIdentityEnabled())
       throw new Error("Federated identity requires Buzz desktop");
     const epoch = this.epoch;
@@ -523,8 +526,13 @@ class CommunitySession implements FederatedIdentity {
       throw typeof error === "string" ? new Error(error) : error;
     }
   }
-  signIn() {
-    return this.operation("federated_identity_sign_in");
+  /** `forceLogin` renews: native keeps the current session until a new one
+   * is installed. A community's server has no sign-up or identity action. */
+  signIn(options?: SignInOptions) {
+    return this.operation(
+      "federated_identity_sign_in",
+      options?.forceLogin ? { forceLogin: true } : undefined,
+    );
   }
   signOut(options?: { revision?: string }) {
     return this.operation("federated_identity_sign_out", options);

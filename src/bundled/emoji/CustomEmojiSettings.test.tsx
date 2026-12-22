@@ -512,12 +512,15 @@ it("lists a large community a page at a time, preserves focus on the last page, 
     "IntersectionObserver",
     class {
       constructor(
-        callback: (entries: Array<{ isIntersecting: boolean }>) => void,
-      ) {
+        private callback: (entries: Array<{ isIntersecting: boolean }>) => void,
+      ) {}
+      observe(target: Element) {
+        // Emoji waiting to load are watched too.
+        if (target.hasAttribute("data-copy-emoji")) return;
         observers += 1;
-        onIntersect = callback;
+        onIntersect = this.callback;
       }
-      observe() {}
+      unobserve() {}
       disconnect() {}
     },
   );

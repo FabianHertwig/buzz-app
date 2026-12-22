@@ -119,6 +119,7 @@ export type {
   SidebarRowContribution,
   SidebarRowMenuGroup,
   SidebarRowMenuItem,
+  SidebarRowSection,
   SidebarRows,
 } from "../features/channel-navigation/sidebar-rows-service";
 export type {
@@ -219,11 +220,15 @@ export type {
   LinkRenderer,
   GutterMark,
   MessageRenderer,
+  MinimizationPolicy,
+  MinimizedMessageContext,
+  MinimizedMessagePresentation,
   MessageAction,
   IdentityMark,
   ConversationKind,
   ThreadBroadcastPolicy,
   ComposerDefault,
+  ComposerRecipientSet,
   DetailsPolicy,
   DetailsPolicyContext,
   OutgoingMessage,

@@ -112,6 +112,45 @@ test("emoji chosen in the picker or suggestions rise in both, after reload too",
   expect(errors.unexplained()).toEqual([]);
 });
 
+test("reopening retries a failed image in Frequently used", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "buzz.emoji-usage.v1",
+      JSON.stringify({ "buzz-custom/a/party-parrot-wave": 3 }),
+    );
+  });
+  let offline = true;
+  await page.route("**/emoji-media/**", (route) =>
+    route.fulfill({
+      headers: { "Cache-Control": "no-store" },
+      contentType: "image/svg+xml",
+      body:
+        offline && route.request().url().endsWith("wave.png")
+          ? ""
+          : '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"/>',
+    }),
+  );
+  await page.goto("/tests/fixtures/emoji.html");
+  const button = page.getByRole("button", {
+    name: "Emoji and GIFS",
+    exact: true,
+  });
+  const wave = page.locator(
+    'em-emoji-picker .category[data-id="frequent"] img[src*="wave.png"]',
+  );
+  await button.click();
+  await expect(wave).toHaveJSProperty("complete", true);
+  await expect(wave).toHaveJSProperty("naturalWidth", 0);
+
+  await page.keyboard.press("Escape");
+  await expect(wave).toHaveCount(0);
+  offline = false;
+  await button.click();
+  await expect(wave).toHaveJSProperty("naturalWidth", 22);
+});
+
 test("choices in two windows of one profile keep each other", async ({
   page,
   context,

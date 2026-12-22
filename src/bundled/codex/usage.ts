@@ -46,7 +46,12 @@ const PAGE_BYTES = 4 << 20;
 const SETTLE_MS = 2_000;
 
 /** A thread's usage as a read left it, and the update times it was read at. */
-type Read = Readonly<{ stamp: string; session?: SessionUsage | undefined }>;
+type Read = Readonly<{
+  stamp: string;
+  session?: SessionUsage | undefined;
+  /** Loaded from the usage cache rather than read from disk in this run. */
+  cached?: true | undefined;
+}>;
 /** Per host and agent, by thread id; a plugin that reloads starts over. */
 const cache = new WeakMap<Spawn, Map<string, Map<string, Read>>>();
 const reader = limited(READERS);
@@ -184,12 +189,16 @@ function readOn(from: Rollout, file: string, pubkey: string): Rollout {
       at,
       model: model || "codex",
       tokens: {
-        // The uncached input is known only with both cache counts.
+        // The uncached input is known only with both cache counts; keep the
+        // prompt total when either is absent so models that do not price the
+        // missing count still price every prompt token.
         ...(prompt !== undefined &&
         cacheRead !== undefined &&
         cacheWrite !== undefined
           ? { input: Math.max(0, prompt - cacheRead - cacheWrite) }
-          : {}),
+          : prompt !== undefined
+            ? { prompt }
+            : {}),
         ...(output !== undefined ? { output } : {}),
         ...(cacheRead !== undefined ? { cacheRead } : {}),
         ...(cacheWrite !== undefined ? { cacheWrite } : {}),
@@ -644,9 +653,16 @@ export async function readUsage(
         ...((await host.usage?.load<Read["session"]>(HARNESS, prefix)) ?? []),
       ].map(([key, { stamp, value }]) => [
         key.slice(prefix.length),
-        { stamp, session: value },
+        { stamp, session: value, cached: true as const },
       ]),
     );
+  const missingPrompt = (session: SessionUsage | undefined) =>
+    session?.observations.some(
+      ({ tokens }) =>
+        tokens.input === undefined &&
+        tokens.prompt === undefined &&
+        (tokens.cacheRead === undefined || tokens.cacheWrite === undefined),
+    ) ?? false;
   const reads = new Map<string, Read>();
   const startedAt = Date.now();
   const found: SessionUsage[] = [];
@@ -658,20 +674,43 @@ export async function readUsage(
         threads.map(({ id, path, updatedAt }) => [id, path, updatedAt]),
       );
       let read = earlier.get(next.thread.id);
-      if (read?.stamp !== stamp) {
+      const staleCached =
+        read?.stamp === stamp && !!read.cached && missingPrompt(read.session);
+      let refreshed = false;
+      if (read?.stamp !== stamp || staleCached) {
         const file = await rollout(next.thread);
-        if (file === undefined) continue;
-        const subagents = await Promise.all(next.subagents.map(rollout));
-        const session = await revised(
-          file,
-          agent.key,
-          [next.thread.id, ...subagents],
-          async () => {
-            const usage = threadUsage(next.thread.id, file, subagents, agent);
-            return usage && withRevision(usage);
-          },
-        );
-        read = { stamp, session };
+        if (file === undefined) {
+          if (!staleCached || !read) continue;
+          read = { stamp: read.stamp, session: read.session };
+        } else {
+          const subagents = await Promise.all(next.subagents.map(rollout));
+          const session = await revised(
+            file,
+            agent.key,
+            [next.thread.id, ...subagents],
+            async () => {
+              const usage = threadUsage(next.thread.id, file, subagents, agent);
+              return usage && withRevision(usage);
+            },
+          );
+          if (
+            staleCached &&
+            read?.session &&
+            (!session?.observations.length || session.gaps.length)
+          ) {
+            read = {
+              stamp: read.stamp,
+              session: session?.gaps.length
+                ? { ...read.session, gaps: session.gaps }
+                : read.session,
+            };
+          } else {
+            const unchanged =
+              staleCached && session?.revision === read?.session?.revision;
+            read = { stamp, session };
+            refreshed = !unchanged;
+          }
+        }
       }
       signal.throwIfAborted();
       // A thread updated within the last moments is read again next time.
@@ -680,7 +719,7 @@ export async function readUsage(
           ({ updatedAt }) => updatedAt * 1000 < startedAt - SETTLE_MS,
         )
       ) {
-        if (read !== earlier.get(next.thread.id))
+        if (refreshed)
           host.usage?.save(
             HARNESS,
             prefix + next.thread.id,

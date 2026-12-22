@@ -22,16 +22,16 @@ it("keeps title presentation local to the viewer, community and channel", () => 
     useThreadTitlePresentation("other-community:viewer", "one"),
     useThreadTitlePresentation("community:viewer", "two"),
   ]);
-  expect(first.result.current).toBe("rows");
-  act(() => {
-    setThreadTitlePresentation("community:viewer", "one", "gutter");
-  });
   expect(first.result.current).toBe("gutter");
-  expect(peer.result.current).toBe("gutter");
-  expect(elsewhere.result.current).toEqual(["rows", "rows", "rows"]);
+  act(() => {
+    setThreadTitlePresentation("community:viewer", "one", "rows");
+  });
+  expect(first.result.current).toBe("rows");
+  expect(peer.result.current).toBe("rows");
+  expect(elsewhere.result.current).toEqual(["gutter", "gutter", "gutter"]);
   first.unmount();
   const reopened = renderHook(() =>
     useThreadTitlePresentation("community:viewer", "one"),
   );
-  expect(reopened.result.current).toBe("gutter");
+  expect(reopened.result.current).toBe("rows");
 });

@@ -212,6 +212,9 @@ if that desktop app is up and running.
     **Delete on the web**.
     Builderlab's **Connections** lists the apps your agents use for you, tells
     you when one expires and reconnects it in your browser.
+- **Profiles**: Hover over a chat avatar to see the person’s status and
+  shared local time. Click the portrait to open their profile. In **About**,
+  click a verified username to copy it. Use **Copy npub** to copy the full public key.
 - **Time zone**: **Settings → Profile** shows your local time on your profile
   in a time zone you choose. When this computer is in another time zone,
   Buzz updates the zone in the community you have open and tells you.
@@ -282,12 +285,25 @@ if that desktop app is up and running.
   can be added in place the same way, but people can't. An agent you add sees
   the DM's full history. A DM adds no people, and neither does a Solo chat:
   someone outside it is named but not notified, and the composer says so.
+  To name someone without notifying them, type **@.** and pick them, as in
+  `@.Ada`. The message shows their name but doesn't notify them, unless you
+  also mention them normally. In a one-to-one DM, the other person gets every
+  message anyway, so the picker doesn't offer them.
   A dashed outline means the person won't be notified, in the draft and in
   the sent message.
-  Mentioning a team mentions each member. Pasted `@handles` become mention chips
+  Mentioning a team adds one tag with the team's name and notifies each member.
+  The message itself names each member, so copying it, editing it or reading it on
+  a phone shows their names, and those names count toward its length.
+  Inside code, a team's name is plain text and notifies no one.
+  Hover the tag to see which agents it tagged, and any it didn't notify; that list
+  stays as it was when the message was sent, and everyone who can read the message
+  can see it. A copied team tag pastes as one tag only while it matches one of your
+  teams; otherwise each agent it can tag gets their own. Pasted `@handles` become mention chips
   when they exactly match one member's name or verified username. Unknown or
   ambiguous handles, code, links and quotes stay literal. Sending waits for pending
   handles; if one cannot be resolved, that send keeps the draft for you to check.
+  Pasted `@.handles` work the same way but name the person without notifying
+  them, and a copied name that wasn't notified pastes back as `@.Name`.
   Copies from other apps that contain handles inside code, quotes or links may
   keep all handles literal. Use Paste as plain text to keep all pasted handles literal.
 - **Pasted tables.** A table of up to 1,000 cells copied on its own from a web
@@ -317,33 +333,43 @@ if that desktop app is up and running.
   Previews that support drafts appear above the message box once you pause
   typing, in one row with the draft's attachments, links first; their × sends
   the link as `<…>`.
+- **Reading long threads.** By default, ↑ in an empty reply box selects the
+  newest message. If it's collapsed or too far away to be shown, ↑ selects
+  the last visible message that isn't covered by a card.
+  Use ↓ to return to the latest reply and follow new replies as they arrive.
+  To find text across a long thread, use conversation search (⌘F or Ctrl+F).
+  **Find on screen** and text selection cover only the part currently rendered.
 - **Thread replies.** Select **Also send to channel** beside Send when writing a
   direct reply to show it in the channel as well as in the thread.
-- **Thread titles and agent relays.** In a channel or conversation **…**
-  menu, choose **Compact rows** (the default) or **Gutter marks** for
-  title-only thread roots and verified agent relays (including first-level
-  thread replies). This choice is local to your device and channel. In **Gutter
-  marks**, adjacent titles and relays share one mark with a combined count.
-  Hover a mark to preview its rows; click a title preview to open its thread or
-  a relay preview to expand that message inline, or press Escape to dismiss the
-  card. Membership changes between marks share one notice beside the marks.
-  Click a mark to see its rows and notices in order with relay bodies
-  collapsed, then click a relay row to expand or fold it in place, or a title
-  row to open its thread. Click the mark again or press Escape to close the
-  rows. Command- or Control-click a single title mark to open its thread, or a
-  single relay mark to expand its message inline.
-  With **Gutter marks**, newly arriving messages briefly pop out beside their
+- **Minimized messages.** In a channel or conversation **…**
+  menu, choose **Gutter marks** (the default) or **Compact rows** for
+  thread titles, verified agent relays and supported plugin cards, including
+  relays and cards in first-level thread replies. This choice is local to your
+  device and channel.
+  Click a thread title in a row or preview to open its thread. In Solo, a
+  title without replies expands in place so you can see attachments and
+  respond. Titles with replies still open their threads. Click a relay or
+  plugin card to expand it in place. Click the row again to fold it.
+  A plugin can open its own view instead or keep a message full size just
+  for you until you respond.
+  With **Gutter marks**, adjacent minimized messages share a mark with a
+  combined count. Hover to preview the rows or click the mark to see them
+  in order with any membership notices. Press Escape to dismiss the preview
+  or close the rows. Click the mark again to close the rows. Command- or
+  Control-click a single-message mark to open that message directly.
+  Newly arriving messages briefly pop out beside their
   mark (in full when short, or as a two-line preview when longer or with
   attachments) before tucking back into the mark. Hover or focus the card or
   mark to pause dismissal silently, click an item to open it, click the mark to
   show its rows inline, or press Escape to dismiss it. Previews appear while
   Buzz is visible, even when another window has focus. Arrivals settle straight
   into their mark when you scroll up, hide the conversation, or load history.
-  Messages with screenshots or files can also be shown as compact rows; open
-  the thread to view the message and its attachments.
-  Ask an agent, in a request or a standing instruction, to post a message as
-  a compact row and it can send a one-line title this way, or make one of its
-  messages compact or full again. Agents don't do this on their own.
+  Thread titles, including those posted by agents or containing screenshots
+  or files, appear as gutter marks or compact rows according to your choice.
+  Open the thread or expand the message to see its attachments.
+  You can ask an agent to post a one-line thread title or switch one of its
+  own messages between a title and a full message. Agents do this only if
+  you explicitly ask in a request or standing instruction.
 - **Message links** open the message in Channels by default. An enabled plugin
   can open a message it recognizes in its own page after Buzz checks access.
   A plugin that asks for them can also open a thread you open from a
@@ -379,8 +405,15 @@ if that desktop app is up and running.
   emoji when you press Space or Enter. ⌘Z brings back what you typed.
   Emoticons in code and links stay as typed. Turn this off in
   **Settings → Appearance → Convert emoticons to emoji**.
+  In a new message, ⌘A (Ctrl+A) leaves out the agents tagged at its start, so
+  you can clear the text without tagging them again. Backspace then removes
+  them one at a time.
   Clicking the empty space around the message box or its toolbar puts you back
   in it so you can keep typing; ⌘L (Ctrl+L) does the same from anywhere.
+  A plugin may preselect recipients while the message box is untouched, using
+  a selected contact or the agents you tagged in your latest message. It may
+  also leave recipients empty. Typing, clearing or choosing recipients keeps
+  your choice; an agent-only chat still needs an agent before it can send.
 - **Schedule send.** Where the community supports it, the clock button beside
   the formatting button posts the message later, even if your devices are off
   then. It suggests in an hour, this time tomorrow or this time next week, or
@@ -416,8 +449,11 @@ if that desktop app is up and running.
   A message with several images has **Download all images** in its **More
   message actions (⋯)** menu, which saves each one to Downloads.
 - **Chats** are **Ongoing** or **Temporary**, which archive after a while
-  without messages. The model picker beside Send changes the model for that
-  chat. Sharing a chat with a channel shares its whole history.
+  without messages. A temporary chat's header always shows a clock after its
+  name; hover it to see the time left, rounded down to whole days, hours or
+  minutes. A clock also appears beside it in the sidebar when it's within
+  three days of archiving. The model picker beside Send changes the model for
+  that chat. Sharing a chat with a channel shares its whole history.
   If Buzz chooses an automatic title while you’re renaming the chat in the
   same session, you can still save the name you typed.
 - **Link a PR to a chat.** With the GitHub plugin on, open a PR message's
@@ -457,7 +493,8 @@ if that desktop app is up and running.
   Open **Chat settings and draft location** to read the full path.
 - **Activity** collects your mentions, DMs, chat replies and reactions.
   Each conversation shows its latest message and who sent its other unread
-  messages.
+  messages. Right-click one to mark it read or unread, or to follow or
+  unfollow its thread.
   **Mute** on a conversation silences everything but mentions.
 - **Message alerts.** Clicking a mention, DM, thread reply or Solo chat alert
   opens the message with the cursor in its composer, or in the thread's reply
@@ -558,6 +595,21 @@ if that desktop app is up and running.
   (switching back restores them).
   If settings change elsewhere while you’re reviewing a switch, choose
   **Reload settings**, then pick the harness again to review the updated preview.
+- **Animated picture**: a built-in animated avatar, or one you add: in an
+  agent's avatar picker choose **Upload image** and pick an animated GIF, WebP
+  or PNG. It plays once, for a few seconds, then fades back to its still: when
+  the agent's details page or Attention opens, when its profile preview opens
+  from a conversation, and in the picker's preview. After that, point at the
+  avatar in details, Attention or the profile preview to play it again. An
+  agent's card plays while you point at it or tab to it. Shared agents play the
+  same way. Avatars beside messages stay still. It keeps its transparent
+  background, and the still stays visible while an animation loads or if it
+  can't load. An uploaded animation can be up to 512 × 512 pixels, 3.5 MB and
+  64 frames at full size (smaller ones can have up to 300 frames); a larger
+  WebP or PNG, or a GIF up to 10 MB, can be used as a still picture. GIF and
+  WebP avatars saved earlier play too, without uploading them again. Turning
+  off **Settings → Appearance → Animate avatars** keeps every avatar still, and
+  so does Reduce motion.
 - **Settings → Agent details → Environment variables** sets variables one local
   Claude Code, Codex, Goose, Pi or approved external agent plugin starts with,
   such as API keys. They're kept in the OS credential store on this computer,
@@ -584,6 +636,12 @@ if that desktop app is up and running.
   list, while switching to, from, or between external harness plugins keeps the
   list saved for its previous harness without sharing it until you explicitly
   share or clear it here.
+- **Delete** on a local agent takes it out of its channels before deleting it.
+  Where it's a channel's only owner and you're a member or admin there, you
+  become the owner first. If someone else owns the channel too, it just leaves.
+  If you're a guest or not in a channel only it owns, or the change is refused,
+  Delete names the channel and keeps the agent, stopped, so you can try again.
+  Removing it from one community works the same way there.
 - **Delete** on a hosted agent archives it, then asks its provider to remove
   it. If the provider can't (for example, it's signed in elsewhere) or an
   unfinished setup's provider isn't installed, Delete shows the provider's
@@ -848,6 +906,12 @@ update at any time.
 
 Launching Buzz with `BUZZ_AUTOMATIC_PLUGIN_UPDATES` set to plugin ids lets those Git plugins update with no review when the update is the tip of the named branch they were installed from, keeps their host access and publisher, and passes the usual checks; see [plugins](plugins.md#updates-without-review).
 
+On supporting builds, an enabled plugin can choose a bundled sound for existing
+notifications. It cannot enable extra alerts or override Mute, disabled categories,
+the master notifications/Sound switches or a category set to Silent. Plugins own
+any sound-choice controls and personal storage; global Notifications settings stay
+unchanged.
+
 A plugin runs with the same reach as Buzz itself, with no sandbox. Install
 one only if you trust its author with your account and your computer. An optional
 [plugin trust file](plugin-trust.md) restricts external plugins to trusted
@@ -949,6 +1013,10 @@ this PR." The agent's **Attention** tab lists what it's following, and you can
 pause or delete each item there. Every wake-up costs model tokens. Agents see
 how often each watch woke them in the last 7 days, and, while **Usage** is on,
 the cost of the turns it ran on its own.
+An agent watching a pull request hears about a failed check without waiting for
+the others to finish. Plugins can name checks that wait on a person, such as an
+approval gate. When only those are left, the agent hears whether CI passed and
+what it still waits on, and the pull request isn't called ready to merge yet.
 Ask the agent to check `interest_show`, `watch_show` or `watch_list` for recent
 Attention activity on this device. The tools keep up to seven days of metadata
 about fires, turn handoffs, completions and removals, including who removed an
@@ -1009,6 +1077,14 @@ or isn't sure, the item shows **No label** and appears only under **All**, as
 does an item filed under a label this version doesn't offer; change its label
 from the chip on its row. Saved items are stored encrypted on your relay so only
 you can read them, and sync across your devices.
+
+Under **Completed**, **⋯ → Delete** on a row deletes that item, and **Delete
+all** in the list's heading deletes every one. Each shows **Undo** for 15
+seconds before anything is sent to your relay. Closing that notice sends the
+delete right away; quitting Buzz before then deletes nothing. Once sent, a
+delete is permanent, and your other devices stop showing the item. If one
+fails, its item comes back with **Try again**. Only done and dismissed items
+can be deleted.
 
 ## Smart routing
 
@@ -1072,7 +1148,9 @@ computer running Buzz, then select **Retry upload**.
 
 ### An agent ignores a mention
 
-1. **Is it yours?** It won't do work for anyone but its owner.
+1. **Is it yours?** It won't do work for anyone but its owner. The badge after
+   its name reads **Your agent** or **<Name>’s agent**, and the member list,
+   mention menu and its profile say the same.
 2. **Was it notified?** Mention it from the **@** picker. It must be a member
    of the conversation.
 3. **Is it running?** A local agent needs its owner's desktop app open. A grey
@@ -1112,6 +1190,9 @@ computer running Buzz, then select **Retry upload**.
   in a conversation that is still loading and on Messages with nothing
   selected, when those can't load. Buzz keeps retrying on its own, and saved
   conversations stay readable meanwhile.
+- **Hidden conversations could not be refreshed**: the community refused to
+  say which conversations you hid. The last list stays in use; choose
+  **Retry** in the line above the message box to ask again.
 - **Refused by a community**: the notice says what to do, such as sign in,
   switch accounts, or ask an admin for access.
 - **Asked to sign in again after a wake or a short outage**: if Buzz couldn't

@@ -1,5 +1,6 @@
 import type { SidebarContextProps } from "../../features/sidebar/contracts";
-import { useSyncExternalStore } from "react";
+import { symbols } from "@deepseek-ai/cordis";
+import { useRef, useSyncExternalStore } from "react";
 import { MessagesSidebar } from "./MessagesSidebar";
 import { SeenContext, ToursContext, sidebarTourKey } from "./seen-context";
 import { soloSidebarSource } from "./SoloSidebarSource";
@@ -43,6 +44,19 @@ export const inject = [
   "communityReader",
   "adminAccess",
 ];
+// Each `reflect.get` wraps the service in a new proxy. Keep the first one while
+// the service underneath is the same, or every card reading it redraws.
+function useSteadyService<T>(service: T): T {
+  const kept = useRef(service);
+  if (kept.current !== service && unwrap(kept.current) !== unwrap(service))
+    kept.current = service;
+  return kept.current;
+}
+const unwrap = (value: unknown): unknown =>
+  value && typeof value === "object"
+    ? ((value as { [symbols.original]?: unknown })[symbols.original] ?? value)
+    : value;
+
 export const apply: PluginModule["apply"] = (ctx) => {
   // News for people who used the earlier sidebar; someone new starts tidy.
   ctx.reflect.get("tours")?.declare({ key: sidebarTourKey, kind: "whats-new" });
@@ -56,9 +70,11 @@ export const apply: PluginModule["apply"] = (ctx) => {
         ctx.communityReader.subscribe,
         ctx.communityReader.snapshot,
       );
+      const seen = useSteadyService(ctx.reflect.get("seen"));
+      const tours = useSteadyService(ctx.reflect.get("tours"));
       return (
-        <SeenContext.Provider value={ctx.reflect.get("seen")}>
-          <ToursContext.Provider value={ctx.reflect.get("tours")}>
+        <SeenContext.Provider value={seen}>
+          <ToursContext.Provider value={tours}>
             <MessagesSidebar
               {...props}
               relay={ctx.relay}
@@ -122,6 +138,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
         replyHold: true,
         heldThreadReads: true,
         composerDefault: true,
+        composerRecipientSets: true,
         openMessage: true,
       },
     },

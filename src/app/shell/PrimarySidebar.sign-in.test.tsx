@@ -122,7 +122,6 @@ it.each([
   "invalid-response",
   "sign-in-again",
   "invalid-dpop-proof",
-  "fresh-authentication-required",
 ])(
   "explains a %s issuer refusal and offers Try again, not sign-in",
   async (refusal) => {
@@ -140,6 +139,22 @@ it.each([
     await tryAgainReconnects(h);
   },
 );
+
+it("asks for a recent sign-in on fresh-authentication-required, with no Try again", async () => {
+  const h = await refusedLive("fresh-authentication-required");
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "builderlab.example needs you to sign in again to continue.",
+  );
+  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
+  expect(h.identity.service.signIn).not.toHaveBeenCalled();
+  await userEvent
+    .setup()
+    .click(
+      screen.getByRole("button", { name: "Sign in with builderlab.example" }),
+    );
+  expect(h.identity.service.signIn).toHaveBeenCalledOnce();
+  await waitFor(() => expect(h.connects()).toBe(2));
+});
 
 it("offers no Try again for a live refusal that sign-in fixes", async () => {
   await refusedLive("Federated sign-in is required");

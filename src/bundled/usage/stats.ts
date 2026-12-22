@@ -257,22 +257,38 @@ export function stats(
           spentThatDay.add(spent?.usd, spent?.partial);
           day.set(harness, spentThatDay);
         }
-        for (const kind of KINDS) {
-          tokens.add(observation.tokens[kind]);
-          count += observation.tokens[kind] ?? 0;
+        const {
+          input,
+          prompt: recordedPrompt,
+          output: recordedOutput,
+          cacheRead,
+          cacheWrite,
+        } = observation.tokens;
+        const promptTokens =
+          input !== undefined &&
+          cacheRead !== undefined &&
+          cacheWrite !== undefined
+            ? input + cacheRead + cacheWrite
+            : recordedPrompt !== undefined
+              ? Math.max(recordedPrompt, (cacheRead ?? 0) + (cacheWrite ?? 0))
+              : undefined;
+        if (promptTokens !== undefined) {
+          tokens.add(promptTokens);
+          tokens.add(recordedOutput);
+          count += promptTokens + (recordedOutput ?? 0);
+        } else {
+          for (const kind of KINDS) {
+            tokens.add(observation.tokens[kind]);
+            count += observation.tokens[kind] ?? 0;
+          }
         }
-        output.add(observation.tokens.output);
-        const { input, cacheRead, cacheWrite } = observation.tokens;
-        if (
-          input === undefined ||
-          cacheRead === undefined ||
-          cacheWrite === undefined
-        ) {
+        output.add(recordedOutput);
+        if (promptTokens === undefined || cacheRead === undefined) {
           read.add(undefined);
           continue;
         }
         read.add(cacheRead);
-        prompt.add(input + cacheRead + cacheWrite);
+        prompt.add(promptTokens);
       }
       // Or in the period before, when the session began then.
       if (gap && session.startedAt < start && session.lastAt >= previous)

@@ -95,6 +95,15 @@ export type PullDetails = Readonly<{
   signedIn: boolean;
 }>;
 
+/** The names of a head's checks, without the runs newer ones replaced. */
+export type LatestChecks = Readonly<{
+  failed: readonly string[];
+  /** Those done and those not, absent when it has more checks than one read
+   * lists. */
+  finished?: readonly string[] | undefined;
+  pending?: readonly string[] | undefined;
+}>;
+
 export type PullState = Readonly<{
   /** An issue is only open or closed. */
   state: "open" | "draft" | "merged" | "closed";
@@ -118,7 +127,8 @@ export type PullState = Readonly<{
   /** Whether a check on the head is still running or expected, even where
    * one that failed already makes the combined checks a failure. */
   running?: boolean | undefined;
-  /** The names of the head's checks that failed. */
+  /** The names of the head's checks that failed, in an older run too, as
+   * `checks` counts them. */
   failed?: readonly string[] | undefined;
   /** At `feedback`, with `gh`: the signed-in account, which agents use too,
    * every feedback id listed, newest reviews and comments, and the text of
@@ -140,6 +150,7 @@ export type PullState = Readonly<{
         /** Unresolved review threads; absent when more threads were open
          * than one read lists. */
         unresolved?: number | undefined;
+        checks: LatestChecks;
       }>
     | undefined;
   /** At `details`. */
@@ -270,6 +281,18 @@ export type PullStates = Readonly<{
 type Rollup = "SUCCESS" | "FAILURE" | "ERROR" | "PENDING" | "EXPECTED";
 type Node = Record<string, unknown>;
 type Ids = { nodes?: ({ id?: string } | null)[] };
+type WorkflowRun = {
+  databaseId?: number;
+  event?: string;
+  workflow?: { databaseId?: number };
+};
+type StatusRollup =
+  | {
+      state?: Rollup;
+      contexts?: { totalCount?: number; nodes?: (Node | null)[] };
+    }
+  | null
+  | undefined;
 type StateData = {
   state: "OPEN" | "CLOSED" | "MERGED";
   title?: string;
@@ -284,10 +307,7 @@ type StateData = {
   commits?: {
     nodes?: ({
       commit?: {
-        statusCheckRollup?: {
-          state?: Rollup;
-          contexts?: { totalCount?: number; nodes?: (Node | null)[] };
-        } | null;
+        statusCheckRollup?: StatusRollup;
       };
     } | null)[];
   };
@@ -346,7 +366,9 @@ const ISSUE = "state stateReason title";
 const FEEDBACK = `reviews(last:50,states:[APPROVED,CHANGES_REQUESTED,COMMENTED,DISMISSED]){nodes{id comments(first:100){nodes{id}}}}
 comments(last:50){nodes{id}}
 reviewDecision isInMergeQueue autoMergeRequest{mergeMethod}
-reviewThreads(last:100){totalCount nodes{isResolved}}`;
+reviewThreads(last:100){totalCount nodes{isResolved}}
+commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){nodes{
+... on CheckRun{checkSuite{workflowRun{databaseId event workflow{databaseId}}}}}}}}}}`;
 const TEXT = `query($ids:[ID!]!){nodes(ids:$ids){__typename id
 ... on PullRequestReview{author{__typename login} state body url}
 ... on IssueComment{author{__typename login} body url}
@@ -415,26 +437,106 @@ function reviewOf(pull: StateData): PullState["review"] {
     : undefined;
 }
 
+/** A check run or commit status on a head. */
+const checkOf = (node: Node) =>
+  node.__typename === "StatusContext"
+    ? {
+        name: str(node.context),
+        done: !["PENDING", "EXPECTED"].includes(str(node.state)),
+        failed: FAILED.has(str(node.state)),
+      }
+    : {
+        name: str(node.name),
+        done: node.status === "COMPLETED",
+        failed: FAILED.has(str(node.conclusion)),
+      };
+
+type Check = ReturnType<typeof checkOf>;
+
+/** Every check `rollup` lists. */
+const contextsIn = (rollup: StatusRollup) =>
+  (rollup?.contexts?.nodes ?? []).filter(
+    (node): node is Node => !!node && typeof node === "object",
+  );
+
+const named = (checks: readonly Check[]) =>
+  checks.map((check) => check.name || "unnamed check");
+
+/** Whether all of `rollup`'s checks are listed, not only its first page. */
+const isComplete = (rollup: StatusRollup) =>
+  rollup?.contexts?.totalCount === contextsIn(rollup).length;
+
+/** How far the checks in `rollup` are, and which failed. */
+function checksIn(rollup: StatusRollup) {
+  const checks = contextsIn(rollup).map(checkOf);
+  const running = checks.some((check) => !check.done);
+  const waits = ["PENDING", "EXPECTED"].includes(str(rollup?.state));
+  return {
+    settled: checks.length > 0 && !running && isComplete(rollup) && !waits,
+    running: running || waits,
+    failed: named(checks.filter((check) => check.failed)),
+  };
+}
+
+/** The workflow run a check is from, and what is the same check in another
+ * run; undefined for a commit status or another app's check. */
+function runOf(node: Node) {
+  const suite = node.checkSuite as
+    | { workflowRun?: WorkflowRun | null }
+    | null
+    | undefined;
+  const run = suite?.workflowRun;
+  return run?.databaseId
+    ? {
+        id: run.databaseId,
+        check: JSON.stringify([
+          run.workflow?.databaseId,
+          run.event,
+          str(node.name),
+        ]),
+      }
+    : undefined;
+}
+
+/** `contexts` without what a newer run of the same check replaced: GitHub
+ * keeps listing an older run's failed or cancelled check. A run that skipped
+ * the check replaces nothing, and one run can list a name twice.
+ *
+ * The newest run is not always the one that counts: an older run can be rerun
+ * after it, and another pull request on the same commit has runs of its own.
+ * A failure in the older one is then missed. */
+function latestOf(contexts: readonly Node[]) {
+  const latest = new Map<string, number>();
+  for (const node of contexts) {
+    const run = runOf(node);
+    if (run && node.conclusion !== "SKIPPED")
+      latest.set(run.check, Math.max(run.id, latest.get(run.check) ?? 0));
+  }
+  return contexts.filter((node) => {
+    const run = runOf(node);
+    return !run || run.id >= (latest.get(run.check) ?? 0);
+  });
+}
+
+/** The names of `rollup`'s checks by how each one's latest run stands. */
+function latestChecks(rollup: StatusRollup): LatestChecks {
+  const checks = latestOf(contextsIn(rollup)).map(checkOf);
+  return {
+    failed: named(checks.filter((check) => check.failed)),
+    ...(isComplete(rollup) && {
+      finished: named(checks.filter((check) => check.done)),
+      pending: named(checks.filter((check) => !check.done)),
+    }),
+  };
+}
+
+const rollupOf = (pull: StateData) =>
+  pull.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+
 /** The state in `pull`, an alias's answer, without its feedback or details. */
 function stateOf(pull: StateData): PullState {
   const review = reviewOf(pull);
-  const rollup = pull.commits?.nodes?.[0]?.commit?.statusCheckRollup;
-  const contexts = (rollup?.contexts?.nodes ?? []).filter(
-    (node): node is Node => !!node && typeof node === "object",
-  );
-  const checks = contexts.map((node) =>
-    node.__typename === "StatusContext"
-      ? {
-          name: str(node.context),
-          done: !["PENDING", "EXPECTED"].includes(str(node.state)),
-          failed: FAILED.has(str(node.state)),
-        }
-      : {
-          name: str(node.name),
-          done: node.status === "COMPLETED",
-          failed: FAILED.has(str(node.conclusion)),
-        },
-  );
+  const rollup = rollupOf(pull);
   return {
     state:
       pull.state === "MERGED"
@@ -450,19 +552,7 @@ function stateOf(pull: StateData): PullState {
     ...(review && { review }),
     ...(pull.headRefOid && {
       head: pull.headRefOid,
-      settled:
-        checks.length > 0 &&
-        checks.every((check) => check.done) &&
-        // More than one page of checks, or ones still expected, are not all
-        // here.
-        rollup?.contexts?.totalCount === contexts.length &&
-        !["PENDING", "EXPECTED"].includes(str(rollup?.state)),
-      running:
-        checks.some((check) => !check.done) ||
-        ["PENDING", "EXPECTED"].includes(str(rollup?.state)),
-      failed: checks
-        .filter((check) => check.failed)
-        .map((check) => check.name || "unnamed check"),
+      ...checksIn(rollup),
     }),
   };
 }
@@ -634,7 +724,13 @@ async function readPage(
     return {
       ...state,
       ...(feedback && {
-        feedback: { viewer, ids: idsOf(pull), items: held, ...mergingOf(pull) },
+        feedback: {
+          viewer,
+          ids: idsOf(pull),
+          items: held,
+          ...mergingOf(pull),
+          checks: latestChecks(rollupOf(pull)),
+        },
       }),
       ...(details &&
         reference && {
@@ -864,6 +960,20 @@ export function createPullStates(
   };
   /** See `diffDrops`. */
   const drops = new Map<string, number>();
+  /** Tells whoever watches `url` that its state was recorded. */
+  const tell = (url: string) => {
+    const set = listeners.get(url);
+    // Those watching when it changed, each once: a reader that watches anew
+    // from its callback is not told again, and one released before its turn
+    // is not told.
+    for (const listener of [...(set ?? [])])
+      if (set?.has(listener))
+        try {
+          listener.notify();
+        } catch (error) {
+          console.warn("A pull request reader failed", error);
+        }
+  };
   /** Drops the diffs kept for `urls`, as a read of their pull requests
    * failed: whoever shows one is told, and reads it again. One with nothing
    * kept is left be, so a pull request that keeps failing is told once. */
@@ -875,12 +985,7 @@ export function createPullStates(
       // Its read in flight is no longer wanted either.
       kept.controller.abort();
       drops.set(url, (drops.get(url) ?? 0) + 1);
-      for (const listener of listeners.get(url) ?? [])
-        try {
-          listener.notify();
-        } catch (error) {
-          console.warn("A pull request reader failed", error);
-        }
+      tell(url);
     }
   };
   /** Drops idle diffs on time, those nobody watches or reads, so their text
@@ -943,13 +1048,7 @@ export function createPullStates(
   const notify = (urls: readonly string[], failing: readonly string[] = []) => {
     // One reader that throws neither fails the read nor keeps it from
     // the rest.
-    for (const url of urls)
-      for (const listener of listeners.get(url) ?? [])
-        try {
-          listener.notify();
-        } catch (error) {
-          console.warn("A pull request reader failed", error);
-        }
+    for (const url of urls) tell(url);
     // Observers are other plugins' code: one that throws must not fail this
     // read or keep the rest from hearing of it.
     if (urls.length || failing.length)

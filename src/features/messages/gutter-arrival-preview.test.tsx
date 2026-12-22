@@ -19,6 +19,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Contribution } from "../../plugins/contributions";
 import { SubtaskIcon } from "../../shared/design-system/icons";
@@ -26,6 +27,9 @@ import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 import type {
   ConversationExtensions,
   GutterMark,
+  MessageRenderer,
+  MinimizationPolicy,
+  ContributionReader,
 } from "../conversation/contracts";
 import type { ChannelMessage, ChannelWindow } from "../relay/contracts";
 import { createRelaySession } from "../relay/session";
@@ -43,9 +47,11 @@ vi.mock("virtua", () => ({
     {
       children,
       data = [],
+      keepMounted = [],
     }: {
       children: ReactNode | ((row: unknown, index: number) => ReactNode);
       data?: readonly unknown[];
+      keepMounted?: readonly number[];
     },
     ref,
   ) {
@@ -63,9 +69,11 @@ vi.mock("virtua", () => ({
       <ol>
         {Children.toArray(
           typeof children === "function" ? data.map(children) : children,
-        ).map((child) => (
-          <li key={(child as ReactElement).key}>{child}</li>
-        ))}
+        ).map((child, index) =>
+          index < firstVisible && !keepMounted.includes(index) ? null : (
+            <li key={(child as ReactElement).key}>{child}</li>
+          ),
+        )}
       </ol>
     );
   }),
@@ -74,11 +82,13 @@ vi.mock("virtua", () => ({
 stubAvatarBrowserApis();
 
 const owners: { dispose(): void }[] = [];
+let firstVisible = 0;
 let reducedMotion = false;
 let originalShowPopover: typeof HTMLElement.prototype.showPopover;
 let originalHidePopover: typeof HTMLElement.prototype.hidePopover;
 
 beforeEach(() => {
+  firstVisible = 0;
   reducedMotion = false;
   vi.useFakeTimers();
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
@@ -179,13 +189,19 @@ function makeWindow(
 function HarnessView({
   session,
   rows,
+  revealMessageId,
   winOverrides,
+  additions,
+  startsThreads,
   withTaskMark,
   onMarkActivated,
 }: {
   session: ReturnType<typeof createRelaySession>["session"];
   rows: readonly ChannelMessage[];
+  revealMessageId?: string | undefined;
   winOverrides?: Partial<ChannelWindow> | undefined;
+  additions?: Partial<ConversationExtensions> | undefined;
+  startsThreads?: boolean;
   withTaskMark?: boolean | undefined;
   onMarkActivated?: ((message: ChannelMessage) => void) | undefined;
 }) {
@@ -218,17 +234,20 @@ function HarnessView({
       inline: empty,
       tools: empty,
       gutterMarks: { snapshot: () => entries, subscribe: () => () => {} },
+      ...additions,
     };
-  }, [withTaskMark, onMarkActivated]);
+  }, [withTaskMark, onMarkActivated, additions]);
 
   return (
     <>
       {opened && <output aria-label="Opened destination">{opened}</output>}
       <ChannelTimeline
         transient
+        revealMessageId={revealMessageId}
         channelId={CHANNEL}
         scope={SCOPE}
-        viewer={VIEWER}
+        viewer={session.viewer || VIEWER}
+        startsThreads={startsThreads ?? true}
         queries={session}
         window={makeWindow(rows, winOverrides)}
         extensions={extensions}
@@ -245,20 +264,43 @@ function HarnessView({
 
 function createHarness(options?: {
   initialRows?: ChannelMessage[];
+  revealMessageId?: string;
   gutterMode?: boolean;
+  viewer?: string;
+  sourceChat?: boolean;
+  startsThreads?: boolean;
+  additions?: Partial<ConversationExtensions>;
   withTaskMark?: boolean;
   onMarkActivated?: (message: ChannelMessage) => void;
 }) {
   const owner = createRelaySession({
-    viewer: VIEWER,
+    viewer: options?.viewer ?? VIEWER,
     relayAuthor: "relay-pubkey",
     query: async () => [],
     media: (url) =>
       `https://media.example.org/thumb?src=${encodeURIComponent(url)}`,
   });
+  let session = owner.session;
+  if (options?.sourceChat) {
+    const list = {
+      ...owner.session.channels.list(),
+      status: "ready" as const,
+      channels: [
+        { id: "source", name: "outdoors", channelType: "stream" as const },
+      ],
+    };
+    session = {
+      ...session,
+      channels: { ...session.channels, list: () => list },
+    };
+  }
   owners.push(owner);
-  if (options?.gutterMode !== false) {
-    setThreadTitlePresentation(SCOPE, CHANNEL, "gutter");
+  if (options?.gutterMode !== undefined) {
+    setThreadTitlePresentation(
+      SCOPE,
+      CHANNEL,
+      options.gutterMode ? "gutter" : "rows",
+    );
   }
   const initialRows = options?.initialRows ?? [
     makeMessage("seed-1", { createdAt: 1792152000, content: "Earlier chat" }),
@@ -273,9 +315,12 @@ function createHarness(options?: {
     winOverrides?: Partial<ChannelWindow>,
   ) => (
     <HarnessView
-      session={owner.session}
+      session={session}
       rows={rows}
+      revealMessageId={options?.revealMessageId}
       winOverrides={winOverrides}
+      additions={options?.additions}
+      startsThreads={options?.startsThreads ?? true}
       withTaskMark={options?.withTaskMark}
       onMarkActivated={options?.onMarkActivated}
     />
@@ -292,6 +337,440 @@ function createHarness(options?: {
     initialRows,
   };
 }
+
+function contribution<T extends { id: string }>(
+  value: T,
+): ContributionReader<T> {
+  const entries = [
+    {
+      ...value,
+      key: `example/${value.id}`,
+      pluginId: "example",
+      revision: "one",
+    },
+  ];
+  return { snapshot: () => entries, subscribe: () => () => {} };
+}
+
+const update = makeMessage("update", {
+  createdAt: 1792152020,
+  content: "Plain text\nAdditional information",
+  messageData: "sample",
+  threadTitle: true,
+});
+const renderer: MessageRenderer = {
+  id: "weather",
+  title: "Weather",
+  matches: (message) => message.messageData === "sample",
+  component: () => <div>Detailed forecast</div>,
+  minimized: {
+    title: () => "Rain tomorrow",
+    badge: ({ message }) => <span>{message.id} badge</span>,
+  },
+};
+
+it("shows a renderer's badge and title on arrival and opens its full card from the gutter preview", async () => {
+  const h = createHarness({
+    sourceChat: true,
+    additions: { messages: contribution(renderer) },
+    initialRows: [
+      makeMessage("seed", {
+        messageData: "sample",
+        createdAt: update.createdAt - 1,
+      }),
+    ],
+    gutterMode: true,
+  });
+  expect(screen.getByText("Detailed forecast")).toBeVisible();
+  h.update([
+    ...h.initialRows,
+    {
+      ...update,
+      authorId: VIEWER,
+      mentions: [PEER],
+      relayedFrom: {
+        agent: "agent-nova",
+        verified: true,
+        notice: "Relayed for Nova",
+        channelId: "source",
+      },
+    },
+  ]);
+  const mark = screen.getByRole("button", {
+    name: /Rain tomorrow/,
+    expanded: false,
+  });
+  expect(within(mark).getByText("update badge")).toBeVisible();
+  const arrival = screen.getByRole("group", { name: /New message from/ });
+  expect(within(arrival).getByText("Rain tomorrow")).toBeVisible();
+  expect(within(arrival).getByText("update badge")).toBeVisible();
+  expect(screen.queryByText(/Additional information/)).toBeNull();
+  act(() => vi.advanceTimersByTime(5000));
+  vi.useRealTimers();
+  await userEvent.setup().hover(mark);
+  const preview = await screen.findByRole("button", {
+    name: /Show message: agent-nova from #outdoors: Rain tomorrow/,
+  });
+  expect(within(preview).getByText("update badge")).toBeVisible();
+  fireEvent.click(preview);
+  const line = screen.getByRole("button", {
+    name: /Weather by .*Rain tomorrow/,
+  });
+  expect(line).toHaveFocus();
+  expect(screen.getByRole("link", { name: /outdoors/ })).toBeVisible();
+  expect(screen.getByText(/Sent as you · to peer/)).toBeVisible();
+  expect(screen.getAllByText("Detailed forecast")).toHaveLength(2);
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "false");
+});
+
+it("opens a multiline renderer inline without threads and refreshes its title and eligibility", () => {
+  let title = "Rain tomorrow";
+  let refresh = () => {};
+  let handled = true;
+  createHarness({
+    initialRows: [{ ...update, edited: true }],
+    startsThreads: false,
+    gutterMode: false,
+    additions: {
+      messages: contribution<MessageRenderer>({
+        ...renderer,
+        minimized: {
+          ...renderer.minimized,
+          eligible: (_, { layout }) => layout === "timeline" && !!title,
+          title: () => title,
+          open: () => handled,
+          subscribe: (listener) => {
+            refresh = listener;
+            return () => {};
+          },
+        },
+      }),
+    },
+  });
+  expect(screen.getByText("update badge")).toBeVisible();
+  const line = screen.getByRole("button", { name: /Rain tomorrow/ });
+  expect(line).toHaveAccessibleName(/Rain tomorrow \(edited\)/);
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "false");
+  handled = false;
+  fireEvent.click(line);
+  expect(screen.getByText("Detailed forecast")).toBeVisible();
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "false");
+  title = "Clear skies";
+  act(refresh);
+  expect(line).toHaveAccessibleName(/Clear skies/);
+  title = "";
+  act(refresh);
+  expect(screen.getByText("Detailed forecast")).toBeVisible();
+  expect(line).not.toBeInTheDocument();
+});
+
+it.each(["rows", "gutter"] as const)(
+  "keeps a viewer's messages and response controls visible until a policy clears in %s",
+  (mode) => {
+    let active = true;
+    const listeners = new Set<() => void>();
+    const additions: Partial<ConversationExtensions> = {
+      messages: contribution(renderer),
+      accessories: contribution({
+        id: "reply",
+        title: "Reply",
+        placement: "response" as const,
+        component: () => <button type="button">Respond</button>,
+      }),
+      minimizationPolicies: contribution<MinimizationPolicy>({
+        id: "highlight",
+        keepExpanded: ({ viewer }) => active && viewer === VIEWER,
+        subscribe(listener) {
+          listeners.add(listener);
+          return () => {
+            listeners.delete(listener);
+          };
+        },
+      }),
+    };
+    const options = {
+      additions,
+      gutterMode: mode === "gutter",
+      initialRows: [
+        makeMessage("previous", {
+          audience: "agents",
+          createdAt: update.createdAt - 1,
+        }),
+        mode === "rows"
+          ? {
+              ...update,
+              relayedFrom: {
+                agent: "agent-nova",
+                verified: true as const,
+                notice: "Relayed for Nova",
+              },
+            }
+          : { ...update, audience: "agents" as const },
+        makeMessage("plain", {
+          content: "Plain title",
+          threadTitle: true,
+          createdAt: update.createdAt + 1,
+        }),
+      ],
+    };
+    const minimized = () => {
+      expect(screen.queryByText("Detailed forecast")).toBeNull();
+      expect(
+        screen.getByRole("button", {
+          name:
+            mode === "gutter"
+              ? "2 updates"
+              : /Weather by agent-nova: Rain tomorrow/,
+          expanded: false,
+        }),
+      ).toBeVisible();
+      if (mode === "rows")
+        expect(
+          screen.getByRole("button", { name: /Thread by .*Plain title/ }),
+        ).toBeVisible();
+    };
+    const other = createHarness({ ...options, viewer: PEER_TWO });
+    minimized();
+    other.view.unmount();
+    const current = createHarness({ ...options, revealMessageId: update.id });
+    expect(screen.getByText("Detailed forecast")).toBeVisible();
+    if (mode === "rows") {
+      // Policy-only expansion must survive eviction without pinning the card.
+      firstVisible = options.initialRows.length;
+      current.update([...options.initialRows]);
+      expect(screen.queryByText("Detailed forecast")).toBeNull();
+      firstVisible = 0;
+      current.update([...options.initialRows]);
+      expect(screen.getByText("Detailed forecast")).toBeVisible();
+    }
+    if (mode === "rows") expect(screen.getByText("agent-nova")).toBeVisible();
+    expect(screen.getAllByRole("button", { name: "Respond" })).toHaveLength(2);
+    expect(
+      screen.queryByRole("button", { name: /Thread by .*Plain title/ }),
+    ).toBeNull();
+    active = false;
+    act(() => {
+      for (const listener of listeners) listener();
+    });
+    minimized();
+  },
+);
+
+it.each(["rows", "gutter"] as const)(
+  "opens a plain Solo title inline after the viewer responds in %s",
+  async (mode) => {
+    let pending = true;
+    let refresh = () => {};
+    const message = makeMessage("b".repeat(64), {
+      reactions: [{ content: "👍", events: [{ id: "r1", authorId: PEER }] }],
+      ...(mode === "rows" && {
+        audience: "agents",
+        relayedFrom: {
+          agent: "agent-iris",
+          verified: true,
+          notice: "Relayed for Iris",
+        },
+      }),
+      threadTitle: true,
+      content: "Saturday picnic",
+    });
+    const h = createHarness({
+      startsThreads: false,
+      gutterMode: mode === "gutter",
+      initialRows: [message],
+      additions: {
+        accessories: contribution({
+          id: "invitation",
+          title: "Invitation",
+          placement: "response" as const,
+          component: () =>
+            pending ? (
+              <button
+                type="button"
+                onClick={() => {
+                  pending = false;
+                  refresh();
+                }}
+              >
+                Accept
+              </button>
+            ) : (
+              <span>Accepted</span>
+            ),
+        }),
+        minimizationPolicies: contribution<MinimizationPolicy>({
+          id: "pending",
+          keepExpanded: ({ viewer }) => viewer === VIEWER && pending,
+          subscribe(listener) {
+            refresh = listener;
+            return () => {};
+          },
+        }),
+      },
+    });
+    if (mode === "rows") expect(screen.getByText("agent-iris")).toBeVisible();
+    const accept = screen.getByRole("button", { name: "Accept" });
+    act(() => accept.focus());
+    fireEvent.click(accept);
+    expect(
+      screen.getByRole("button", { name: /Saturday picnic/ }),
+    ).toHaveFocus();
+    vi.useRealTimers();
+    if (mode === "gutter") {
+      expect(screen.queryByText("Accepted")).toBeNull();
+      expect(screen.queryByText("👍")).toBeNull();
+      await userEvent
+        .setup()
+        .hover(screen.getByRole("button", { name: /Saturday picnic/ }));
+      fireEvent.click(
+        await screen.findByRole("button", {
+          name: /Show message: .*Saturday picnic/,
+        }),
+      );
+    }
+    const line = screen.getByRole("button", {
+      name: /Message by .*Saturday picnic/,
+    });
+    if (mode === "rows") {
+      expect(line).toHaveAccessibleName(/agent-iris/);
+      expect(screen.getByText("Accepted")).toBeVisible();
+      expect(screen.getByText("👍")).toBeVisible();
+      fireEvent.click(line);
+    }
+    expect(line).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Accepted")).toBeVisible();
+    expect(screen.getByText("👍")).toBeVisible();
+    expect(screen.getAllByText("Saturday picnic")).toHaveLength(2);
+    expect(
+      screen.queryByRole("button", { name: /^(Reply|View thread)/ }),
+    ).toBeNull();
+    fireEvent.click(line);
+    expect(line).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Accepted")).toBeVisible();
+    expect(screen.getByText("👍")).toBeVisible();
+    expect(
+      screen.queryByRole("status", { name: "Opened destination" }),
+    ).toBeNull();
+    h.update([{ ...message, replyCount: 1 }]);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Thread by .*Saturday picnic/ }),
+    );
+    expect(
+      screen.getByRole("status", { name: "Opened destination" }),
+    ).toHaveTextContent("Opened thread");
+  },
+);
+
+it("lets a matching mark handle a plain Solo title and falls back inline on error", () => {
+  let claimed = true;
+  const destination = render(<output />);
+  const note = makeMessage("note", {
+    content: "Weekly notes",
+    threadTitle: true,
+    createdAt: update.createdAt,
+  });
+  const h = createHarness({
+    startsThreads: false,
+    gutterMode: true,
+    initialRows: [makeMessage("seed")],
+    additions: {
+      gutterMarks: contribution<GutterMark>({
+        id: "notes",
+        title: "Notes",
+        matches: () => true,
+        badge: () => <span>Bookmark</span>,
+        open(message) {
+          if (!claimed) throw new Error("Unavailable");
+          destination.rerender(<output>Reading {message.content}</output>);
+          return true;
+        },
+      }),
+    },
+  });
+  h.update([...h.initialRows, note]);
+  const arrival = screen.getByRole("group", { name: /New message from/ });
+  fireEvent.click(
+    within(arrival).getByRole("button", { name: /Notes: .*Weekly notes/ }),
+  );
+  expect(screen.getByText("Reading Weekly notes")).toBeVisible();
+  expect(screen.queryByRole("button", { name: /Notes by/ })).toBeNull();
+  act(() => setThreadTitlePresentation(SCOPE, CHANNEL, "rows"));
+  const line = screen.getByRole("button", { name: /Notes by .*Weekly notes/ });
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "false");
+  claimed = false;
+  fireEvent.click(line);
+  expect(line).toHaveAttribute("aria-expanded", "true");
+  expect(screen.getAllByText("Weekly notes")).toHaveLength(2);
+});
+
+it("leaves an ineligible card full size and falls back through a failed title, badge and policy", () => {
+  const fail = (): never => {
+    throw new Error("Unavailable");
+  };
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  createHarness({
+    initialRows: [
+      {
+        ...update,
+        content: `Relayed for Nova\n\n${update.content}`,
+        relayedFrom: {
+          agent: "agent-nova",
+          verified: true,
+          notice: "Relayed for Nova",
+        },
+      },
+      { ...update, id: "other" },
+      {
+        ...update,
+        id: "file",
+        content: "",
+        attachments: [
+          {
+            kind: "file",
+            name: "notes.txt",
+            url: "https://example.org/notes.txt",
+          },
+        ],
+      },
+    ],
+    gutterMode: false,
+    additions: {
+      messages: contribution<MessageRenderer>({
+        ...renderer,
+        minimized: {
+          eligible: (message) => message.id !== "other" || fail(),
+          title: fail,
+          badge: fail,
+        },
+      }),
+      gutterMarks: contribution<GutterMark>({
+        id: "flag",
+        title: "Flag",
+        matches: () => true,
+        badge: ({ message }) => <span>Flag {message?.id}</span>,
+      }),
+      minimizationPolicies: contribution<MinimizationPolicy>({
+        id: "pinned",
+        keepExpanded: fail,
+        subscribe: () => () => {},
+      }),
+    },
+  });
+  expect(screen.getByText("Detailed forecast")).toBeVisible();
+  expect(
+    screen.getByRole("button", {
+      name: /agent-nova: Plain text Additional information/,
+    }),
+  ).toBeVisible();
+  expect(screen.getByText("Flag update")).toBeVisible();
+  expect(screen.getByText("notes.txt")).toBeVisible();
+  expect(screen.queryByText("Flag file")).toBeNull();
+});
 
 it("classifies short single-line titles as full and longer, multi-line, or attachment titles as bounded previews", () => {
   const short = describeArrivalPreview(

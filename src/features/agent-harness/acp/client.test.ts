@@ -650,6 +650,43 @@ describe("a session with a steering hook", () => {
   });
 });
 
+describe("a session's steer-only message", () => {
+  const announced: AcpHooks = {
+    ...HOOKS,
+    steering: {
+      // The run's id comes only when the test announces it.
+      runId: (update) =>
+        update.sessionUpdate === "announce" ? String(update.runId) : null,
+      steer: async (acp, sessionId, runId, text) => {
+        await acp.request("steer", { sessionId, runId, text });
+      },
+    },
+  };
+
+  it("steers only once goose names the run, is never queued, and leaves the turn its error", async () => {
+    const harness = fakeHarness({ hold: true });
+    const acp = await start(harness, {}, announced);
+    const session = await acp.open({ cwd: "/work", systemPrompt: "" });
+    const first = session.send("first");
+    await flush();
+    // Prompting, but goose has not named the run yet.
+    await expect(session.steerRun("early", {})).resolves.toBeUndefined();
+    session.update({ sessionUpdate: "announce", runId: "run-1" });
+    const steered = await session.steerRun("second", {});
+    expect(harness.turns[0]?.steered).toEqual(["second"]);
+    // goose refuses a steer for another run: declined, not queued.
+    session.update({ sessionUpdate: "announce", runId: "run-9" });
+    await expect(session.steerRun("third", {})).resolves.toBeUndefined();
+    harness.turns[0]?.finish({ code: -32603, message: "Run failed" });
+    await expect(first).resolves.toMatchObject({
+      ok: false,
+      error: "Run failed",
+    });
+    await expect(steered?.settled).resolves.toEqual({ ok: false });
+    expect(harness.turns).toHaveLength(1);
+  });
+});
+
 describe("a session without hooks", () => {
   it("lets an observer see each update and whether a prompt is in flight", async () => {
     const harness = fakeHarness({ hold: true });

@@ -19,13 +19,16 @@ function observeCommunityActivity(
     // While the live connection is down the count could be stale, so the Dock hides it.
     if (session.live.snapshot().status !== "connected") return publish(0);
     const preferences = session.sidebarPreferences.snapshot();
+    const relayMutes = session.relayActivity?.muted();
     // Unknown mutes must not briefly show muted activity as a notification.
     if (
-      preferences.cached ||
-      (preferences.status !== "ready" && preferences.status !== "unsupported")
+      !relayMutes &&
+      (preferences.cached ||
+        (preferences.status !== "ready" &&
+          preferences.status !== "unsupported"))
     )
       return publish(0);
-    const muted = new Set(preferences.data?.muted);
+    const muted = new Set(relayMutes ?? preferences.data?.muted);
     publish(
       session.unread.inbox().items.filter((item) => {
         // DMs use the direct category even for signed mentions, so their
@@ -58,6 +61,7 @@ function observeCommunityActivity(
   const stops = [
     session.unread.subscribeInbox(changed),
     session.sidebarPreferences.subscribe(changed),
+    session.relayActivity?.subscribeMuted(changed) ?? (() => {}),
     session.live.subscribe(() => {
       const next = session.live.snapshot().status;
       if (next === status) return;

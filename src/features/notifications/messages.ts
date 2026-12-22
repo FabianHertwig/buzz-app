@@ -309,7 +309,10 @@ export function bindMessageNotifications(
             // including p-tagged messages in DM channels, whose category is
             // "direct". Unknown preferences must not briefly release ordinary
             // alerts at startup; a display-only saved copy cannot cancel them.
-            if (!attention.mentioned) {
+            const relayMutes = owned.relayActivity?.muted();
+            if (!attention.mentioned && relayMutes) {
+              if (relayMutes.includes(message.channelId)) return false;
+            } else if (!attention.mentioned) {
               const preferences = owned.sidebarPreferences.snapshot();
               if (
                 !preferences.cached &&
@@ -374,6 +377,9 @@ export function bindMessageNotifications(
       askAhead(owned);
     };
     const stopSidebar = owned.sidebarPreferences.subscribe(preferencesChanged);
+    const stopRelayMutes =
+      owned.relayActivity?.subscribeMuted(() => notifications.revalidate()) ??
+      (() => {});
     // A sender's profile or verified owner arriving releases or drops the
     // alerts waiting on it.
     const stopProfiles = owned.profiles.subscribe(() =>
@@ -404,6 +410,7 @@ export function bindMessageNotifications(
       stopIncoming();
       stopSync();
       stopSidebar();
+      stopRelayMutes();
       stopProfiles();
       stopQuietAgents();
       stopAccess();

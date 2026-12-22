@@ -260,12 +260,12 @@ export type HostProcessOptions = Readonly<{
   /** At the host's process limit a start fails with {@link PROCESS_LIMIT}.
    * With `makeRoom` it first asks the plugins that registered
    * `onProcessLimit` to stop one of their idle processes, and tries again
-   * while one does: only for a process someone is waiting on now, such as
-   * one a mention needs, never for one started ahead of need or in the
-   * background. Its `signal` says when that work is cancelled: once aborted,
-   * the start stops waiting, even on a plugin's answer, asks for no more and
-   * fails with the signal's reason, as it does when its plugin unloads. A
-   * process already started is not killed. */
+   * while one does. Use this only when someone is waiting for the process.
+   * The host relies on the caller to distinguish this from a background start.
+   * If `signal` is already aborted, the start fails with its reason before
+   * the first attempt, even below the limit. Aborting while waiting for room
+   * ends the wait with the signal's reason, even mid-request. Unloading the
+   * plugin also ends the wait. Aborting the signal does not kill a running process. */
   makeRoom?: Readonly<{ signal: AbortSignal }>;
   onStdout?(data: string): void;
   onStderr?(data: string): void;
@@ -873,12 +873,16 @@ export class HostService extends Service implements Host, HostFileWrites {
     const owner = this.ctx.pluginOwner;
     if (!owner || !isTauri())
       throw new Error("Processes require an installed desktop plugin");
+    let done = false;
     let exit!: (code: number | null) => void;
     const exited = new Promise<number | null>((resolve) => {
       exit = resolve;
     });
     const onProcessEvent = (event: ProcessEvent) => {
-      if (event.type === "exit") return exit(event.code);
+      if (event.type === "exit") {
+        done = true;
+        return exit(event.code);
+      }
       // A throw here would stall the channel, so no later output or exit
       // would arrive.
       try {
@@ -986,10 +990,15 @@ export class HostService extends Service implements Host, HostFileWrites {
         }
       });
     const kill = () =>
-      invoke<void>("plugin_host_process_kill", { id: owner.id, handle }).catch(
-        // Already gone.
-        () => undefined,
-      );
+      done
+        ? Promise.resolve()
+        : invoke<void>("plugin_host_process_kill", {
+            id: owner.id,
+            handle,
+          }).catch(
+            // Already gone.
+            () => undefined,
+          );
     // The plugin's processes end with it, including one that started as it
     // was unloading.
     let release: () => void;

@@ -35,8 +35,7 @@ export function StatusTicker({
         label.offsetWidth -
         (Number.parseFloat(getComputedStyle(label).paddingInlineStart) || 0) -
         (Number.parseFloat(getComputedStyle(label).paddingInlineEnd) || 0);
-      // Start scrolling before text enters the 24px safe area on either side.
-      setDistance(width > slot.clientWidth - 48 + 1 ? width : 0);
+      setDistance(width > slot.clientWidth + 1 ? width : 0);
     };
     const observer = new ResizeObserver(measure);
     observer.observe(slot);

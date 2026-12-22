@@ -221,12 +221,10 @@ it("refreshes the confirmed thread and shows its resumed rows on a held reopenin
   page.rerender(workspace(oldRoot, false));
 
   await waitFor(() => expect(pending).toHaveLength(1));
+  expect(pending[0]?.filters[0]?.ids).toEqual([oldRoot.id]);
   await act(async () => pending[0]?.answer([oldRoot]));
   await waitFor(() => expect(pending).toHaveLength(2));
-  expect(pending[1]?.filters[0]?.ids).toEqual([oldRoot.id]);
-  await act(async () => pending[1]?.answer([oldRoot]));
-  await waitFor(() => expect(pending).toHaveLength(3));
-  const read = pending[2];
+  const read = pending[1];
   const filter = read?.filters[0];
   expect(filter?.["#e"]).toEqual([oldRoot.id]);
   if (!read || !filter) throw new Error("The thread window was not requested");
@@ -235,7 +233,7 @@ it("refreshes the confirmed thread and shows its resumed rows on a held reopenin
   );
   expect(await screen.findByText("Reply from relay")).toBeVisible();
   expect(screen.queryByText("Saved reply")).not.toBeInTheDocument();
-  expect(pending).toHaveLength(3);
+  expect(pending).toHaveLength(2);
 
   page.rerender(<p>Closed</p>);
   await act(flush);

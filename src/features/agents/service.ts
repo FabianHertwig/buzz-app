@@ -242,7 +242,11 @@ import {
   prepareRemoteAgentAuthorization,
   type NipOaAuthorization,
 } from "../host/service";
-import { avatarSource } from "../../shared/avatar-source";
+import {
+  animatedAvatar,
+  animatedAvatarPicture,
+  avatarSource,
+} from "../../shared/avatar-source";
 import { publicKeyLabels } from "../../shared/identity/public-key";
 import {
   eventDto,
@@ -6983,8 +6987,8 @@ export class AgentsService extends Service implements Agents {
   }
   /** Keeps its key until each community it is in confirms it left every
    * channel and was archived, so nothing can import it back meanwhile, here
-   * or in another copy of the app. The owner signs each step, except that
-   * the agent leaves by itself a channel its owner isn't in. */
+   * or in another copy of the app. The owner signs each step, except those
+   * only the agent can: see `removeAgentFromChannels`. */
   private async removeLocal(pubkey: string) {
     const native = this.native;
     if (!native) throw new Error("Agents run only in the desktop app");
@@ -7146,6 +7150,22 @@ export class AgentsService extends Service implements Agents {
             ? {
                 issue: this.authorize,
                 attest: () => native.publishProfile(member, true),
+              }
+            : undefined,
+          // A channel only it owns goes to its owner, and to nobody else.
+          member.owner === binding.viewer
+            ? {
+                owner: member.owner,
+                publish: (id) =>
+                  native.publish(member, {
+                    kind: 9000,
+                    content: "",
+                    tags: [
+                      ["h", id],
+                      ["p", member.owner],
+                      ["role", "owner"],
+                    ],
+                  }),
               }
             : undefined,
         );
@@ -7329,6 +7349,39 @@ export class AgentsService extends Service implements Agents {
           if (!image?.data) throw new Error("Not an image an agent can show");
           const { url } = await native.upload(joined, image.data, image.type);
           await native.setPicture(joined, url);
+          // The avatar's animation comes too, with one retry for a
+          // transient failure; failing that, it shows still and says so.
+          const animated = animatedAvatar(media);
+          const copyAnimation = async (animation: string) => {
+            const motion = await native.media(source, animation);
+            if (
+              !motion.data ||
+              !["image/png", "image/gif", "image/webp"].includes(motion.type)
+            )
+              throw new Error("Not an animation an agent can show");
+            const moved = await native.upload(joined, motion.data, motion.type);
+            await native.setPicture(
+              joined,
+              animatedAvatarPicture(url, moved.url),
+            );
+          };
+          if (animated)
+            try {
+              // Only a quick failure retries; a stalled relay already took
+              // its full timeout once.
+              const started = performance.now();
+              await copyAnimation(animated.animation).catch(
+                (error: unknown) => {
+                  if (performance.now() - started > 5_000) throw error;
+                  return copyAnimation(animated.animation);
+                },
+              );
+            } catch (error) {
+              console.warn(`Agent ${name} animation was not copied`, error);
+              notes.push(
+                `${name}'s animation didn't come over, so it shows still. Upload its animated avatar again in settings.`,
+              );
+            }
         } catch (error) {
           console.warn(`Agent ${name} picture was not copied`, error);
           notes.push(
@@ -9511,6 +9564,9 @@ export class AgentsService extends Service implements Agents {
           id: binding.communityId,
           session: binding.session,
         },
+        ...(!binding && this.reloading(identity.key)
+          ? { reloading: true as const }
+          : {}),
       });
     }
     for (const key of this.gatewayKeys)
@@ -10578,8 +10634,15 @@ async function leaveCommunity(
   signal: AbortSignal,
   leave: (channelId: string) => Promise<unknown>,
   owner?: OwnerConsent,
+  promote?: Parameters<typeof removeAgentFromChannels>[4],
 ) {
-  const result = await removeAgentFromChannels(session, pubkey, signal, leave);
+  const result = await removeAgentFromChannels(
+    session,
+    pubkey,
+    signal,
+    leave,
+    promote,
+  );
   await archiveAgent(session, pubkey, signal, owner);
   return result?.unchecked ?? [];
 }

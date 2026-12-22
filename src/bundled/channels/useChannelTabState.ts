@@ -101,6 +101,18 @@ type State = {
   /** The launcher side panel left open here, shown again on return until closed. */
   sideDrawer?: ChannelDrawerOpening | undefined;
 };
+// History belongs to the actions, which read it directly from the store.
+// Keep it out of the React snapshot so no caller can see stale visit data.
+function paneState({
+  visit: _visit,
+  visits: _visits,
+  left: _left,
+  routedVisits: _routedVisits,
+  detailVisits: _detailVisits,
+  ...panes
+}: State) {
+  return panes;
+}
 // Apply one history visit once. Leaving a visit remembers its selection, so
 // Back/Forward restore which tabs were selected and never close any.
 const snapshotOf = (state: State): VisitSelection => ({
@@ -984,12 +996,32 @@ export function useChannelTabState(
 ) {
   const store = storeOf(session);
   const key = keyOf(page, channelId ?? "");
-  // This workspace's own state only: another channel's tab or visit change, such
-  // as a prune after navigating, leaves it, and everything it renders, alone.
-  const state = useSyncExternalStore(
-    store.subscribe,
-    () => store.snapshot()[key] ?? empty,
-  );
+  // Entering a visit records navigation history even when the panes do
+  // not change. Only subscribe the workspace to what it displays. Actions
+  // still read the latest visits directly from the store.
+  const readTabs = useMemo(() => {
+    let previous: ReturnType<typeof paneState> | undefined;
+    return () => {
+      const next = store.snapshot()[key] ?? empty;
+      if (
+        previous &&
+        previous.entries === next.entries &&
+        previous.mainEntries === next.mainEntries &&
+        previous.tabs === next.tabs &&
+        previous.selected === next.selected &&
+        previous.mainSelected === next.mainSelected &&
+        previous.paneOpen === next.paneOpen &&
+        previous.thread === next.thread &&
+        previous.settings === next.settings &&
+        previous.sidePanel === next.sidePanel &&
+        previous.sideDrawer === next.sideDrawer
+      )
+        return previous;
+      previous = paneState(next);
+      return previous;
+    };
+  }, [store, key]);
+  const state = useSyncExternalStore(store.subscribe, readTabs);
   useLayoutEffect(() => {
     if (!navigation?.snapshot().retainedVisits) return;
     const prune = () => {
@@ -1527,6 +1559,10 @@ export function useChannelTabState(
       update((s) => (s.sideDrawer === sideDrawer ? s : { ...s, sideDrawer })),
     [update],
   );
+  const getEntries = useCallback(
+    () => snapshot()[key]?.entries ?? empty.entries,
+    [key, snapshot],
+  );
   // Selection reads stay synchronous and stable for navigation handoff effects.
   const getSelected = useCallback(
     () => snapshot()[key]?.selected ?? empty.selected,
@@ -1548,6 +1584,7 @@ export function useChannelTabState(
       storeKey: key,
       selection: selectionOf(state),
       // Synchronous actions need the selection before React rerenders.
+      getEntries,
       getSelected,
       getMainSelected,
       getSelection,
@@ -1575,6 +1612,7 @@ export function useChannelTabState(
     }),
     [
       state,
+      getEntries,
       key,
       getSelected,
       getMainSelected,

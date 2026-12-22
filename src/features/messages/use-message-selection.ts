@@ -5,7 +5,7 @@ import type { RelaySession } from "../relay/session";
 import { useMessageEditScope } from "./MessageEditScope";
 import { useMessageKeyActions } from "./MessageManagement";
 import type { ComposerInputElement } from "./composer-dom";
-import { registerMessageList } from "./message-selection";
+import { registerMessageList, type MessageList } from "./message-selection";
 import { lastEditableMessage } from "./useMessageEdit";
 
 /** Makes a rendered message list keyboard-selectable within its edit scope. */
@@ -14,6 +14,7 @@ export function useMessageSelection(
   rows: readonly ChannelMessage[],
   session: RelaySession,
   conversationId: string | undefined,
+  coveredFrom?: MessageList["coveredFrom"],
 ) {
   const editScope = useMessageEditScope();
   const actions = useMessageKeyActions(session);
@@ -39,6 +40,7 @@ export function useMessageSelection(
     };
     const unregister = registerMessageList(element, {
       scope: session.scope,
+      coveredFrom,
       row: (id) =>
         latest.current.rows.find((row) => row.id === id && !row.membership),
       newest: () =>
@@ -65,7 +67,7 @@ export function useMessageSelection(
       unregister();
       if (editScope?.list.current === element) editScope.list.current = null;
     };
-  }, [list, editScope, session, conversationId]);
+  }, [list, editScope, session, conversationId, coveredFrom]);
 }
 
 /** For lists that render their own edit scope provider. */
@@ -74,12 +76,14 @@ export function MessageSelection(props: {
   rows: readonly ChannelMessage[];
   session: RelaySession;
   conversationId: string | undefined;
+  coveredFrom?: MessageList["coveredFrom"];
 }) {
   useMessageSelection(
     props.list,
     props.rows,
     props.session,
     props.conversationId,
+    props.coveredFrom,
   );
   return null;
 }

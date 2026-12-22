@@ -367,11 +367,11 @@ test("posted photos beside documents lay out in a masonry that keeps every one r
     const keys = optionTab
       ? { forward: "Alt+Tab", backward: "Shift+Alt+Tab" }
       : { forward: "Tab", backward: "Shift+Tab" };
-    const overflows = [];
-    // Narrow at enlarged text and wide at default text bound the masonry.
-    for (const [width, fontSize] of [
-      [390, 20],
-      [1280, 16],
+    // Narrow at enlarged text and wide at default text bound the masonry: the
+    // narrow column leaves photos over, which the wide one shows.
+    for (const [width, fontSize, shown] of [
+      [390, 20, 2],
+      [1280, 16, 8],
     ]) {
       await page.evaluate((size) => {
         document.documentElement.style.fontSize = `${size}px`;
@@ -383,8 +383,8 @@ test("posted photos beside documents lay out in a masonry that keeps every one r
       // last tile, which counts the one it covers, as the gallery does.
       const box = await images.locator("[data-photo-masonry]").boundingBox();
       expect(Math.abs(box.height - 15 * fontSize)).toBeLessThan(0.5);
-      const overflow = 8 - (await tiles.count());
-      overflows.push(overflow);
+      await expect(tiles).toHaveCount(shown);
+      const overflow = 8 - shown;
       await expect(links.last()).toHaveText(overflow ? `+${overflow + 1}` : "");
       await expect(links.filter({ hasText: "+" })).toHaveCount(
         overflow ? 1 : 0,
@@ -405,13 +405,11 @@ test("posted photos beside documents lay out in a masonry that keeps every one r
         .click();
       await expect(viewer).toHaveCount(0);
     }
-    // The narrow column leaves photos over, which the wide one shows.
-    expect(overflows[0]).toBeGreaterThan(overflows[1]);
     await page.setViewportSize({ width: 390, height: 950 });
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "20px";
     });
-    const shown = 8 - overflows[0];
+    const shown = 2;
     await expect(tiles).toHaveCount(shown);
     await links.last().focus();
     const lastSource = await links.last().locator("img").getAttribute("src");

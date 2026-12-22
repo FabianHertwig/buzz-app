@@ -113,6 +113,100 @@ function publicServer() {
   return h;
 }
 
+it("renews a held sign-in when the server needs a recent one, without signing out", async () => {
+  const block = federatedFixture("block");
+  block.publish({ status: "signed-in" });
+  const pub = publicServer();
+  // Native keeps the session and records the refusal as its failure.
+  pub.publish({ failure: "fresh-authentication-required" });
+  const retry = vi.fn();
+  render(
+    <CommunitySignIn
+      identity={pub.service}
+      error="fresh-authentication-required"
+      retry={retry}
+      relay="wss://kalvin.communities.buzz.xyz"
+      memberships={memberships}
+    />,
+  );
+  // One explanation, not a second "Sign-in did not finish" alert.
+  expect(screen.getAllByRole("alert")).toHaveLength(1);
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Builderlab needs you to sign in again to continue.",
+  );
+  expect(screen.getByRole("alert")).not.toHaveTextContent("administrator");
+  await userEvent
+    .setup()
+    .click(screen.getByRole("button", { name: "Sign in again" }));
+  expect(pub.service.signIn).toHaveBeenCalledWith({ forceLogin: true });
+  expect(pub.service.signOut).not.toHaveBeenCalled();
+  expect(retry).toHaveBeenCalledOnce();
+  expect(block.service.signIn).not.toHaveBeenCalled();
+  expect(block.service.snapshot().status).toBe("signed-in");
+});
+
+it("keeps the held sign-in and does not retry when a renewal is canceled", async () => {
+  const pub = publicServer();
+  // A canceled renewal answers with the same, still signed-in, session.
+  vi.mocked(pub.service.signIn).mockImplementationOnce(async () =>
+    pub.service.snapshot(),
+  );
+  const retry = vi.fn();
+  render(
+    <CommunitySignIn
+      identity={pub.service}
+      error="fresh-authentication-required"
+      retry={retry}
+    />,
+  );
+  await userEvent
+    .setup()
+    .click(screen.getByRole("button", { name: "Sign in again" }));
+  expect(pub.service.signIn).toHaveBeenCalledWith({ forceLogin: true });
+  expect(pub.service.signOut).not.toHaveBeenCalled();
+  expect(retry).not.toHaveBeenCalled();
+  expect(pub.service.snapshot().status).toBe("signed-in");
+});
+
+it("cancels a pending renewal from the same button, keeping the held sign-in", async () => {
+  const pub = publicServer();
+  pub.publish({ renewing: true });
+  const retry = vi.fn();
+  render(
+    <CommunitySignIn
+      identity={pub.service}
+      error="fresh-authentication-required"
+      retry={retry}
+    />,
+  );
+  await userEvent
+    .setup()
+    .click(screen.getByRole("button", { name: "Cancel sign-in" }));
+  expect(pub.service.cancelSignIn).toHaveBeenCalledOnce();
+  expect(pub.service.signIn).not.toHaveBeenCalled();
+  expect(pub.service.signOut).not.toHaveBeenCalled();
+  expect(retry).not.toHaveBeenCalled();
+});
+
+it("offers sign-in without a sign-out when the server needs a recent sign-in and none is held", async () => {
+  const pub = publicServer();
+  pub.publish({ status: "signed-out" });
+  const retry = vi.fn();
+  render(
+    <CommunitySignIn
+      identity={pub.service}
+      error="fresh-authentication-required"
+      retry={retry}
+    />,
+  );
+  await userEvent
+    .setup()
+    .click(screen.getByRole("button", { name: "Sign in with Builderlab" }));
+  expect(pub.service.signOut).not.toHaveBeenCalled();
+  expect(pub.service.signIn).toHaveBeenCalledOnce();
+  expect(retry).toHaveBeenCalledOnce();
+});
+
 it.each(["binding-mismatch", "authorization-denied"])(
   "switches only the refusing community's server account on %s",
   async (failure) => {
