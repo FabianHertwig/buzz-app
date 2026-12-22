@@ -284,31 +284,35 @@ test("plain-clicking a folded mark near the top edge after a day divider keeps i
   await expect(firstEntry).toBeInViewport();
 });
 
-test("embedded ConversationWorkspace exposes Minimized messages beside a narrow docked aside", async ({
+test("a narrow Solo workspace defaults to compact rows and keeps gutter marks after reload", async ({
   page,
 }) => {
   await page.setViewportSize({ width: 920, height: 700 });
   await page.goto(
-    "/tests/fixtures/shared-relay-gutter-marks.html?view=workspace",
+    "/tests/fixtures/shared-relay-gutter-marks.html?view=workspace&solo",
   );
   await expect(
     page.getByRole("complementary", { name: "Work summary" }),
   ).toBeVisible();
-  await expect(
-    page.getByRole("region", { name: "Channel message history" }),
-  ).toBeVisible();
-
-  // Actionless workspace still exposes "Conversation actions" with the shared presentation choice.
-  await page.getByRole("button", { name: "Conversation actions" }).click();
-  await expect(page.getByText("Minimized messages")).toBeVisible();
-  await expect(
-    page.getByRole("menuitemradio", { name: "Gutter marks" }),
-  ).toBeChecked();
-  await page.keyboard.press("Escape");
-
   const history = page.getByRole("region", {
     name: "Channel message history",
   });
+  await expect(
+    history.getByRole("button", {
+      name: /^Thread by Avery: Release checklist/,
+    }),
+  ).toBeVisible();
+
+  // The workspace has no custom actions, but still offers the shared choice.
+  await page.getByRole("button", { name: "Conversation actions" }).click();
+  await expect(page.getByText("Minimized messages")).toBeVisible();
+  await expect(
+    page.getByRole("menuitemradio", { name: "Compact rows" }),
+  ).toBeChecked();
+  await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
+  await page.keyboard.press("Escape");
+  await page.reload();
+  await expect(history).toBeVisible();
   await virtuaIdle(page, history);
   const mixedMark = history.getByRole("button", { name: "3 updates" });
   await expect(mixedMark).toBeVisible();

@@ -32,7 +32,8 @@ const initialTheme = params.get("theme");
 if (initialTheme === "light" || initialTheme === "dark")
   appearance.setMode(initialTheme);
 
-const viewer = keypair();
+// Keep both viewer and community stable across reloads.
+const viewer = { pubkey: "a".repeat(64) };
 const relay = keypair();
 const peer = keypair();
 const nova = keypair();
@@ -55,6 +56,7 @@ const workRoster = roster(relay, workChannelId, [
 ]);
 
 const owner = createRelaySession({
+  scope: "https://example.org",
   viewer: viewer.pubkey,
   relayAuthor: relay.pubkey,
   media: () => undefined,
@@ -79,7 +81,7 @@ const channelsList: { status: "ready"; channels: ChannelSummary[] } = {
     {
       id: workChannelId,
       name: "product-updates",
-      channelType: "stream",
+      channelType: params.has("solo") ? "solo" : "stream",
       members: [viewer.pubkey, peer.pubkey, nova.pubkey, pixel.pubkey],
       owners: [viewer.pubkey],
       viewerRole: "owner",
