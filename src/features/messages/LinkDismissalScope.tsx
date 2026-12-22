@@ -133,6 +133,7 @@ function Dismissable({
           };
         };
         if (own) {
+          // The message's chips stay, as the rewrite keeps their labels.
           const { content, attachmentSourceId } = rewrite();
           session.messages.edit(id, content, attachmentSourceId);
         } else await session.messages.editOwnedAgent(id, rewrite);
@@ -145,45 +146,10 @@ function Dismissable({
   const editable =
     writable &&
     (own || owner) &&
-    lastEditableMessage(session, [row], row.authorId)
-      ? async (link: LinkDismissal) => {
-          if (sending.has(row.id))
-            throw new Error("Wait for the previous change to finish.");
-          sending.add(row.id);
-          try {
-            const rewrite = () => {
-              const latest = current.current;
-              if (
-                !live.current ||
-                !lastEditableMessage(session, [latest], latest.authorId)
-              )
-                throw new Error("This message can’t be edited right now.");
-              const base = sourceOf(latest);
-              const target =
-                "at" in link
-                  ? linkAt(
-                      drawnText(latest, latest.content),
-                      link.at,
-                      (url) => previewUrl(url) === link.url,
-                    )
-                  : link;
-              const next = target && angleLink(base, target);
-              if (!next) throw new Error("This link can’t be changed here.");
-              validateMessageEdit(latest, base, next);
-              return {
-                content: next,
-                attachmentSourceId: latest.attachmentSourceId ?? latest.id,
-              };
-            };
-            if (own) {
-              // The message's chips stay, as the rewrite keeps their labels.
-              const { content, attachmentSourceId } = rewrite();
-              session.messages.edit(row.id, content, attachmentSourceId);
-            } else await session.messages.editOwnedAgent(row.id, rewrite);
-          } finally {
-            sending.delete(row.id);
-          }
-        }
-      : undefined;
-  return <LinkDismissContext value={dismiss}>{children}</LinkDismissContext>;
+    !!lastEditableMessage(session, [row], row.authorId);
+  return (
+    <LinkDismissContext value={editable ? dismiss : undefined}>
+      {children}
+    </LinkDismissContext>
+  );
 }
