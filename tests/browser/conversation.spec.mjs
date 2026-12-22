@@ -307,6 +307,7 @@ test("independent packed author consumer and native-installed contribution survi
           { pubkey: member, name: "Member", start: 3, end: 10 },
           { pubkey: member, name: "Member", start: 15, end: 22 },
         ],
+        privateReaders: "public",
       });
     await page.evaluate(() => window.conversationFixture.saveEdit());
     await page.evaluate(() => window.conversationFixture.removeProbe());
