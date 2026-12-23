@@ -25,6 +25,7 @@ import type {
   RegisteredPanel,
 } from "../../features/panels/service";
 import { createAgentLibrary } from "../../features/agents/library";
+import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { clearViewScope } from "../../shared/view-state";
 import { setThreadPlacementPreference } from "../../features/messages/thread-preferences";
 import {
@@ -300,13 +301,14 @@ it("background opening preserves the panel shown after moving a side thread to m
   expect(h.result.current.workspace.selectedTab).toBe("info:info");
 });
 
-it("retained offline tabs can close and open threads without activating connected plugins", () => {
+it("retained offline tabs can close and open threads without activating connected plugins", async () => {
   const channels = [
     { id: "alpha", name: "Alpha" },
     { id: "beta", name: "Beta" },
   ];
   const session = {
     viewer: "viewer",
+    scope: crypto.randomUUID(),
     channels: {
       list: () => ({ channels }),
       window: () => ({
@@ -323,25 +325,28 @@ it("retained offline tabs can close and open threads without activating connecte
   } as unknown as Panels;
   const snapshot = { status: "connecting", session };
   const relay = { snapshot: () => snapshot } as unknown as RelayData;
-  const h = renderHook(() => {
-    const state = useChannelTabState(session, "alpha");
-    const workspace = useConversationTabs({
-      profiles: new Map(),
-      state,
-      relay,
-      session,
-      panels,
-      current: channels[0],
-      channels,
-      scope: "scope:viewer",
-      conversationIcon: () => null,
-      leadingIds: [],
-      continuingVisit: true,
-      isLive: () => false,
-      openLink: () => false,
-    });
-    return { state, workspace };
-  });
+  const h = renderHook(
+    () => {
+      const state = useChannelTabState(session, "alpha");
+      const workspace = useConversationTabs({
+        profiles: new Map(),
+        state,
+        relay,
+        session,
+        panels,
+        current: channels[0],
+        channels,
+        scope: "scope:viewer",
+        conversationIcon: () => null,
+        leadingIds: [],
+        continuingVisit: true,
+        isLive: () => false,
+        openLink: () => false,
+      });
+      return { state, workspace };
+    },
+    { wrapper: ToastProvider },
+  );
   const entry = { panel, channelId: "alpha", target: "activity" };
   act(() => h.result.current.workspace.open(entry));
   expect(h.result.current.workspace.items).toHaveLength(1);
@@ -355,13 +360,17 @@ it("retained offline tabs can close and open threads without activating connecte
   );
   expect(h.result.current.state.tabs).toHaveLength(1);
   act(() => h.result.current.state.openThreadTab("alpha", "reply", "hint"));
+  const item = () =>
+    h.result.current.workspace.items.find(
+      (tab) => tab.id === "thread:alpha:hint",
+    );
+  // A link's tab can't be renamed until its reader finds the root.
+  expect(item()).not.toHaveProperty("rename");
   act(() =>
     h.result.current.state.resolveThreadRoot("thread:alpha:hint", "root"),
   );
-  const label = () =>
-    h.result.current.workspace.items.find(
-      (tab) => tab.id === "thread:alpha:hint",
-    )?.label;
+  expect(item()).toHaveProperty("rename");
+  const label = () => item()?.label;
   expect(label()).toBe("#weekly was better");
   // A given name replaces the root's text until it is cleared.
   act(() => {
@@ -372,6 +381,24 @@ it("retained offline tabs can close and open threads without activating connecte
     channelTabs(session).rename("alpha", "root", "");
   });
   expect(label()).toBe("#weekly was better");
+  // A name storage refuses isn't shown, since it wouldn't come back.
+  const setItem = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(() => {
+      throw new Error("quota");
+    });
+  act(() => {
+    const tab = item();
+    if (tab && "rename" in tab) tab.rename?.("Plan");
+  });
+  setItem.mockRestore();
+  expect(label()).toBe("#weekly was better");
+  // The reader is told it wasn't saved.
+  expect(
+    await within(
+      screen.getByRole("region", { name: "App notifications" }),
+    ).findByRole("dialog"),
+  ).toBeVisible();
   const staleOpen = h.result.current.workspace.openConversationThread;
   const staleCloseAll = h.result.current.workspace.closeAllTabs;
   h.unmount();
@@ -2131,6 +2158,9 @@ it.each([
     act(() => {
       state.openThreadTab("alpha", "first", "first", undefined, "main");
       state.openThreadTab("alpha", "second", "second", undefined, "side");
+      // Only a tab whose reader loaded its thread can be renamed: a link
+      // naming only a reply opens a tab just like Second.
+      state.resolveThreadRoot("thread:alpha:first", "first");
       workspace.open({ panel, channelId: "alpha", target: "profile" }, true);
       state.setSettings({ channelId: "alpha" });
       beta.openThreadTab("beta", "other", "other");
@@ -2142,7 +2172,7 @@ it.each([
     expect(
       (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
     ).toEqual(
-      kept === "First" || kept === "Second"
+      kept === "First"
         ? ["Rename tab", "Close other tabs", "Close all tabs"]
         : ["Close other tabs", "Close all tabs"],
     );

@@ -321,13 +321,24 @@ const visitOwners = new Map<string, { channels: Record<string, Retirement> }>();
 const forgetVisits = (scope: string) => {
   visitOwners.delete(scope);
 };
-// A thread tab's name lasts until the tab is closed, across channel switches
-// and restarts. One record per account/community keeps the 256 newest names,
-// keyed `<channel>:<root>`, "" for a cleared one, oldest first. Leaving the
-// community clears it with its other view state.
+// A thread tab's name outlasts its tab, across channel switches, restarts and
+// closing, unlike the layout: a thread's tab takes its name again when it
+// reopens. A tab opened from a link to a reply has only the link's hint of its
+// root, which may be another thread's, so it neither takes nor gives a name
+// until its reader finds the real one. One record per account/community keeps
+// the 256 most recently named or opened names, each up to 512 characters,
+// keyed `<channel>:<root>`, "" for a cleared one, oldest first. Past the cap
+// the oldest closed thread's name goes first, so an open tab keeps its name.
+// The count stays at Stable's 256: Stable trims the shared record to that on
+// every rename, so a larger one would lose names there.
+// Leaving the community clears it with its other view state.
 type ThreadTab = Extract<ConversationTab, { kind: "thread" }>;
 const NAMES = "tab-names";
 const MAX_NAMES = 256;
+const MAX_NAME_LENGTH = 512;
+/** A name as it is kept: trimmed, and at most 512 characters. */
+const cleanName = (name: string) =>
+  [...name.trim()].slice(0, MAX_NAME_LENGTH).join("");
 const nameKey = (tab: ThreadTab) => `${tab.channelId}:${rootOfTab(tab)}`;
 const savedNames = (scope: string) => {
   const names = readView<unknown>(scope, NAMES, undefined);
@@ -342,24 +353,57 @@ const readThreadTabName = (scope: string, key: string) => {
   const name = savedNames(scope).get(key);
   return typeof name === "string" ? name : undefined;
 };
-/** Saves a name as the newest; undefined forgets it. */
+/** Threads this window shows in a tab, in any workspace, by name key. */
+type OpenThreads = () => Iterable<string>;
+const noOpenThreads: OpenThreads = () => [];
+/** Writes the names, dropping the oldest past the cap: closed threads' first,
+ * then, if every tab is open, any. A thread is open if this window shows it
+ * in any workspace, or a saved Messages layout (every window's) holds it;
+ * page workspaces save no layout. False when storage refused the write. */
+const writeNames = (
+  scope: string,
+  names: Map<string, unknown>,
+  shown: OpenThreads = noOpenThreads,
+) => {
+  const excess = names.size - MAX_NAMES;
+  if (excess > 0) {
+    const open = new Set([
+      ...shown(),
+      ...[...readLayouts(scope).values()].flatMap((layout) =>
+        [...layout.main, ...layout.side].map(
+          ([channelId, rootId]) => `${channelId}:${rootId}`,
+        ),
+      ),
+    ]);
+    for (const key of [...names.keys()]
+      .filter((key) => !open.has(key))
+      .slice(0, excess))
+      names.delete(key);
+  }
+  return writeView(
+    scope,
+    NAMES,
+    Object.fromEntries([...names].slice(-MAX_NAMES)),
+  );
+};
+/** Saves a name as the newest; undefined forgets it. False when storage
+ * refused the write. */
 const saveThreadTabName = (
   scope: string,
   key: string,
   name: string | undefined,
+  shown?: OpenThreads,
 ) => {
   const names = savedNames(scope);
   const existed = names.delete(key);
   if (name !== undefined) names.set(key, name);
-  if (existed || name !== undefined)
-    writeView(scope, NAMES, Object.fromEntries([...names].slice(-MAX_NAMES)));
+  return existed || name !== undefined ? writeNames(scope, names, shown) : true;
 };
 function withSavedNames(
   scope: string,
   previous: State,
   next: State,
-  /** The session's other workspaces' tabs, read only when a thread leaves. */
-  elsewhere: () => readonly ConversationTab[],
+  shown: OpenThreads,
 ): State {
   if (next.tabs === previous.tabs) return next;
   let restored = false;
@@ -368,12 +412,23 @@ function withSavedNames(
     const prior = previous.tabs.find(
       (item): item is ThreadTab => item.kind === "thread" && item.id === tab.id,
     );
+    // Reuse or a late merge can leave a name on a still-unverified tab.
+    // Drop the display name without writing a clear for the hinted root.
+    if (!rootKnown(tab) && tab.name) {
+      restored = true;
+      return { ...tab, name: undefined };
+    }
     const key = nameKey(tab);
-    if (prior && nameKey(prior) === key) {
+    // A link's tab whose reader confirms the link's root takes its name now.
+    if (
+      prior &&
+      nameKey(prior) === key &&
+      rootKnown(prior) === rootKnown(tab)
+    ) {
       // A cleared name is kept as "" so a stale provisional name cannot
       // replace it later.
       if (prior.name !== tab.name)
-        saveThreadTabName(scope, key, tab.name ?? "");
+        saveThreadTabName(scope, key, tab.name ?? "", shown);
       return tab;
     }
     if (tab.name) {
@@ -385,7 +440,7 @@ function withSavedNames(
         const saved = readThreadTabName(scope, key);
         const name =
           saved ?? readThreadTabName(scope, nameKey(prior)) ?? tab.name;
-        if (saved === undefined) saveThreadTabName(scope, key, name);
+        if (saved === undefined) saveThreadTabName(scope, key, name, shown);
         if (name !== tab.name) {
           restored = true;
           return { ...tab, name: name || undefined };
@@ -393,25 +448,13 @@ function withSavedNames(
       }
       return tab;
     }
-    const name = readThreadTabName(scope, key);
+    const name = rootKnown(tab) ? readThreadTabName(scope, key) : undefined;
     if (!name) return tab;
+    // Opening a named thread makes its name the newest again.
+    saveThreadTabName(scope, key, name, shown);
     restored = true;
     return { ...tab, name };
   });
-  // A thread no tab shows any more forgets its name: a closed tab, a
-  // provisional tab merged into its root's tab or retargeted to its root.
-  // Another tab of the same thread, in any workspace, keeps it.
-  const held = (tabs: readonly ConversationTab[]) =>
-    new Set(
-      tabs.flatMap((tab) => (tab.kind === "thread" ? [nameKey(tab)] : [])),
-    );
-  const kept = held(next.tabs);
-  const released = [...held(previous.tabs)].filter((key) => !kept.has(key));
-  if (released.length) {
-    const open = held(elsewhere());
-    for (const key of released)
-      if (!open.has(key)) saveThreadTabName(scope, key, undefined);
-  }
   return restored ? { ...next, tabs } : next;
 }
 // Only Messages thread-tab coordinates are saved. The main pane starts on
@@ -630,6 +673,7 @@ function restoreLayouts(scope: string, channels: Record<string, State>) {
   const layouts = readLayouts(scope);
   if (!layouts.size) return;
   const names = savedNames(scope);
+  const opened = new Map<string, string>();
   for (const [channelId, layout] of layouts) {
     if (!hasThreads(layout)) continue;
     const key = keyOf("messages", channelId);
@@ -638,7 +682,11 @@ function restoreLayouts(scope: string, channels: Record<string, State>) {
       for (const [target, root, anchor] of layout[pane]) {
         const id = threadId(target, root);
         if (unique.has(id)) continue;
-        const name = names.get(`${target}:${root}`);
+        // A tab saved before its reader found the root holds only a link's
+        // hint, which may name another thread, so it waits for its reader.
+        const name = anchor ? undefined : names.get(`${target}:${root}`);
+        if (typeof name === "string" && name)
+          opened.set(`${target}:${root}`, name);
         unique.set(id, {
           id,
           kind: "thread",
@@ -661,6 +709,14 @@ function restoreLayouts(scope: string, channels: Record<string, State>) {
         : empty.selected,
       paneOpen: layout.sideOpen,
     };
+  }
+  // Restored tabs are open again, so their names become the newest.
+  if (opened.size) {
+    for (const [key, name] of opened) {
+      names.delete(key);
+      names.set(key, name);
+    }
+    writeNames(scope, names);
   }
 }
 /** Threads this change renamed, as a reader does when it verifies a tab's
@@ -735,6 +791,19 @@ function saveLayout(scope: string, key: string, previous: State, next: State) {
 function createTabStore(scope?: string) {
   const owner = { channels: (scope && visitOwners.get(scope)?.channels) || {} };
   const purge = scope ? viewScopePurgeToken(scope) : undefined;
+  // A replaced session may still change its own in-memory store. It cannot
+  // write view state after replacement or a scope purge, including a leave
+  // in another window that cannot reach this window's owner map.
+  const currentScope = () =>
+    scope && visitOwners.get(scope) === owner ? scope : undefined;
+  const durableScope = () => {
+    const current = currentScope();
+    return current &&
+      purge !== undefined &&
+      viewScopePurgeToken(current) === purge
+      ? current
+      : undefined;
+  };
   let channels: Record<string, State> = Object.fromEntries(
     Object.entries(owner.channels).map(([key, visits]) => [
       key,
@@ -750,6 +819,12 @@ function createTabStore(scope?: string) {
   }
   const listeners = new Set<() => void>();
   const mounts = new Map<string, number>();
+  const shown: OpenThreads = () =>
+    Object.values(channels).flatMap((state) =>
+      state.tabs.flatMap((tab) =>
+        tab.kind === "thread" && rootKnown(tab) ? [nameKey(tab)] : [],
+      ),
+    );
   return {
     visible: (key: string) => mounts.has(key),
     mount(key: string) {
@@ -793,6 +868,20 @@ function createTabStore(scope?: string) {
     /** A thread's saved name, "" once cleared, or undefined if never named. */
     savedName: (tab: ThreadTab) =>
       scope ? readThreadTabName(scope, nameKey(tab)) : undefined,
+    /** Saves a name the viewer or an agent gave a verified thread, "" for a
+     * clear. A copy that never showed another copy's name changes nothing on
+     * screen when cleared, so the change alone can't carry the clear. False
+     * when a viewer's name can't be saved: storage refused it, or this store
+     * may no longer write. The caller then leaves the tab as it was, so a name
+     * never shows that won't come back. */
+    saveName(tab: ConversationTab, name: string) {
+      if (!scope || tab.kind !== "thread" || !rootKnown(tab)) return true;
+      const durable = durableScope();
+      return (
+        !!durable &&
+        saveThreadTabName(durable, nameKey(tab), cleanName(name), shown)
+      );
+    },
     snapshot: () => channels,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -805,26 +894,13 @@ function createTabStore(scope?: string) {
       const previous = channels[key] ?? empty;
       const changed = change(previous);
       if (changed === previous) return;
-      // A replaced session may still change its own in-memory store. It
-      // cannot write view state after replacement or a scope purge, including
-      // a leave in another window that cannot reach this window's owner map.
-      const currentScope =
-        scope && visitOwners.get(scope) === owner ? scope : undefined;
-      const durableScope =
-        currentScope &&
-        purge !== undefined &&
-        viewScopePurgeToken(currentScope) === purge
-          ? currentScope
-          : undefined;
-      const next = durableScope
-        ? withSavedNames(durableScope, previous, changed, () =>
-            Object.entries(channels).flatMap(([other, state]) =>
-              other === key ? [] : state.tabs,
-            ),
-          )
+      const current = currentScope();
+      const durable = durableScope();
+      const next = durable
+        ? withSavedNames(durable, previous, changed, shown)
         : changed;
       channels = { ...channels, [key]: next };
-      if (currentScope)
+      if (current)
         owner.channels = {
           ...owner.channels,
           [key]: {
@@ -832,7 +908,7 @@ function createTabStore(scope?: string) {
             detailVisits: next.detailVisits,
           },
         };
-      if (durableScope) saveLayout(durableScope, key, previous, next);
+      if (durable) saveLayout(durable, key, previous, next);
       for (const listener of listeners) listener();
     },
   };
@@ -848,9 +924,24 @@ function storeOf(session: RelaySession) {
   return store;
 }
 
-/** A blank name restores the tab's automatic title. */
+/** A blank name restores the tab's automatic title. A tab whose root is not
+ * known yet keeps none. */
 const named = (tab: ConversationTab, name: string): ConversationTab =>
-  tab.kind === "thread" ? { ...tab, name: name.trim() || undefined } : tab;
+  tab.kind === "thread" && rootKnown(tab)
+    ? { ...tab, name: cleanName(name) || undefined }
+    : tab;
+/** Whether `tab` shows the thread its id names: its reader found the root, or
+ * it opened at the root rather than at a reply a link only placed there. */
+export const rootKnown = (tab: Extract<ConversationTab, { kind: "thread" }>) =>
+  tab.rootId !== undefined || tab.messageId === rootOfTab(tab);
+/** Whether the viewer may rename `tab`: its reader has loaded the thread. A
+ * link that names only a reply opens a tab that looks rooted at that reply, so
+ * a name given before the load could go to the wrong thread, then lose to the
+ * real thread's saved name. Saved names still show before the load, and an
+ * agent names a root it read itself, so it needn't wait. */
+export const threadLoaded = (
+  tab: Extract<ConversationTab, { kind: "thread" }>,
+) => tab.rootId !== undefined;
 // Until its reader verifies the root, a tab's id holds the root it was opened
 // with, before any disambiguating suffix.
 export const rootOfTab = (tab: Extract<ConversationTab, { kind: "thread" }>) =>
@@ -971,17 +1062,25 @@ export function channelTabs(session: RelaySession, navigation?: Navigation) {
       return "closed";
     },
     /** Names thread `rootId`'s tab; an empty name restores its automatic
-     * title. False when it has no tab there. */
-    rename(channelId: string, rootId: string, name: string) {
-      const thread = threads(channelId).find((item) => item.root === rootId);
-      if (!thread) return false;
+     * title. A link's tab whose reader hasn't found its root yet is
+     * "loading" and takes no name; one that can't be saved is "unsaved" and
+     * keeps the name it had. */
+    rename(
+      channelId: string,
+      rootId: string,
+      name: string,
+    ): "renamed" | "missing" | "loading" | "unsaved" {
+      const matches = threads(channelId).filter((item) => item.root === rootId);
+      const thread = matches.find((item) => rootKnown(item.tab));
+      if (!thread) return matches.length > 0 ? "loading" : "missing";
+      if (!store.saveName(thread.tab, name)) return "unsaved";
       store.update(keyOf("messages", channelId), (state) => ({
         ...state,
         tabs: state.tabs.map((tab) =>
           tab === thread.tab ? named(tab, name) : tab,
         ),
       }));
-      return true;
+      return "renamed";
     },
   };
 }
@@ -1390,12 +1489,19 @@ export function useChannelTabState(
         // or retargets another reader after the user has left this provisional tab.
         const foreground =
           selected && (tabPane(tab) === "main" || state.paneOpen);
-        // A name given to the provisional tab, or saved for it since by
-        // another copy, survives an owner never named.
-        const saved = store.savedName(owner);
+        // A name given to the tab, or saved for it since by another copy,
+        // survives an owner never named. A link's hint has none to give.
+        // withSavedNames already drops a name from an unverified tab; this
+        // keeps a background merge from reading one in the first place.
+        const saved =
+          foreground || rootKnown(owner) ? store.savedName(owner) : undefined;
         const name =
           owner.name ??
-          ((saved ?? store.savedName(tab) ?? tab.name) || undefined);
+          ((saved ??
+            (rootKnown(tab)
+              ? (store.savedName(tab) ?? tab.name)
+              : undefined)) ||
+            undefined);
         const merged = foreground
           ? { ...owner, messageId: tab.messageId, rootId, name }
           : { ...owner, name };
@@ -1541,13 +1647,18 @@ export function useChannelTabState(
     },
     [key, snapshot],
   );
+  /** False when the name can't be saved, leaving the tab as it was. */
   const renameTab = useCallback(
-    (id: string, name: string) =>
+    (id: string, name: string) => {
+      const tab = store.snapshot()[key]?.tabs.find((item) => item.id === id);
+      if (!tab || !store.saveName(tab, name)) return false;
       update((s) => ({
         ...s,
-        tabs: s.tabs.map((tab) => (tab.id === id ? named(tab, name) : tab)),
-      })),
-    [update],
+        tabs: s.tabs.map((item) => (item.id === id ? named(item, name) : item)),
+      }));
+      return true;
+    },
+    [key, store, update],
   );
   const setSidePanel = useCallback(
     (sidePanel: boolean) =>

@@ -2317,10 +2317,16 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     const root = threadReference(event)?.rootId ?? event.id;
     if (args.action === "open")
       return tabs.open(channel, root) ? `opened ${root}` : "already open";
-    if (args.action === "rename")
-      return tabs.rename(channel, root, optional(args, "name") ?? "")
-        ? "renamed"
-        : "not open";
+    if (args.action === "rename") {
+      const renamed = tabs.rename(channel, root, optional(args, "name") ?? "");
+      if (renamed === "loading")
+        return "that tab's thread is still loading; try again in a moment";
+      if (renamed === "unsaved")
+        throw new Error(
+          "That name couldn't be saved on this device, so the tab keeps its old name.",
+        );
+      return renamed === "renamed" ? "renamed" : "not open";
+    }
     const closed = tabs.close(channel, root);
     if (closed === "shown")
       throw new Error("Your owner is looking at that tab, so it stays open.");
