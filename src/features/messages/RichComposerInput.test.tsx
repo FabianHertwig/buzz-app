@@ -398,7 +398,7 @@ it.each(["bold", "italic"])(
   },
 );
 
-it("shows a mentioned profile's safe avatar in its composer chip and keeps the sigil otherwise", () => {
+it("shows a mentioned profile's safe avatar in its composer chip and shows the initial otherwise", () => {
   const people = placeholderPeople(2);
   const h = mount(longMentionDraft(people));
   const [first, second] = people;

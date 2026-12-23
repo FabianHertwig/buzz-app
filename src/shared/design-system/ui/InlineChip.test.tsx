@@ -91,7 +91,7 @@ it("shows a resolving mention as a busy chip whose spinner borrows the sigil's b
   expect(container.querySelector("button")).toBeNull();
 });
 
-it("settling drops the spinner and the busy state without changing the glyph", () => {
+it("settling drops the spinner and the busy state and shows the person’s initial", () => {
   const { rerender } = render(
     <InlineChip
       address={address}
@@ -109,8 +109,9 @@ it("settling drops the spinner and the busy state without changing the glyph", (
   const chip = screen.getByRole("img", { name: "Person Example" });
   expect(chip).not.toHaveAttribute("aria-busy");
   expect(chip.querySelector(".inline-chip-spinner")).toBeNull();
-  expect(chip.querySelector(".inline-chip-trigger")).not.toHaveAttribute(
-    "data-loading",
+  expect(chip.querySelector("[data-avatar-initial]")).toHaveAttribute(
+    "data-avatar-initial",
+    "E",
   );
   expect(chip).toHaveTextContent("@Example");
 });
@@ -182,7 +183,7 @@ it("shows a resolved identity's avatar in place of the sigil", () => {
   );
 });
 
-it("keeps the sigil in the chip text and shows the kind's icon when the avatar fails", () => {
+it("keeps the sigil in the chip text and shows the person’s initial when the avatar fails", () => {
   const { container } = render(
     <InlineChip
       address={address}
@@ -203,7 +204,10 @@ it("keeps the sigil in the chip text and shows the kind's icon when the avatar f
     image.dispatchEvent(new Event("error"));
   });
   const fallback = container.querySelector("[data-avatar-fallback]");
-  expect(fallback?.querySelector("svg")).not.toBeNull();
+  expect(fallback?.querySelector("[data-avatar-initial]")).toHaveAttribute(
+    "data-avatar-initial",
+    "A",
+  );
   expect(fallback).toHaveTextContent("");
   expect(chip).toHaveTextContent("@Alice");
 });

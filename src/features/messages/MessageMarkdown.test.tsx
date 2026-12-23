@@ -984,7 +984,7 @@ describe("Markdown profile mentions", () => {
     const html = render("**@Mic Smith**, _@Mic_! @Other @Missing @Microscopic");
     expect(html).toContain("<strong><button");
     expect(html).toContain('aria-label="View Mic Smith profile"');
-    expect(html).toContain("</svg></span>M</span>ic Smith</button></strong>");
+    expect(html).toContain("</span>M</span>ic Smith</button></strong>");
     // The raw helper conservatively treats trailing underscore as a name suffix.
     expect(html.match(/<button/g)).toHaveLength(1);
     expect(html).toContain("<em>@Mic</em>");
@@ -1001,9 +1001,7 @@ describe("Markdown profile mentions", () => {
       extensions,
     });
     expect(html).toContain(`aria-label="View ${name} profile"`);
-    expect(html).toContain(
-      `</svg></span>M</span>${name.slice(1)}</button></strong>`,
-    );
+    expect(html).toContain(`</span>M</span>${name.slice(1)}</button></strong>`);
     expect(html).not.toContain("<em>");
     expect(html).not.toContain("<img");
   });
@@ -1807,13 +1805,16 @@ it.each([
 );
 
 it.each(["@Mic", `[@Mic](${profileTarget(mic)})`])(
-  "keeps the %s chip icon on the line with the first character",
+  "keeps the %s initial avatar on the line with the first character",
   (mention) => {
     const view = renderDom(<MessageMarkdown {...props(`Hello ${mention}`)} />);
     const chip = view.container.querySelector("[data-mention-kind]");
     const lead = chip?.firstElementChild;
     expect(lead).toHaveClass(referenceStyles.lead ?? "");
-    expect(lead?.querySelector("svg")).not.toBeNull();
+    expect(lead?.querySelector("[data-avatar-initial]")).toHaveAttribute(
+      "data-avatar-initial",
+      "M",
+    );
     expect(lead?.textContent).toBe("M");
     expect(chip?.textContent).toBe("Mic");
   },
@@ -1859,7 +1860,7 @@ it.each([
     (url: string) => url,
   ],
   ["no media path", "https://example.org/mic.png", () => undefined],
-])("keeps the chip icon for %s", (_, picture, media) => {
+])("shows the initial for %s", (_, picture, media) => {
   const view = renderDom(
     <MessageMarkdown
       {...props("Hello @Mic", {
@@ -1872,10 +1873,13 @@ it.each([
     "[data-mention-kind]",
   )?.firstElementChild;
   expect(lead?.querySelector("img")).toBeNull();
-  expect(lead?.querySelector("svg")).not.toBeNull();
+  expect(lead?.querySelector("[data-avatar-initial]")).toHaveAttribute(
+    "data-avatar-initial",
+    "M",
+  );
 });
 
-it("shows the chip icon, not a letter, while a mention's avatar fails", () => {
+it("shows the person’s initial, while a mention's avatar fails", () => {
   const view = renderDom(
     <MessageMarkdown
       {...props("Hello @Mic", {
@@ -1893,7 +1897,10 @@ it("shows the chip icon, not a letter, while a mention's avatar fails", () => {
     image.dispatchEvent(new Event("error"));
   });
   const fallback = chip?.querySelector("[data-avatar-fallback]");
-  expect(fallback?.querySelector("svg")).not.toBeNull();
+  expect(fallback?.querySelector("[data-avatar-initial]")).toHaveAttribute(
+    "data-avatar-initial",
+    "M",
+  );
   expect(chip?.textContent).toBe("Mic");
 });
 

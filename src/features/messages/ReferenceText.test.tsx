@@ -315,7 +315,7 @@ it("does not name a withheld raw link after the directory's public name", async 
   expect(screen.queryByRole("link", { name: "#open" })).toBeNull();
 });
 
-it("shows a mentioned profile's safe avatar in plain reference text and keeps the icon otherwise", () => {
+it("shows a mentioned profile's safe avatar in plain reference text and shows the initial otherwise", () => {
   const safe = "a".repeat(64);
   const unsafe = "b".repeat(64);
   const directory = {
@@ -344,6 +344,9 @@ it("shows a mentioned profile's safe avatar in plain reference text and keeps th
     "https://example.org/ada.png?small",
   );
   expect(bo?.querySelector("img")).toBeNull();
-  expect(bo?.querySelector("svg")).not.toBeNull();
+  expect(bo?.querySelector("[data-avatar-initial]")).toHaveAttribute(
+    "data-avatar-initial",
+    "B",
+  );
   expect(media).toHaveBeenCalledWith("https://example.org/ada.png", "small");
 });

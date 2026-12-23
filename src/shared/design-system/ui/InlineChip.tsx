@@ -1,5 +1,4 @@
 import {
-  AtIcon,
   ChatCircleIcon,
   CircleNotchIcon,
   LinkIcon,
@@ -91,7 +90,8 @@ export function InlineChip({
     <>
       {Icon ? <Icon className="inline-chip-icon" aria-hidden="true" /> : null}
       <span className="inline-chip-label">
-        {avatar ? (
+        {avatar ||
+        (address.kind === "person" && face.resolved && !face.loading) ? (
           <>
             {/* The sigil stays in the chip's text, as without an avatar. */}
             <span className="sr-only">{trigger}</span>
@@ -100,12 +100,11 @@ export function InlineChip({
                 src={avatar}
                 alt=""
                 fallback={face.label}
+                decorativeInitial
                 fallbackContent={
                   address.kind === "agent" ? (
                     <RobotIcon aria-hidden="true" />
-                  ) : (
-                    <AtIcon aria-hidden="true" />
-                  )
+                  ) : undefined
                 }
                 size="fill"
                 shape={address.kind === "agent" ? "squircle" : "circle"}
