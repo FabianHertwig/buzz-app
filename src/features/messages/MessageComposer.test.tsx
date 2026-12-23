@@ -25694,34 +25694,35 @@ describe("the card about clearing keeping agents", () => {
       await screen.findByRole("region", { name: "Message box updates" }),
     ).findByText("Your agents stay tagged again.");
 
+  function mountThread(remembersHoney: boolean) {
+    harnessTours = fakeTours().tours;
+    const viewer = "e".repeat(64);
+    const message = (id: string, pubkey: string) =>
+      editableMessage({
+        id: id.repeat(64),
+        authorId: viewer,
+        mentions: [pubkey],
+      });
+    const honey = message("1", first.pubkey);
+    const h = mount(
+      {
+        threadRootId: "channel-id",
+        threadSeed: remembersHoney ? honey : undefined,
+      },
+      undefined,
+      viewer,
+    );
+    h.setProfiles(
+      new Map([...honeyAgent, [second.pubkey, { name: "Bea", isAgent: true }]]),
+    );
+    return { h, bea: message("2", second.pubkey) };
+  }
+
   it.each(["list", "latest-message", "thread", "single"] as const)(
     "Undo follows the current automatic tags after clearing a %s suggestion",
     async (source) => {
-      harnessTours = fakeTours().tours;
-      const viewer = "e".repeat(64);
-      const message = (id: string, pubkey: string) =>
-        editableMessage({
-          id: id.repeat(64),
-          authorId: viewer,
-          mentions: [pubkey],
-        });
-      const honey = message("1", first.pubkey);
-      const h = mount(
-        {
-          threadRootId: "channel-id",
-          threadSeed:
-            source === "thread" || source === "latest-message"
-              ? honey
-              : undefined,
-        },
-        undefined,
-        viewer,
-      );
-      h.setProfiles(
-        new Map([
-          ...honeyAgent,
-          [second.pubkey, { name: "Bea", isAgent: true }],
-        ]),
+      const { h, bea } = mountThread(
+        source === "thread" || source === "latest-message",
       );
       if (source === "single") h.setWorkspaceDefault(first.pubkey);
       if (source === "list") h.setWorkspaceDefault([first.pubkey]);
@@ -25745,7 +25746,6 @@ describe("the card about clearing keeping agents", () => {
       expect(
         readView("scope", "draft:channel:thread:channel-id", null),
       ).toEqual(emptied);
-      const bea = message("3", second.pubkey);
       if (source === "thread") h.retarget({ threadSeed: bea });
       else if (source === "single") h.setWorkspaceDefault(second.pubkey);
       else h.setWorkspaceDefault([changed ? first.pubkey : second.pubkey]);
@@ -25932,6 +25932,44 @@ describe("the card about clearing keeping agents", () => {
     act(() => h.commands().insertText("!"));
     expect(h.input().value).toMatch(/next!$/);
   });
+
+  it.each(["automatic", "picked"] as const)(
+    "Undo after a newer reply keeps only the right recipient (%s)",
+    async (source) => {
+      const picked = source === "picked";
+      const { h, bea } = mountThread(!picked);
+      act(() => {
+        h.input().focus();
+        if (picked)
+          withHumanMentionSelection({ isTrusted: true } as Event, () =>
+            h.commands().insertMention(first),
+          );
+        h.commands().insertText("hello");
+      });
+      await clear(h);
+      expect(h.input()).toHaveValue("@Honey ");
+      fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+      // A hand pick blocks new suggestions until the thread is shown again.
+      if (picked) h.retarget({ shown: false });
+      h.retarget({ shown: true, threadSeed: bea });
+      expect(h.input()).toHaveValue("@Bea ");
+      await undo();
+      expect(h.commands().recipients?.map((person) => person.pubkey)).toEqual([
+        picked ? first.pubkey : second.pubkey,
+      ]);
+      act(() => h.input().blur());
+      const saved = readView<MentionDraft | null>(
+        "scope",
+        "draft:channel:thread:channel-id",
+        null,
+      );
+      if (picked)
+        expect(saved?.recipients).toMatchObject([
+          { pubkey: first.pubkey, explicit: true },
+        ]);
+      else expect(saved).toEqual(emptied);
+    },
+  );
 
   it.each([true, false])(
     "Undo keeps whether the person picked the agent themselves (%s)",

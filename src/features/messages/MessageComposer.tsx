@@ -3356,8 +3356,7 @@ function Composer({
       !beforeEdit.current && clearedTo.current === clearedEditor(now)
         ? now.recipients
         : [];
-    const wasPrefill =
-      removed.length > 0 && automaticTag.current === JSON.stringify(now);
+    const wasPrefill = automaticTag.current === JSON.stringify(now);
     if (removed.length) input.current?.replaceRecipients([]);
     notice.show("Back to the old way.", "info", {
       label: "Undo",
@@ -3367,7 +3366,7 @@ function Composer({
         input.current?.focus();
         // Read live: the toast outlives the render it was shown from.
         if (beforeEdit.current || messageNumber.current !== from) return;
-        if (wasPrefill && restorePrefill()) return;
+        if (!removed.length || restorePrefill(wasPrefill)) return;
         const tagged = (pubkey: string) =>
           valueRef.current.recipients.some((tag) => tag.pubkey === pubkey);
         // One chip per place: an agent, or a saved team with all its members.
@@ -4142,9 +4141,24 @@ function Composer({
     completion.observe(true);
   }
   const { restorePrefill } = useLatestCallbacks({
-    restorePrefill() {
+    restorePrefill(wasPrefill: boolean) {
       const current = valueRef.current;
-      if (!untouchedDraft(current) || attachments.items.length) return false;
+      // A newer reply may already have supplied the current suggestion.
+      // Keep it for an automatic clear, or make way for the original picks.
+      if (
+        current.recipients.length &&
+        automaticTag.current === JSON.stringify(current)
+      ) {
+        if (wasPrefill) {
+          // Retire the saved manual clear without changing the editor.
+          keepPrefill(current);
+          return true;
+        }
+        // Never add the old picks alongside a suggestion we couldn't remove.
+        return !input.current?.replaceRecipients([]);
+      }
+      if (!wasPrefill || !untouchedDraft(current) || attachments.items.length)
+        return false;
       // Release the manual clear before the seed effects read storage.
       // Let the current default or remembered message fill the empty editor
       // again, even if it was already applied before the clear.
