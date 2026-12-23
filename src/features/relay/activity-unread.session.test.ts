@@ -2017,7 +2017,7 @@ it("your own live message reads its row at once only when you sent it here", asy
   expect(rowUnread(h.snapshot(), false, false)).toBe(false);
 });
 
-it("an untagged first reply to your message asks the relay for its thread", async () => {
+it("an untagged reply to your message asks the relay for its unlisted thread", async () => {
   vi.useFakeTimers();
   const h = setup();
   for (let read = 0; read < 8; read++)
@@ -2027,19 +2027,28 @@ it("an untagged first reply to your message asks the relay for its thread", asyn
     h.receive([event], { phase: "live", channelId: CHANNEL });
   const reads = () => h.relay.reads().length;
   const before = reads();
-  const answer = (root: RelayEvent) =>
-    message(h.peer, CHANNEL, "answer", 21, [
+  const answer = (
+    key: typeof h.peer,
+    root: RelayEvent,
+    parent: RelayEvent,
+    at: number,
+  ) =>
+    message(key, CHANNEL, `answer ${at}`, at, [
       ["e", root.id, "", "root"],
-      ["e", root.id, "", "reply"],
+      ["e", parent.id, "", "reply"],
     ]);
-  const theirs = message(h.peer, CHANNEL, "theirs", 19);
-  live(theirs);
-  live(answer(theirs));
+  // In a thread you started, an answer to someone else does not list it.
+  const mine = message(h.viewer, CHANNEL, "mine", 18);
+  const other = answer(h.peer, mine, mine, 19);
+  h.receive([mine, other]);
+  live(answer(h.peer, mine, other, 20));
   await vi.advanceTimersByTimeAsync(2_000);
   expect(reads()).toBe(before);
-  const mine = message(h.viewer, CHANNEL, "mine", 20);
-  h.receive([mine]);
-  live(answer(mine));
+  // In someone else's thread, an answer to your reply does.
+  const theirs = message(h.peer, CHANNEL, "theirs", 21);
+  const reply = answer(h.viewer, theirs, theirs, 22);
+  h.receive([theirs, reply]);
+  live(answer(h.peer, theirs, reply, 23));
   await vi.advanceTimersByTimeAsync(2_000);
   expect(reads()).toBe(before + 1);
 });
