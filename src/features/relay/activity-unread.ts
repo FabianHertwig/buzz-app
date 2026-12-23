@@ -464,8 +464,9 @@ class ActivityIntents {
 
   /** Anchors for a timeline batch mark: the relay row's preview when `ids`
    * holds it (so the true latest arrival is never dropped behind fast-clock
-   * messages), then the newest message and up to `MAX_TIMELINE_ANCHORS`
-   * newest ones within the author clock skew window. */
+   * messages) or another Activity item does (a Solo chat's newest message can
+   * be the root of a thread listed on its own), then the newest message and up
+   * to `MAX_TIMELINE_ANCHORS` newest ones within the author clock skew window. */
   timeline(channelId: string, ids: readonly string[]): ReadIntent[] {
     const known = [...new Set(ids)]
       .flatMap((id) => {
@@ -477,7 +478,18 @@ class ActivityIntents {
     if (!newest) return [];
     const previewId = this.rows.row({ kind: "channel", channelId })?.preview
       ?.id;
-    const preview = known.find(({ id }) => id === previewId);
+    const elsewhere = () =>
+      this.base
+        .inbox()
+        .items.some(
+          (item) =>
+            item.channelId === channelId &&
+            !item.timeline &&
+            item.messageIds.includes(previewId ?? ""),
+        );
+    const preview =
+      known.find(({ id }) => id === previewId) ??
+      (previewId && elsewhere() ? { id: previewId } : undefined);
     const recent = known.filter(
       (entry) => newest.createdAt - entry.createdAt <= TIMELINE_SKEW_SECS,
     );
@@ -608,10 +620,24 @@ class ActivityIntents {
     return !!found && agentAudience(found);
   }
 
+  /** A read through `messageId`. The local read covers every message with an
+   * earlier author time, but the relay reads by arrival: when the row previews
+   * one of those, a late arrival, it is read through that too. */
   through(target: ReadTarget, messageId: string): ReadIntent[] {
-    return target.kind === "message"
-      ? this.messages([target.messageId])
-      : [{ type: "mark_through", target: activityTarget(target), messageId }];
+    if (target.kind === "message") return this.messages([target.messageId]);
+    const last = this.event(messageId);
+    const previewId = this.rows.row(target)?.preview?.id;
+    const preview = previewId ? this.event(previewId) : undefined;
+    const late =
+      last &&
+      preview &&
+      preview.id !== messageId &&
+      preview.created_at <= last.created_at;
+    return [messageId, ...(late ? [preview.id] : [])].map((id) => ({
+      type: "mark_through",
+      target: activityTarget(target),
+      messageId: id,
+    }));
   }
 }
 
@@ -878,28 +904,32 @@ function readMarks(
   const captured = base.markCapturedMessagesRead?.bind(base);
   return {
     async markThrough(target: ReadTarget, messageId: string) {
+      const sent = intents.through(target, messageId);
       const result = await base.markThrough(target, messageId);
-      send(intents.through(target, messageId));
+      send(sent);
       return result;
     },
     async markReadThrough(
       steps: Parameters<UnreadCapability["markReadThrough"]>[0],
     ) {
-      const results = await base.markReadThrough(steps);
-      const done = steps.slice(0, results.length);
-      send(
-        done.flatMap((step) => intents.through(step.target, step.messageId)),
+      const sent = steps.map((step) =>
+        intents.through(step.target, step.messageId),
       );
+      const results = await base.markReadThrough(steps);
+      send(sent.slice(0, results.length).flat());
       return results;
     },
     prepareReadThrough(
       steps: Parameters<UnreadCapability["prepareReadThrough"]>[0],
     ) {
       const runs = base.prepareReadThrough(steps);
-      return steps.slice(0, runs.length).map((step, at) => async () => {
-        const result = await (runs[at] as (typeof runs)[number])();
-        send(intents.through(step.target, step.messageId));
-        return result;
+      return steps.slice(0, runs.length).map((step, at) => {
+        const sent = intents.through(step.target, step.messageId);
+        return async () => {
+          const result = await (runs[at] as (typeof runs)[number])();
+          send(sent);
+          return result;
+        };
       });
     },
     async markTimelineRead(channelId: string, messageIds: readonly string[]) {
