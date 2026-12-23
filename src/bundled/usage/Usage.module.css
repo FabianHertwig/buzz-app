@@ -294,6 +294,11 @@
   font-size: var(--text-body);
   line-height: var(--text-body--line-height);
 }
+/* In the composer's tool menu, inset like the menu's own rows so the
+ * avatars and amounts line up with the rows below. */
+.spendMenuList .spendRow {
+  padding-inline: var(--space-3);
+}
 /* The agents past the list, counted where their rows would be. */
 .spendMore {
   display: block;

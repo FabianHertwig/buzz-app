@@ -55,7 +55,7 @@ test("a narrow composer keeps one row, folding tools into More tools one at a ti
   // Narrowing a pixel at a time, controls leave from the right end, the
   // first two together, and never come back while it narrows.
   const left = [];
-  for (let px = 700; px >= 208; px -= 4) {
+  for (let px = 700; px >= 124; px -= 4) {
     await width(px);
     await oneRow();
     const now = await row();
@@ -71,13 +71,26 @@ test("a narrow composer keeps one row, folding tools into More tools one at a ti
     "Ship notes",
   );
 
-  // Schedule opens from the menu.
-  await width(210);
+  // Emoji is the last to leave and leads the menu; its picker opens from
+  // More tools and Escape returns there.
+  await expect(toolbar("Emoji and GIFS")).toHaveCount(0);
   await more.click();
   const menu = page.getByRole("menu");
+  await expect(menu.getByRole("menuitem").first()).toHaveText("Emoji and GIFs");
   await expect(
     menu.getByRole("menuitem", { name: "Attach files" }),
   ).toBeVisible();
+  await menu.getByRole("menuitem", { name: "Emoji and GIFs" }).click();
+  await expect(
+    page.getByRole("dialog", { name: "Emoji picker" }),
+  ).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(more).toBeFocused();
+
+  // Wider, emoji is back and schedule still opens from the menu.
+  await width(260);
+  await expect(toolbar("Emoji and GIFS")).toBeVisible();
+  await more.click();
   await menu.getByRole("menuitem", { name: "Schedule send" }).hover();
   await expect(page.getByRole("menuitem", { name: /^Tomorrow/ })).toBeVisible();
   // Off the menu, so a menu that opens there again isn't hovered.
@@ -88,6 +101,7 @@ test("a narrow composer keeps one row, folding tools into More tools one at a ti
   await expect(menu).toBeHidden();
 
   // Formatting from the menu by keyboard, and back to the folded row.
+  await width(160);
   await expect(toolbar("Toggle formatting")).toHaveCount(0);
   await more.focus();
   await page.keyboard.press("Enter");
@@ -180,4 +194,45 @@ test.describe("in Solo", () => {
     await expect(button("Add workspace")).toBeVisible();
     await expect(more).toHaveCount(0);
   });
+});
+
+test("More tools opens the emoji picker over a tall draft and returns to it after a pick", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  await page.getByRole("button", { name: "Alpha", exact: true }).click();
+  const form = page.getByRole("form", { name: /Send a message to/ }).first();
+  await page.setViewportSize({ width: 500, height: 500 });
+  await form.evaluate((el) => {
+    el.style.marginInlineStart = "auto";
+    el.style.width = "140px";
+  });
+  const more = form.getByRole("button", { name: "More tools", exact: true });
+  const picker = page.getByRole("dialog", { name: "Emoji picker" });
+  const draft = page.getByRole("textbox", { name: /^Message/ });
+  await draft.click();
+  await draft.evaluate((element) => {
+    element.focus();
+    document.execCommand(
+      "insertText",
+      false,
+      Array(16).fill("draft").join("\n"),
+    );
+  });
+  await more.click();
+  await page.getByRole("menuitem", { name: "Emoji and GIFs" }).click();
+  const search = picker.getByRole("searchbox", { name: "Search emoji" });
+  await expect(search).toBeFocused();
+  // In a short window the picker used to open entirely beside the composer.
+  const box = await picker.boundingBox();
+  const draftBox = await form.boundingBox();
+  expect(
+    box.x < draftBox.x + draftBox.width && box.x + box.width > draftBox.x,
+  ).toBe(true);
+
+  await search.fill("grinning");
+  await picker.getByRole("button", { name: "😀", exact: true }).click();
+  await expect(draft).toContainText("😀");
+  await expect(draft).toBeFocused();
 });

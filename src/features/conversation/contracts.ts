@@ -31,6 +31,10 @@ export type ComposerToolProps = Readonly<{
   /** Sessions may offer library agents; the host confirms channel admission before sending. */
   inviteAgents?: boolean | undefined;
   disabled: boolean;
+  /** Bundled plugins only: true once a narrow toolbar has folded all it can
+   * but its first tool, so a tool that stays on it draws its most compact
+   * form. Other plugins never get it. */
+  compact?: true | undefined;
   /** Read-only: who the draft mentions, in draft order. The tool re-renders when
    * this changes; the array keeps its identity while only the prose changes. */
   recipients: readonly Readonly<{ pubkey: string; name: string }>[];
@@ -188,7 +192,12 @@ export type ReactionToolProps = Readonly<{
 export type ComposerTool = Readonly<{
   id: string;
   title: string;
-  /** Lower values appear first; defaults to zero. Equal values sort by contribution key. */
+  /** Lower values appear first; defaults to zero. Equal values sort by
+   * contribution key. The host's own controls sit among the tools at fixed
+   * values: attach at -30, formatting at -20. At or below -100 a tool joins
+   * the recipients' group at the row's start, which never folds. A narrow
+   * toolbar folds from the end of the row, so the lowest values stay
+   * longest. */
   order?: number;
   /** `send` puts the tool just before the Send button, as a compact control,
    * instead of in the tool row. The host shows it only while composing a new
@@ -199,6 +208,52 @@ export type ComposerTool = Readonly<{
   component: ComponentType<ComposerToolProps>;
   /** Optional emoji-only chooser for the message reaction row. */
   reactionComponent?: ComponentType<ReactionToolProps>;
+  /**
+   * Bundled plugins only; registering it from another plugin throws.
+   *
+   * The tool as a row of the menu a narrow composer folds its secondary
+   * tools into. Once the tool has folded the host mounts this inside that
+   * menu instead of `component`, with the same props and `Row` to draw with;
+   * otherwise it mounts `component`. A tool without it keeps its place on the
+   * folded toolbar, since the host can't act for it.
+   *
+   * The plugin owns the row's words and whether it shows: render nothing for
+   * no row. The host owns layout, focus and keyboard, and keeps rows mounted,
+   * hidden, while the menu is closed, so a row can hold state. A narrow
+   * toolbar folds one control at a time from the end of the row, so the menu
+   * holds what left, in the toolbar's order: tool-row tools by `order` among
+   * the host's own rows, then `send` tools in a section of their own. A row
+   * that throws is left out. It grants nothing beyond what the tool's props already do.
+   */
+  menuComponent?: ComponentType<
+    ComposerToolProps & {
+      /** Draws one row of the host's menu. */
+      Row: ComponentType<ComposerMenuRowProps>;
+      /** The menu's button, on the composer's toolbar: what a popup the row
+       * opens opens from and returns focus to, and the composer a shortcut
+       * the row keeps is scoped to. Null until it is drawn. */
+      anchor(): HTMLElement | null;
+      /** Keeps the toolbar folded as it is, so the menu's button stays, until
+       * the returned release is called; for a popup opened from the row. */
+      hold(): () => void;
+    }
+  >;
+}>;
+/** One row of the composer's tool menu, drawn by the host. */
+export type ComposerMenuRowProps = Readonly<{
+  /** The row's text and accessible name. */
+  label: string;
+  /** Drawn at the row's start, 16px. */
+  icon?: ReactNode | undefined;
+  /** Short text at the row's end, such as a current value. */
+  detail?: string | undefined;
+  disabled?: boolean | undefined;
+  /** Called once the menu has closed after the row is chosen; `keyboard` is
+   * true when it was chosen from the keyboard, so focus can follow. */
+  onSelect?: ((choice: { keyboard: boolean }) => void) | undefined;
+  /** Opens beside the row instead of choosing it. Rows inside are drawn
+   * with `Row` too; anything else in it is read but not focused. */
+  submenu?: ReactNode | undefined;
 }>;
 export type InlineContent = Readonly<{
   text: string;

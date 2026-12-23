@@ -420,14 +420,14 @@ if that desktop app is up and running.
   your choice; an agent-only chat still needs an agent before it can send.
   The toolbar stays on one row where it can. When the message box is too
   narrow for all of it, buttons move into **More tools** (**⋯**) one at a time from the right:
-  the workspace, the model control, **Schedule send**, formatting and, last,
-  attaching files. They come back in reverse as it widens. If buttons that
-  can't move into the menu still don't fit, the toolbar wraps, with Send at the
-  end. **Also send to channel** sits on its own line above the toolbar in
-  threads.
-- **Schedule send.** Where the community supports it, the clock button beside
-  the formatting button posts the message later, even if your devices are off
-  then. It suggests in an hour, this time tomorrow or this time next week, or
+  today's agent spend, the workspace, the model control, **Schedule send**,
+  issues and pull requests, voice notes, formatting, attaching files and, last,
+  emoji. They come back in reverse as it widens. If buttons that can't move
+  into the menu still don't fit, the toolbar wraps, with Send at the end.
+  **Also send to channel** sits on its own line above the toolbar in threads.
+- **Schedule send.** Where the community supports it, the clock button after
+  the issues and pull requests button posts the message later, even if your
+  devices are off then. It suggests in an hour, this time tomorrow or this time next week, or
   **Pick date & time…** for any other. When a conversation has scheduled
   messages, a line above the message box shows how many and when the next
   sends; click it to see them over the message box, and click one to edit it.
