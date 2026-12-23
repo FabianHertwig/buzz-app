@@ -1307,13 +1307,16 @@ export type AgentType<Config = unknown> = {
    * that the harness later corrected is not read again. Reading never starts,
    * stops or changes a session; rejects when `signal` aborts. A type whose
    * reads can be long may call `partial` meanwhile with every snapshot it has
-   * so far, some of which the result may replace. */
+   * so far, some of which the result may replace. `waiting` says the owner
+   * is waiting for this read, so a process it starts may make room at the
+   * host's process limit (`HostProcessOptions.makeRoom`). */
   usage?(
     agent: Agent<Config>,
     options: Readonly<{
       since: number;
       signal: AbortSignal;
       partial?: (sessions: readonly SessionUsage[]) => void;
+      waiting?: boolean;
     }>,
   ): Promise<readonly SessionUsage[]>;
   /** How many days back, today included, `usage` can still read: the

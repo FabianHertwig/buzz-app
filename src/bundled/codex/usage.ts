@@ -25,6 +25,7 @@ import {
   readGrowing,
   type TranscriptTails,
 } from "../../features/agents/transcript-tail";
+import { PROCESS_LIMIT } from "../../features/host/service";
 import { READ_LIMIT } from "../../buzz-mcp/app-client";
 import type { AppServer, Spawn } from "./rpc";
 import { withServer } from "./transcript";
@@ -56,6 +57,10 @@ type Read = Readonly<{
 /** Per host and agent, by thread id; a plugin that reloads starts over. */
 const cache = new WeakMap<Spawn, Map<string, Map<string, Read>>>();
 const reader = limited(READERS);
+/** Waited reads make room one at a time, each holding its turn until its server
+ * exits: the next then takes the place it freed instead of stopping another
+ * idle chat. */
+const roomTurn = limited(1);
 const HARNESS = "codex";
 
 const object = (value: unknown): Json | undefined =>
@@ -657,9 +662,13 @@ export async function readUsage(
   agent: Readonly<{ key: string; pubkey: string; name: string }>,
   since: number,
   signal: AbortSignal,
+  waiting = false,
 ): Promise<SessionUsage[]> {
   const { spawn } = host;
-  const queue = await withServer(spawn, signal, async (rpc) => {
+  // `spawn` itself keys what is kept between reads, so only the start differs.
+  const withRoom: Spawn = (id, options) =>
+    spawn(id, { ...options, makeRoom: { signal } });
+  const listed = async (rpc: AppServer) => {
     const named = await list(rpc, { searchTerm: `· ${agent.name}` }, since);
     return Promise.all(
       named
@@ -669,6 +678,10 @@ export async function readUsage(
           subagents: await spawned(rpc, thread.id),
         })),
     );
+  };
+  const queue = await withServer(spawn, signal, listed).catch((error) => {
+    if (!waiting || error !== PROCESS_LIMIT) throw error;
+    return roomTurn(() => withServer(withRoom, signal, listed));
   });
   const rollout = rolloutReader(
     host,

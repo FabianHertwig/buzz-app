@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { startWithJoinedRoom } from "./process-room";
+import { NOBODY_WAITING, startWithJoinedRoom } from "./process-room";
 import { PROCESS_LIMIT, type HostProcess } from "./service";
 
 describe("startWithJoinedRoom", () => {
@@ -31,6 +31,21 @@ describe("startWithJoinedRoom", () => {
       startWithJoinedRoom(start, () => wanted)("goose"),
     ).resolves.toBe(process);
     expect(start).toHaveBeenLastCalledWith("goose", { makeRoom: room });
+  });
+
+  it("starts again without room once the last waiting reader leaves", async () => {
+    let wanted: typeof room | undefined = room;
+    const start = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        wanted = undefined;
+        throw NOBODY_WAITING;
+      })
+      .mockResolvedValueOnce(process);
+    await expect(
+      startWithJoinedRoom(start, () => wanted)("goose"),
+    ).resolves.toBe(process);
+    expect(start).toHaveBeenLastCalledWith("goose", undefined);
   });
 
   it.each([

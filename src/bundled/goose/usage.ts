@@ -22,6 +22,7 @@ import {
   withRevision,
 } from "../../features/agents/session-usage";
 import type { GooseProcess } from "./goose";
+import { NOBODY_WAITING } from "../../features/host/process-room";
 import {
   type GooseHistory,
   type GooseSessionRow,
@@ -226,6 +227,10 @@ type Workspace = {
         done: Promise<void>;
         since: number;
         readers: number;
+        /** Readers someone is waiting on; while any, its start makes room. */
+        waiting: number;
+        /** Ends a wait for room once the last of them leaves. */
+        room?: AbortController | undefined;
         stop: AbortController;
         /** The caches of the communities taking part in it, saved to. */
         targets: Set<UsageCache>;
@@ -259,6 +264,7 @@ async function refresh(
   from: number,
   signal: AbortSignal,
   save: (sessionId: string, read: Read) => void,
+  room: () => { signal: AbortSignal } | undefined,
 ) {
   const startedAt = Date.now();
   const missingPrompt = (session: SessionUsage | undefined) =>
@@ -313,7 +319,14 @@ async function refresh(
         save(row.sessionId, read);
     } else before = Math.min(before, row.lastAt);
   };
-  await history.workspace(workspaces, from, (row) => !kept(row), add, signal);
+  await history.workspace(
+    workspaces,
+    from,
+    (row) => !kept(row),
+    add,
+    signal,
+    room,
+  );
   return before;
 }
 
@@ -386,6 +399,7 @@ export async function readUsage(
   folders: readonly string[] = [],
   usage?: UsageCache,
   partial?: (sessions: readonly SessionUsage[]) => void,
+  waiting = false,
 ): Promise<SessionUsage[]> {
   signal.throwIfAborted();
   // A member before any wait, so a read already under way keeps its sessions.
@@ -421,13 +435,17 @@ export async function readUsage(
       shown = sessions;
       partial(sessions);
     }, PARTIAL_MS);
+  // Leaves every listing once one fails, as nobody waits on the rest then.
+  const ended = new AbortController();
+  const reading = AbortSignal.any([signal, ended.signal]);
   try {
     await Promise.all(
       listings.map(([key, paths]) =>
-        listing(history, key, paths, since, signal, agent, usage),
+        listing(history, key, paths, since, reading, agent, usage, waiting),
       ),
     );
   } finally {
+    ended.abort();
     clearInterval(timer);
   }
   return found();
@@ -442,7 +460,8 @@ async function listing(
   since: number,
   signal: AbortSignal,
   agent: string,
-  usage?: UsageCache,
+  usage: UsageCache | undefined,
+  waiting: boolean,
 ): Promise<Workspace> {
   const current = workspaceOf(history, key);
   join(current, usage, agent);
@@ -555,11 +574,26 @@ async function listing(
     const last = current.listed;
     const started: NonNullable<Workspace["reading"]> = {
       readers: 0,
+      waiting: 0,
       since,
       stop,
       targets,
       saved,
-      done: refresh(history, paths, current, from, stop.signal, saveSettled)
+      done: refresh(
+        history,
+        paths,
+        current,
+        from,
+        stop.signal,
+        saveSettled,
+        () => {
+          if (!started.waiting) return;
+          started.room ??= new AbortController();
+          return {
+            signal: AbortSignal.any([stop.signal, started.room.signal]),
+          };
+        },
+      )
         .then((before) => {
           // Memory lost sessions since: the listing no longer holds.
           if (current.epoch !== epoch) return;
@@ -602,9 +636,18 @@ async function listing(
     for (const [sessionId, read] of shared.saved)
       if (joined || read.owner === agent) saveTo(usage, sessionId, read);
   }
-  shared.readers += 1;
+  const count = (by: number) => {
+    shared.readers += by;
+    if (waiting) shared.waiting += by;
+    // With no reader left, `stop` ends the wait instead.
+    if (!shared.waiting && shared.readers) {
+      shared.room?.abort(NOBODY_WAITING);
+      shared.room = undefined;
+    }
+  };
+  count(1);
   const leave = () => {
-    shared.readers -= 1;
+    count(-1);
     if (!shared.readers) shared.stop.abort(signal.reason);
   };
   signal.addEventListener("abort", leave, { once: true });
@@ -613,7 +656,7 @@ async function listing(
   } finally {
     if (!signal.aborted) {
       signal.removeEventListener("abort", leave);
-      shared.readers -= 1;
+      count(-1);
     }
   }
   return current;
