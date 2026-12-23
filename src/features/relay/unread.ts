@@ -5421,8 +5421,8 @@ export function createUnread({
   let retaining = false;
   /** The newest `retain` call not yet started. */
   let toRetain: Retained | undefined;
-  /** What the last successful pass covered, found or not. */
-  let retained: ReadonlySet<string> = new Set();
+  /** What passes since the last repair covered, found or not. */
+  let retained = new Set<string>();
   /** Reads messages the repair's newest sample missed into evidence, one pass
    * at a time. Until the next repair, a pass asks only for messages the last
    * one did not cover. Does nothing until the first sample is in. */
@@ -5449,8 +5449,10 @@ export function createUnread({
             accept(found, unedited),
           )) &&
           repair === repairs
-        )
-          retained = ids;
+        ) {
+          if (retained.size > 10_000) retained = ids;
+          else for (const id of ids) retained.add(id);
+        }
       }
     } finally {
       retaining = false;

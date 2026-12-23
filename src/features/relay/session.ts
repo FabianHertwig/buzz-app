@@ -2414,9 +2414,28 @@ export function createRelaySession(
     const stopNipRsSettled = reads.subscribe(syncNipRsSettled);
     lifetime.signal.addEventListener("abort", stopNipRsSettled, { once: true });
   }
+  /** One entry per view of this session's Activity. A community open only for
+   * its agents or its badge has none. */
+  const inboxViews = new Set<object>();
+  let retainListed = () => {};
   const unreadCapability = relayActivity
     ? createActivityUnread({
-        base: unread.capability,
+        base:
+          activityMode === "on"
+            ? {
+                ...unread.capability,
+                subscribeInbox(listener) {
+                  const stop = unread.capability.subscribeInbox(listener);
+                  const view = {};
+                  inboxViews.add(view);
+                  retainListed();
+                  return () => {
+                    inboxViews.delete(view);
+                    stop();
+                  };
+                },
+              }
+            : unread.capability,
         store: relayActivity,
         viewer: transport?.viewer ?? "",
         event: unread.event,
@@ -2452,22 +2471,78 @@ export function createRelaySession(
     // Activity lists conversations from their messages, and a repair reads only
     // the newest across many channels. Read what the relay's other unread DM,
     // Solo and thread rows show; a thread also needs its root to open. Once per
-    // list read or repair, so other traffic asks for nothing.
+    // list read or repair, so other traffic asks for nothing. While nothing
+    // shows Activity, keep reading unmuted thread rows so missed tags still
+    // follow their threads for background alerts; DM, Solo and muted rows wait
+    // until Activity is shown.
     let listed = "";
-    const retainListed = () => {
+    let listedShown = false;
+    let listedThreads: { channelId: string; messageId: string }[] = [];
+    /** Last incoming preview seen on each unread DM/Solo row while deferred, so
+     * a later own scheduled send replacing `row.preview` cannot hide it once
+     * Activity opens. */
+    const deferredPreviews = new Map<
+      string,
+      { channelId: string; messageId: string }
+    >();
+    const viewer = transport?.viewer ?? "";
+    retainListed = () => {
       if (!relayActivity.isCarried || !relayActivity.isRefreshed) return;
+      const shown = inboxViews.size > 0;
       const key = `${relayActivity.listReads}:${unread.repairs()}`;
-      if (key === listed) return;
+      if (key === listed && (listedShown || !shown)) return;
+      const upgrade = key === listed && !listedShown && shown;
       listed = key;
-      void unread.retain(
-        [...relayActivity.snapshot().rows.values()].flatMap((row) =>
-          row.unread && row.kind !== "channel" && row.preview
-            ? [row.preview.id, ...(row.kind === "thread" ? [row.id] : [])].map(
-                (messageId) => ({ channelId: row.channelId, messageId }),
-              )
-            : [],
-        ),
-      );
+      listedShown = shown;
+      const rows = relayActivity.snapshot().rows;
+      for (const [rowKey, target] of deferredPreviews) {
+        const row = rows.get(rowKey);
+        if (
+          !row?.unread ||
+          unread.event(target.messageId) ||
+          (row.preview &&
+            row.preview.pubkey !== viewer &&
+            row.preview.id !== target.messageId)
+        )
+          deferredPreviews.delete(rowKey);
+      }
+      if (shown) {
+        const targets = [
+          ...[...rows.values()].flatMap((row) =>
+            row.unread && row.kind !== "channel" && row.preview
+              ? [
+                  row.preview.id,
+                  ...(row.kind === "thread" ? [row.id] : []),
+                ].map((messageId) => ({ channelId: row.channelId, messageId }))
+              : [],
+          ),
+          ...(upgrade ? listedThreads : []),
+          ...deferredPreviews.values(),
+        ];
+        listedThreads = [];
+        void unread.retain(targets);
+        return;
+      }
+      const targets: { channelId: string; messageId: string }[] = [];
+      for (const [rowKey, row] of rows) {
+        if (!row.unread || !row.preview) continue;
+        if (row.kind === "thread" && !row.muted) {
+          targets.push(
+            { channelId: row.channelId, messageId: row.preview.id },
+            { channelId: row.channelId, messageId: row.id },
+          );
+        } else if (
+          (row.kind === "dm" || row.kind === "solo") &&
+          row.preview.pubkey !== viewer
+        ) {
+          deferredPreviews.set(rowKey, {
+            channelId: row.channelId,
+            messageId: row.preview.id,
+          });
+        }
+      }
+      listedThreads = targets;
+      void unread.retain(targets);
     };
     relayActivity.subscribe(retainListed);
     unread.subscribeEvidence(retainListed);
