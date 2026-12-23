@@ -1402,6 +1402,33 @@ it("your own live message reads its row at once only when you sent it here", asy
   expect(rowUnread(h.snapshot(), false, false)).toBe(false);
 });
 
+it("an untagged first reply to your message asks the relay for its thread", async () => {
+  vi.useFakeTimers();
+  const h = setup();
+  for (let read = 0; read < 8; read++)
+    h.relay.read({ rows: [], totals: null, marker: "100.5" });
+  await vi.advanceTimersByTimeAsync(30_000);
+  const live = (event: RelayEvent) =>
+    h.receive([event], { phase: "live", channelId: CHANNEL });
+  const reads = () => h.relay.reads().length;
+  const before = reads();
+  const answer = (root: RelayEvent) =>
+    message(h.peer, CHANNEL, "answer", 21, [
+      ["e", root.id, "", "root"],
+      ["e", root.id, "", "reply"],
+    ]);
+  const theirs = message(h.peer, CHANNEL, "theirs", 19);
+  live(theirs);
+  live(answer(theirs));
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(before);
+  const mine = message(h.viewer, CHANNEL, "mine", 20);
+  h.receive([mine]);
+  live(answer(mine));
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(before + 1);
+});
+
 // The roster reloads after a clear, and a joined channel reads the list.
 it("clearing the cache reads the relay list from page one again", async () => {
   vi.useFakeTimers();

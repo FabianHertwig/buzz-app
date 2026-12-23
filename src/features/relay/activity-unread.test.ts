@@ -136,11 +136,12 @@ async function setup(
   answer: Record<string, unknown>[] | ((count: number) => unknown) = [],
   saved?: unknown,
   carried = true,
+  mention = 0,
 ) {
   const relay = scriptedRelay();
   relay.read({
     rows,
-    totals: totals({ dm: 1, thread: 1 }),
+    totals: totals({ dm: 1, thread: 1, mention }),
     next: null,
     marker: "1.0",
   });
@@ -331,6 +332,20 @@ test("live messages count only the relay's eligible kinds", () => {
   expect(liveMessage({ ...event, kind: 40008 }, me.pubkey)).toBeUndefined();
 });
 
+test("a live Also send to channel reply counts in the channel only when it answers the thread's root", () => {
+  const sent = (parent: string) =>
+    liveMessage(
+      message(peer, CHANNEL, "also sent", 5, [
+        ["e", ROOT_A, "", "root"],
+        ["e", parent, "", "reply"],
+        ["broadcast", "1"],
+      ]),
+      me.pubkey,
+    )?.broadcast;
+  expect(sent(ROOT_A)).toBe(true);
+  expect(sent(hex("3"))).toBe(false);
+});
+
 test("a muted channel with a mention for you stays bold", async () => {
   const h = await setup(
     [],
@@ -370,6 +385,54 @@ test("mark all read sends one mark per unread row", async () => {
   expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
     { channelId: DM },
     { channelId: CHANNEL, rootId: ROOT_B },
+  ]);
+});
+
+test.each(["markAllChannelsRead", "markChannelRead"] as const)(
+  "%s reads muted rows while the relay counts a mention unread",
+  async (mark) => {
+    const rows = [
+      conversationRow(CHANNEL, { unread: false, muted: true }),
+      { ...threadRow(ROOT_A, CHANNEL, { unread: false }), state: "muted" },
+      threadRow(ROOT_B, CHANNEL, { unread: false }),
+    ];
+    const h = await setup([], rows, [], undefined, true, 1);
+    await h.loaded();
+    if (mark === "markChannelRead") await h.unread.markChannelRead(CHANNEL);
+    else await h.unread.markAllChannelsRead(new Set([CHANNEL]));
+    expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
+      { channelId: CHANNEL },
+      { channelId: CHANNEL, rootId: ROOT_A },
+    ]);
+  },
+);
+
+test("a channel marked unread is read once all its messages are deleted", async () => {
+  const h = await setup(
+    [],
+    [
+      {
+        ...conversationRow(CHANNEL, { unread: true }),
+        preview: null,
+        read_through: { id: hex("7"), at: 1796742805 },
+      },
+    ],
+  );
+  const { latestMessage: _, ...empty } = h.base.snapshot({
+    kind: "channel",
+    channelId: CHANNEL,
+  });
+  vi.spyOn(h.base, "snapshot").mockReturnValue(empty);
+  await h.loaded();
+  await h.unread.markChannelRead(CHANNEL);
+  expect(h.sent).toEqual([
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: hex("7"),
+      },
+    ],
   ]);
 });
 

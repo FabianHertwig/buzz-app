@@ -5950,6 +5950,7 @@ export function createRelaySession(
       store: relayActivity,
       follows: threadFollows,
       sentHere: (id) => localEvidence().has(id),
+      author: (id) => findEvidence(id)?.pubkey,
       followerMuted: followerMutedPreference,
       source: {
         viewer: transport?.viewer ?? "",
