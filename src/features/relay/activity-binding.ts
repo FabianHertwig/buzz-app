@@ -2,7 +2,8 @@
  * When a session's relay activity list reads `since`, per
  * `docs/buzz-v1-activity.md` "What a client does": on start, on reconnect
  * after a random 0–10 s, when the window gains focus, after joining a
- * channel, and when the relay signals that another device changed read state.
+ * channel, when hidden DMs change, and when the relay signals that another
+ * device changed read state.
  * Live messages change rows in between, and the NIP-RS carryover runs
  * as soon as it can.
  */
@@ -16,6 +17,7 @@ import { createFollowRelay, type FollowChoices } from "./activity-follows";
 import { READ_STATE_SIGNAL_KIND } from "./activity-api";
 import { OWN_SIGNALS_MAX, type ActivityStore } from "./activity-store";
 import { liveMessage } from "./activity-unread";
+import type { ChannelLifecycleCapability } from "./channel-lifecycle";
 import type { RelayEvent } from "./events";
 import type { CarryoverChannel } from "./unread";
 import type { OwnFilter, OwnSink } from "./live";
@@ -52,6 +54,9 @@ export type RelayActivityBinding = Readonly<{
   followerMuted?: () => ReadonlySet<string> | undefined;
   subscribeRoster(listener: () => void): () => void;
   subscribeMuted(listener: () => void): () => void;
+  /** Per-viewer DM visibility, so hiding or resurfacing a DM reads `since` for
+   * fresh totals. */
+  visibility?: Pick<ChannelLifecycleCapability, "snapshot" | "subscribe">;
   /** The relay's own key, which signs the read-state signal. */
   relayAuthor?: string | undefined;
   /** A live-only REQ on the current connection; undefined without one. */
@@ -95,6 +100,32 @@ function joinWatcher(
     const added = channels.filter((channel) => !members.has(channel.id));
     members = new Set(channels.map((channel) => channel.id));
     if (added.length) gained(added);
+  };
+}
+
+/** Calls `changed` when the confirmed set of hidden DMs changes. The first
+ * `ready` snapshot—and the first after an `idle` reset such as `clearCache`—
+ * sets the baseline without triggering a read, since the list's start read
+ * already excludes DMs hidden beforehand. */
+function hiddenWatcher(
+  visibility: Pick<ChannelLifecycleCapability, "snapshot" | "subscribe">,
+  changed: () => void,
+) {
+  const initial = visibility.snapshot();
+  let hidden: ReadonlySet<string> | undefined =
+    initial.status === "ready" ? new Set(initial.hidden) : undefined;
+  return () => {
+    const { status, hidden: ids } = visibility.snapshot();
+    if (status === "idle") hidden = undefined;
+    if (status !== "ready") return;
+    const last = hidden;
+    const next = new Set(ids);
+    hidden = next;
+    if (
+      last &&
+      (last.size !== next.size || [...next].some((id) => !last.has(id)))
+    )
+      changed();
   };
 }
 
@@ -196,6 +227,7 @@ export function bindRelayActivity({
   followerMuted,
   subscribeRoster,
   subscribeMuted,
+  visibility,
   relayAuthor,
   follow,
   random = Math.random,
@@ -325,6 +357,9 @@ export function bindRelayActivity({
     source.subscribeEvidence(() => {
       if (!store.isCarried) carry();
     }),
+    ...(visibility
+      ? [visibility.subscribe(hiddenWatcher(visibility, sync))]
+      : []),
   ];
   const onFocus = () => {
     void store.syncIfStale(FOCUS_SYNC_FLOOR_MS);

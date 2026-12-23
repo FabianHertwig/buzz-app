@@ -11,6 +11,7 @@ import { rowUnread } from "./unread";
 import {
   applied,
   conversationRow,
+  DM as DM_UUID,
   hex,
   memoryStorage,
   scriptedRelay,
@@ -18,6 +19,8 @@ import {
   totals,
 } from "./activity-relay-fixture";
 import { createShadowReportRegistry } from "./activity-shadow";
+import { DM_VISIBILITY_KIND } from "./channel-lifecycle-protocol";
+import { resurfaceHiddenDms } from "./dm-resurfacing";
 import { keypair, message, metadata, roster, signed } from "./testing";
 import {
   decodeReadState,
@@ -2365,4 +2368,150 @@ it("does not ask for the signal on a relay that does not list it", async () => {
   h.establish(undefined, { route: "membership", continuous: true });
   await vi.advanceTimersByTimeAsync(0);
   expect(h.follows).toEqual([]);
+});
+
+/** A relay-unread session with one unread DM and scripted DM visibility. */
+function hiddenDmSession(initialHidden: readonly string[]) {
+  const viewer = keypair();
+  const peer = keypair();
+  let hidden = initialHidden;
+  let preview = hex("a");
+  let previewAuthor = peer.pubkey;
+  let previewAt = 1796742805;
+  let visibilityAt = 100;
+  let relayKey!: ReturnType<typeof keypair>;
+  const reads: string[] = [];
+  const savedDm = {
+    v: 2,
+    marker: "100.5",
+    rows: [
+      conversationRow(DM_UUID, { kind: "dm", unread: true, preview: hex("a") }),
+    ],
+    totals: totals({ dm: initialHidden.includes(DM_UUID) ? 0 : 1 }),
+  };
+  const h = setup(memoryStorage(savedDm, CARRIED_FLAGS), "1", peer, viewer, {
+    activityApi: {
+      async request(path) {
+        reads.push(path);
+        return new Response(
+          JSON.stringify({
+            rows: [
+              conversationRow(DM_UUID, {
+                kind: "dm",
+                unread: true,
+                preview,
+                author: previewAuthor,
+                createdAt: previewAt,
+              }),
+            ],
+            removed: [],
+            totals: totals({ dm: hidden.includes(DM_UUID) ? 0 : 1 }),
+            next: null,
+            marker: hidden.includes(DM_UUID) ? "100.6" : "100.5",
+          }),
+        );
+      },
+    },
+    query: async (filters) => {
+      if (filters.some((f) => f.kinds?.includes(DM_VISIBILITY_KIND)))
+        return [
+          signed(relayKey, {
+            kind: DM_VISIBILITY_KIND,
+            created_at: visibilityAt++,
+            tags: [
+              ["d", viewer.pubkey],
+              ["p", viewer.pubkey],
+              ...hidden.map((id) => ["h", id]),
+            ],
+            content: "",
+          }),
+        ];
+      return [];
+    },
+  });
+  relayKey = h.relayKey;
+  h.receive([
+    roster(h.relayKey, DM_UUID, [viewer.pubkey, peer.pubkey], 10),
+    metadata(h.relayKey, DM_UUID, "dm", 10, [["t", "dm"]]),
+  ]);
+  return {
+    ...h,
+    reads,
+    setHidden(next: readonly string[]) {
+      hidden = next;
+    },
+    setPreview(id: string, author: string, at: number) {
+      preview = id;
+      previewAuthor = author;
+      previewAt = at;
+    },
+  };
+}
+
+it("hiding an unread DM triggers a since read that drops totals.dm without focus", async () => {
+  vi.useFakeTimers();
+  const h = hiddenDmSession([]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.relayActivity?.snapshot().status).toBe("ready");
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+  const readsBefore = h.reads.length;
+
+  // Refreshing visibility with an unchanged hidden set starts no list read.
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBefore);
+
+  // Hiding the unread DM updates visibility and triggers a since read for totals.
+  h.setHidden([DM_UUID]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+  expect(h.reads).toHaveLength(readsBefore + 1);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`dm:${DM_UUID}`)?.unread,
+  ).toBe(true);
+
+  // Another unchanged visibility refresh starts no extra list read.
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBefore + 1);
+});
+
+it("a new message resurfacing a hidden unread DM triggers a since read that restores totals.dm without focus", async () => {
+  vi.useFakeTimers();
+  const h = hiddenDmSession([DM_UUID]);
+  onTestFinished(resurfaceHiddenDms(h.session, h.viewer.pubkey));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.relayActivity?.snapshot().status).toBe("ready");
+  const readsBefore = h.reads.length;
+
+  // The first ready visibility snapshot with an already-hidden DM sets the
+  // baseline without starting an extra list read.
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBefore);
+  expect(h.session.channelLifecycle.snapshot().hidden).toEqual([DM_UUID]);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`dm:${DM_UUID}`)?.unread,
+  ).toBe(true);
+
+  // A new message from someone else resurfaces the DM; the row stays unread, so
+  // live observe leaves totals.dm at 0 until the visibility change reads since.
+  const incoming = message(h.peer, DM_UUID, "back", 30);
+  h.setHidden([]);
+  h.setPreview(incoming.id, h.peer.pubkey, 30);
+  h.receive([incoming], { phase: "live", channelId: DM_UUID });
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(h.session.channelLifecycle.snapshot().hidden).toEqual([]);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+  expect(h.reads).toHaveLength(readsBefore + 1);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`dm:${DM_UUID}`),
+  ).toMatchObject({
+    unread: true,
+    preview: { id: incoming.id },
+  });
 });
