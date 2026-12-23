@@ -336,7 +336,11 @@ async fn host_rejects_invalid_ingest_isolates_bad_rows_and_preserves_live_decode
     )
     .await
     .is_err());
-    assert!(crate::relay::agent::decode_archive(&[1; 32], &viewer, &event, false).is_ok());
+    assert!(
+        crate::relay::agent::decode_observer_with_host(&identity, event)
+            .await
+            .is_ok()
+    );
 }
 
 #[test]

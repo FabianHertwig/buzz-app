@@ -684,8 +684,11 @@ impl FederatedIdentity {
         identity: &IdentityHost,
         assertion: &Assertion,
     ) -> Result<(), String> {
-        let viewer = identity.viewer().await?;
-        if viewer != assertion.viewer || assertion.remaining().is_zero() || !assertion.current() {
+        let matches = match identity.matches_cached_viewer(&assertion.viewer) {
+            Some(result) => result?,
+            None => identity.viewer().await? == assertion.viewer,
+        };
+        if !matches || assertion.remaining().is_zero() || !assertion.current() {
             return Err("Federated authorization changed".into());
         }
         Ok(())
@@ -779,8 +782,12 @@ impl FederatedIdentity {
         let Some(assertion) = &authorization.assertion else {
             return Ok(());
         };
-        let viewer = identity.viewer().await.ok();
-        if assertion.current() && viewer.as_deref() == Some(assertion.viewer.as_str()) {
+        let matches = match identity.matches_cached_viewer(&assertion.viewer) {
+            Some(Ok(matches)) => matches,
+            Some(Err(_)) => false,
+            None => identity.viewer().await.ok().as_deref() == Some(assertion.viewer.as_str()),
+        };
+        if assertion.current() && matches {
             return Ok(());
         }
         Err(admission_retired(mutation).into())
@@ -1201,7 +1208,7 @@ mod tests {
         use super::super::tests::{host, Memory};
         use futures_util::FutureExt;
         let host = host(Arc::new(Memory::default()));
-        let identity = IdentityHost::fixture();
+        let (identity, viewer) = IdentityHost::fixture_unread();
         let relay = "wss://relay.example";
         let old = host
             .discovery_generation(relay, Some(("old".into(), CancellationToken::new())))
@@ -1212,7 +1219,7 @@ mod tests {
                 header: Zeroizing::new("Bearer fixture".into()),
                 expires_at: Instant::now() + std::time::Duration::from_secs(60),
                 revision: host.snapshot().revision,
-                viewer: identity.viewer().await.unwrap(),
+                viewer,
                 relay: relay.into(),
                 refresh_at: Instant::now(),
                 received: Received::sample(),
@@ -1223,19 +1230,7 @@ mod tests {
             socket: false,
             server: Arc::downgrade(&host.0),
         };
-        let (start, started) = tokio::sync::oneshot::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        let signing = identity.clone();
-        let occupied = tokio::spawn(async move {
-            signing
-                .with_key(move |_, _| {
-                    let _ = start.send(());
-                    let _ = held.recv(); // Dropping release also frees the queue on panic.
-                    Ok(())
-                })
-                .await
-        });
-        started.await.unwrap();
+        let release = identity.hold();
         let admission = host.admit_authorization(&identity, &authorization);
         tokio::pin!(admission);
         assert!(admission.as_mut().now_or_never().is_none());
@@ -1248,7 +1243,6 @@ mod tests {
             admission.await.err().as_deref(),
             Some("Federated community discovery changed")
         );
-        occupied.await.unwrap().unwrap();
     }
     #[tokio::test]
     async fn ordinary_admission_is_fenced_before_dispatch_but_not_after_release() {
@@ -1998,34 +1992,34 @@ mod tests {
         use futures_util::FutureExt;
         let host = host(Arc::new(Memory::default()));
         signed_in(&host);
-        let identity = IdentityHost::fixture();
-        let authorization = protected(
-            &host,
-            &identity,
-            "wss://relay.example",
-            Instant::now() + std::time::Duration::from_secs(60),
-        )
-        .await;
-        let (started, observed) = tokio::sync::oneshot::channel();
-        let (release, held) = std::sync::mpsc::channel();
-        let signing = identity.clone();
-        let signer = tokio::spawn(async move {
-            signing
-                .with_key(move |_, _| {
-                    let _ = started.send(());
-                    let _ = held.recv();
-                    Ok(())
-                })
-                .await
-        });
-        observed.await.unwrap();
+        let (identity, viewer) = IdentityHost::fixture_unread();
+        let relay = "wss://relay.example";
+        let discovery = host.discovery_generation(relay, None).unwrap();
+        discovery.result.set(Ok(true)).unwrap();
+        let authorization = Authorization {
+            unsigned: None,
+            assertion: Some(Assertion {
+                header: Zeroizing::new("Bearer fixture".into()),
+                expires_at: Instant::now() + std::time::Duration::from_secs(60),
+                revision: host.snapshot().revision,
+                viewer,
+                relay: relay.into(),
+                refresh_at: Instant::now(),
+                received: Received::sample(),
+                server: Arc::downgrade(&host.0),
+            }),
+            relay: relay.into(),
+            discovery,
+            socket: false,
+            server: Arc::downgrade(&host.0),
+        };
+        let release = identity.hold();
         let admission = host.admit_response(&identity, &authorization, true);
         tokio::pin!(admission);
         assert!(admission.as_mut().now_or_never().is_none());
         host.retire(Status::SignedOut, None);
         release.send(()).unwrap();
         assert_eq!(admission.await.unwrap_err(), admission_retired(true));
-        signer.await.unwrap().unwrap();
     }
 
     #[tokio::test]
@@ -2568,7 +2562,7 @@ mod tests {
             state.restore_retry_at =
                 Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
         }
-        let identity = IdentityHost::fixture();
+        let (identity, _) = IdentityHost::fixture_unread();
         let url = Url::parse("https://relay.example/events").unwrap();
         // The first request stops in its viewer lookup.
         let release = identity.hold();
@@ -3204,5 +3198,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn admit_assertion_fails_cleanly_after_sign_out_or_key_rotation() {
+        use super::super::tests::{host, Memory};
+        let host = host(Arc::new(Memory::default()));
+        signed_in(&host);
+        let identity = IdentityHost::fixture_with_secret([7u8; 32]);
+        let viewer = identity.viewer().await.unwrap();
+        let assertion = Assertion {
+            header: Zeroizing::new("Bearer fixture".into()),
+            expires_at: Instant::now() + std::time::Duration::from_secs(60),
+            revision: host.snapshot().revision,
+            viewer,
+            relay: "wss://relay.example".into(),
+            refresh_at: Instant::now(),
+            received: Received::sample(),
+            server: Arc::downgrade(&host.0),
+        };
+        assert!(host.admit_assertion(&identity, &assertion).await.is_ok());
+
+        let (departing, fence) = identity.prepare_sign_out().unwrap();
+        assert!(departing.is_some());
+        assert!(host.admit_assertion(&identity, &assertion).await.is_err());
+        drop(fence);
+        assert!(host.admit_assertion(&identity, &assertion).await.is_ok());
+
+        identity.rotate_key_for_test([8u8; 32]);
+        assert!(host.admit_assertion(&identity, &assertion).await.is_err());
+
+        let rotated = Assertion {
+            viewer: identity.viewer().await.unwrap(),
+            ..assertion
+        };
+        assert!(host.admit_assertion(&identity, &rotated).await.is_ok());
+        identity.close();
+        assert!(host.admit_assertion(&identity, &rotated).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn admit_assertion_uses_cached_viewer_while_signing_lock_is_held() {
+        use super::super::tests::{host, Memory};
+        use futures_util::FutureExt;
+        let host = host(Arc::new(Memory::default()));
+        signed_in(&host);
+        let identity = IdentityHost::fixture_with_secret([7u8; 32]);
+        let viewer = identity.viewer().await.unwrap();
+        let assertion = Assertion {
+            header: Zeroizing::new("Bearer fixture".into()),
+            expires_at: Instant::now() + std::time::Duration::from_secs(60),
+            revision: host.snapshot().revision,
+            viewer,
+            relay: "wss://relay.example".into(),
+            refresh_at: Instant::now(),
+            received: Received::sample(),
+            server: Arc::downgrade(&host.0),
+        };
+        let _busy = identity.hold();
+        assert!(host
+            .admit_assertion(&identity, &assertion)
+            .now_or_never()
+            .is_some_and(|result| result.is_ok()));
     }
 }

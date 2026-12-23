@@ -1065,3 +1065,199 @@ async fn a_sign_out_fence_holds_off_identity_changes_and_never_reopens_a_closed_
     assert!(host.current_viewer().is_err());
     assert!(host.prepare_sign_out().is_err());
 }
+
+fn pubkey_for_secret(secret: [u8; 32]) -> String {
+    Keypair::from_secret_key(&SecretKey::from_secret_bytes(secret).unwrap())
+        .x_only_public_key()
+        .0
+        .to_string()
+}
+
+#[tokio::test]
+async fn sign_out_and_key_rotation_immediately_invalidate_viewer_snapshot_and_conversation_cache() {
+    let host = IdentityHost::fixture_with_secret([1u8; 32]);
+    let viewer_one = host.viewer().await.unwrap();
+    assert_eq!(host.cached_viewer(), Some(Ok(Some(viewer_one.clone()))));
+    assert_eq!(host.matches_cached_viewer(&viewer_one), Some(Ok(true)));
+
+    let agent_one = pubkey_for_secret([11u8; 32]);
+    let (still_current, observed) = std::sync::mpsc::channel();
+    let stale = host
+        .with_conversations({
+            let host = host.clone();
+            let peer = agent_one.clone();
+            move |conversations, _| {
+                let _ = conversations.conversation_key(&peer)?;
+                let viewer_two = host.rotate_key_for_test([2u8; 32]);
+                still_current.send(conversations.is_current()).unwrap();
+                Ok(viewer_two)
+            }
+        })
+        .await;
+    assert!(stale.is_err());
+    assert!(!observed.recv().unwrap());
+
+    let viewer_two = host.current_viewer().unwrap().unwrap();
+    assert_ne!(viewer_one, viewer_two);
+    assert_eq!(host.cached_viewer(), Some(Ok(Some(viewer_two.clone()))));
+    assert_eq!(host.matches_cached_viewer(&viewer_one), Some(Ok(false)));
+    assert_eq!(host.matches_cached_viewer(&viewer_two), Some(Ok(true)));
+
+    host.with_conversations({
+        let peer = agent_one.clone();
+        move |conversations, _| {
+            let _ = conversations.conversation_key(&peer)?;
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+
+    let (departing, fence) = host.prepare_sign_out().unwrap();
+    assert_eq!(departing, Some(viewer_two.clone()));
+    assert_eq!(host.current_viewer().unwrap(), Some(viewer_two.clone()));
+    assert!(matches!(host.cached_viewer(), Some(Err(_))));
+    assert!(matches!(
+        host.matches_cached_viewer(&viewer_two),
+        Some(Err(_))
+    ));
+    assert!(host.viewer().await.is_err());
+    assert!(host
+        .with_conversations({
+            let peer = agent_one.clone();
+            move |conversations, _| {
+                let _ = conversations.conversation_key(&peer)?;
+                Ok(())
+            }
+        })
+        .await
+        .is_err());
+
+    host.close();
+    drop(fence);
+    assert!(matches!(host.cached_viewer(), Some(Err(_))));
+    assert!(matches!(
+        host.matches_cached_viewer(&viewer_two),
+        Some(Err(_))
+    ));
+    assert!(host.viewer().await.is_err());
+}
+
+#[tokio::test]
+async fn cached_conversation_keys_decrypt_identically_to_nip44_decrypt_across_agents_and_viewers() {
+    let viewer_secrets = [[3u8; 32], [4u8; 32]];
+    let agent_secrets = [[21u8; 32], [22u8; 32], [23u8; 32]];
+    let host = IdentityHost::fixture_with_secret(viewer_secrets[0]);
+
+    for (viewer_index, viewer_secret) in viewer_secrets.iter().enumerate() {
+        let viewer_hex = if viewer_index == 0 {
+            host.viewer().await.unwrap()
+        } else {
+            host.rotate_key_for_test(*viewer_secret)
+        };
+        let viewer_nostr_secret = NostrSecretKey::from_slice(viewer_secret).unwrap();
+        let viewer_nostr_public = NostrPublicKey::from_hex(&viewer_hex).unwrap();
+
+        for (agent_index, agent_secret) in agent_secrets.iter().enumerate() {
+            let agent_hex = pubkey_for_secret(*agent_secret);
+            let agent_nostr_secret = NostrSecretKey::from_slice(agent_secret).unwrap();
+            let agent_nostr_public = NostrPublicKey::from_hex(&agent_hex).unwrap();
+
+            for message_index in 0..3 {
+                let plaintext = format!(
+                    r#"{{"kind":"tool_progress","viewer":{viewer_index},"agent":{agent_index},"seq":{message_index}}}"#
+                );
+                let ciphertext = nip44::encrypt(
+                    &agent_nostr_secret,
+                    &viewer_nostr_public,
+                    &plaintext,
+                    nip44::Version::V2,
+                )
+                .unwrap();
+                let reference =
+                    nip44::decrypt(&viewer_nostr_secret, &agent_nostr_public, &ciphertext).unwrap();
+                let cached = host
+                    .with_conversations({
+                        let peer = agent_hex.clone();
+                        move |conversations, _| {
+                            let conversation = conversations.conversation_key(&peer)?;
+                            decrypt_with_conversation(&conversation, &ciphertext)
+                        }
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(cached, reference);
+                assert_eq!(cached, plaintext);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn cached_conversation_keys_are_zeroized_on_eviction_rotation_and_sign_out() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+
+    let host = IdentityHost::fixture_with_secret([6u8; 32]);
+    let peer_a = pubkey_for_secret([31u8; 32]);
+
+    let first_weak = {
+        let first = host
+            .with_conversations({
+                let peer = peer_a.clone();
+                move |conversations, _| conversations.conversation_key(&peer)
+            })
+            .await
+            .unwrap();
+        assert_zeroize_on_drop(&*first);
+        Arc::downgrade(&first)
+    };
+    assert_eq!(first_weak.strong_count(), 1);
+
+    host.rotate_key_for_test([7u8; 32]);
+    assert_eq!(first_weak.strong_count(), 0);
+    assert!(first_weak.upgrade().is_none());
+
+    let evicted_weak = {
+        let entry = host
+            .with_conversations({
+                let peer = peer_a.clone();
+                move |conversations, _| conversations.conversation_key(&peer)
+            })
+            .await
+            .unwrap();
+        assert_zeroize_on_drop(&*entry);
+        Arc::downgrade(&entry)
+    };
+    assert_eq!(evicted_weak.strong_count(), 1);
+
+    for index in 1..=MAX_CONVERSATION_KEYS {
+        let mut bytes = [0u8; 32];
+        bytes[24..32].copy_from_slice(&(index as u64 + 1000).to_be_bytes());
+        let peer = pubkey_for_secret(bytes);
+        host.with_conversations(move |conversations, _| {
+            let _ = conversations.conversation_key(&peer)?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(evicted_weak.strong_count(), 0);
+    assert!(evicted_weak.upgrade().is_none());
+
+    let sign_out_weak = {
+        let entry = host
+            .with_conversations({
+                let peer = peer_a.clone();
+                move |conversations, _| conversations.conversation_key(&peer)
+            })
+            .await
+            .unwrap();
+        assert_zeroize_on_drop(&*entry);
+        Arc::downgrade(&entry)
+    };
+    assert_eq!(sign_out_weak.strong_count(), 1);
+
+    host.close();
+    assert_eq!(sign_out_weak.strong_count(), 0);
+    assert!(sign_out_weak.upgrade().is_none());
+}
