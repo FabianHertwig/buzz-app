@@ -948,36 +948,66 @@ it("reading a mark the relay has not answered does not read a muted channel agai
   expect(JSON.stringify(h.relay.writes())).not.toContain("mark_through");
 });
 
-it("reading a marked latest reply and its thread from Activity reads the thread once", async () => {
-  const h = markable();
-  await h.unread.ensure();
-  h.relay.write(
-    applied(1, [{ ...threadRow(h.top.id, CHANNEL), unread_from: h.reply.id }]),
-  );
-  h.relay.write(applied(1));
-  h.relay.write(applied(1));
-  await h.mark(CHANNEL, h.reply.id);
-  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
-  await new Promise((resolve) => setTimeout(resolve));
-  const messageId = h.reply.id;
-  const steps = h.unread.prepareReadThrough([
-    { target: { kind: "message", channelId: CHANNEL, messageId }, messageId },
-    {
-      target: { kind: "thread", channelId: CHANNEL, rootId: h.top.id },
-      messageId,
-    },
-  ]);
-  for (const step of steps) {
-    await step();
+it.each([
+  ["once, for its latest reply", true],
+  ["again through what was read before the mark, for an earlier reply", false],
+])(
+  "reading a marked reply and its thread from Activity reads the thread %s",
+  async (_, latest) => {
+    const h = markable();
+    await h.unread.ensure();
+    // The saved list has the thread read through its preview.
+    const newest = latest ? h.reply.id : hex("b");
+    h.relay.read({
+      rows: [threadRow(h.top.id, CHANNEL, { unread: false, preview: newest })],
+      totals: totals(),
+      marker: "200.1",
+    });
+    await vi.waitFor(() =>
+      expect(
+        h.session.relayActivity?.snapshot().rows.get(`thread:${h.top.id}`)
+          ?.readThrough,
+      ).toBe(newest),
+    );
+    h.relay.write(
+      applied(1, [
+        { ...threadRow(h.top.id, CHANNEL), unread_from: h.reply.id },
+      ]),
+    );
+    h.relay.write(applied(latest ? 1 : 2));
+    h.relay.write(applied(1));
+    await h.mark(CHANNEL, h.reply.id);
+    await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
     await new Promise((resolve) => setTimeout(resolve));
-  }
-  await vi.waitFor(() =>
-    expect(h.relay.writes().slice(1)).toMatchObject([
-      { body: { intents: [{ type: "mark_read" }] } },
-      { body: { intents: [{ type: "mark_through", message_id: messageId }] } },
-    ]),
-  );
-});
+    const messageId = h.reply.id;
+    const steps = h.unread.prepareReadThrough([
+      { target: { kind: "message", channelId: CHANNEL, messageId }, messageId },
+      {
+        target: { kind: "thread", channelId: CHANNEL, rootId: h.top.id },
+        messageId,
+      },
+    ]);
+    for (const step of steps) {
+      await step();
+      await new Promise((resolve) => setTimeout(resolve));
+    }
+    await vi.waitFor(() =>
+      expect(h.relay.writes().slice(1)).toMatchObject([
+        {
+          body: {
+            intents: [
+              ...(latest ? [] : [{ type: "mark_through", message_id: newest }]),
+              { type: "mark_read" },
+            ],
+          },
+        },
+        {
+          body: { intents: [{ type: "mark_through", message_id: messageId }] },
+        },
+      ]),
+    );
+  },
+);
 
 it("undoing one message's read leaves later messages read on the relay", async () => {
   const h = markable();
@@ -1534,6 +1564,7 @@ it("a thread's first message marked in both places stays marked when only the ch
 
 it.each([
   ["is cleared once its message loads", undefined],
+  ["is cleared though its Solo chat became a channel", "solo"],
   ["stays when another window has marked it since", "window"],
   ["stays while its thread is unread from it", "thread"],
 ] as const)(
@@ -1564,7 +1595,8 @@ it.each([
       messageId: plain.id,
     });
     first.dispose();
-    const h = start([{ ...row, unread_from: plain.id }], first.journal());
+    const kind = again === "solo" ? "solo" : "channel";
+    const h = start([{ ...row, kind, unread_from: plain.id }], first.journal());
     await h.session.unread.ensure();
     if (again === "window") h.markUnreadElsewhere(`msg:${plain.id}`);
     const read = conversationRow(CHANNEL, {
@@ -1587,7 +1619,9 @@ it.each([
       h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)
         ?.unread,
     ).toBe(false);
-    expect(`msg:${plain.id}` in h.localUnread()).toBe(!!again);
+    expect(`msg:${plain.id}` in h.localUnread()).toBe(
+      again === "window" || again === "thread",
+    );
     if (again !== "thread") return;
     h.relay.read({
       rows: [read, { ...thread, unread: false }],

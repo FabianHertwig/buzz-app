@@ -640,8 +640,9 @@ type MessageMark = {
   readonly scope: ActivityTarget;
   /** What was sent; undefined for a mark the cached list already had. */
   readonly intent: ReadIntent | undefined;
-  /** The visits to its channel open when it was marked. */
-  readonly visits: Set<object>;
+  /** The visits to its channel open when it was marked. One that leaves while
+   * a read saves still counts. */
+  readonly visits: WeakSet<object>;
   /** The message the row was read through before the mark, unless the row was
    * already unread then: reading through it again reads nothing new. */
   readonly through: string | undefined;
@@ -676,7 +677,6 @@ class MessageMarks {
 
   leave(visit: object) {
     this.visits.delete(visit);
-    for (const { visits } of this.marks.values()) visits.delete(visit);
   }
 
   private key(scope: ActivityTarget, messageId: string) {
@@ -696,7 +696,7 @@ class MessageMarks {
       messageId,
       scope,
       intent,
-      visits: new Set(visits.map(([visit]) => visit)),
+      visits: new WeakSet(visits.map(([visit]) => visit)),
       through: earlier
         ? earlier.through
         : row?.unread
@@ -730,7 +730,7 @@ class MessageMarks {
         messageId,
         scope,
         intent: undefined,
-        visits: new Set(),
+        visits: new WeakSet(),
         through: undefined,
         namedAt: row.readAt,
         revision,
@@ -815,7 +815,7 @@ class MessageMarks {
    * Any other stays until it is read here. In shadow mode only its hold ends;
    * what this device shows is not the relay's to change. */
   settle() {
-    for (const [key, mark] of this.marks) {
+    for (const [key, mark] of [...this.marks]) {
       const { messageId, scope, intent } = mark;
       const row = this.store.confirmedRow(scope);
       if (!row) continue;
@@ -827,8 +827,9 @@ class MessageMarks {
         (row.readThrough === messageId ||
           (row.readAt !== undefined && row.readAt > mark.namedAt));
       if (!readOnRelay(row) && !reached) continue;
+      // While this mark is still listed, so its own place is not taken again.
+      if (this.display === "relay") this.restore(messageId, mark.revision);
       this.marks.delete(key);
-      this.restore(messageId, mark.revision);
       if (
         this.display === "relay" &&
         // Marked in its other place too, it stays marked for that one.
@@ -1071,9 +1072,6 @@ function relayReading(
           intents
             .messages([id])
             .some(({ target }) => marks.holds(target, stay));
-        const before = new Set(
-          messageIds.filter((id) => tagsYou(id) && held(id)),
-        );
         const read = (await handle.observe(messageIds)) ?? [];
         // One check per row, so a batch keeps every message it sends.
         const scopes = new Map<
@@ -1081,7 +1079,7 @@ function relayReading(
           { target: ActivityTarget; ids: string[] }
         >();
         for (const { target, messageId } of intents.messages(
-          read.filter((id) => tagsYou(id) && !before.has(id) && !held(id)),
+          read.filter((id) => tagsYou(id) && !held(id)),
         )) {
           const scope = scopes.get(scopeKeyOf(target)) ?? { target, ids: [] };
           scope.ids.push(messageId);
@@ -1099,12 +1097,9 @@ function relayReading(
         const target: ReadTarget = root
           ? { kind: "thread", channelId, rootId: root }
           : { kind: "channel", channelId };
-        const held = () => marks.holds(activityTarget(target), stay);
-        // Leaving while this saves ends the hold, so check before it too.
-        const before = held();
         const read = (await handle.catchUp(messageId, replyRoot)) ?? false;
         if (!read) return false;
-        if (before || held()) return true;
+        if (marks.holds(activityTarget(target), stay)) return true;
         send(
           unsent(
             "mark_through",
@@ -1132,10 +1127,8 @@ function readMarks(
     steps.flatMap(({ target }) =>
       target.kind === "message" ? [target.messageId] : [],
     );
-  const rowScopes = (steps: Steps) =>
-    steps.flatMap(({ target }) =>
-      target.kind === "message" ? [] : [scopeKeyOf(activityTarget(target))],
-    );
+  const place = (target: ActivityTarget, messageId: string | undefined) =>
+    `${scopeKeyOf(target)}:${messageId}`;
   /** Call before saving `steps`, and the result with how many were saved.
    * `action` is every step of the click, when each is saved on its own. */
   const track = (steps: Steps, action?: Steps) => {
@@ -1153,13 +1146,20 @@ function readMarks(
               },
             ],
       );
-      const through = new Set(rowScopes(action ?? done));
+      const through = new Set(
+        (action ?? done).flatMap(({ target, messageId }) =>
+          target.kind === "message"
+            ? []
+            : [place(activityTarget(target), messageId)],
+        ),
+      );
       send([
         ...rows,
-        // A row this action reads through needs no reading again.
+        // This action already reads the row through the same message.
         ...read(messagesOf(done)).filter(
-          ({ type, target }) =>
-            type !== "mark_through" || !through.has(scopeKeyOf(target)),
+          (intent) =>
+            intent.type !== "mark_through" ||
+            !through.has(place(intent.target, intent.messageId)),
         ),
       ]);
     };
