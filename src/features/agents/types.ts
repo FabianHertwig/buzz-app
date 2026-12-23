@@ -679,8 +679,6 @@ export type AgentHandle = Readonly<{
   threadsApart?(channel: string): boolean | undefined;
   /** Whether `root` in `channel` is a saved routed-subthread anchor for this agent. */
   isRoutedSubthread?(channel: string, root: string): boolean;
-  /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
-  isTaskThread?(channel: string, root: string): boolean;
   /** On a run's handle only: as `BuzzClient.quietOwnerMentions`. */
   quietOwnerMentions?(
     channel: string,

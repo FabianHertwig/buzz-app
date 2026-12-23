@@ -2964,8 +2964,7 @@ it("shows channel actions with artwork and help below details for the row that s
           onToggle={() => {}}
           {...(id === channel.id
             ? { headerCreateAction: { label: "Log call", onActivate() {} } }
-            : // Plugins built before headerCreateAction pass onNewTask.
-              { onNewTask() {} })}
+            : {})}
           headerMenuActions={
             id === channel.id
               ? [
@@ -2992,7 +2991,7 @@ it("shows channel actions with artwork and help below details for the row that s
     within(await screen.findByRole("menu"))
       .getAllByRole("menuitem")
       .map((item) => item.textContent),
-  ).toEqual(["New task", "View channel details"]);
+  ).toEqual(["View channel details"]);
   await user.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 
@@ -3921,8 +3920,13 @@ it("renders native workspace controls for an independent source without consumin
           >
             <button type="button">Work item</button>
           </Workspace>
-          {/* Plugins built before headerCreateAction pass onNewTask. */}
-          <Workspace id="other" onNewTask={() => create("other")}>
+          <Workspace
+            id="other"
+            headerCreateAction={{
+              label: "Log call",
+              onActivate: () => create("other"),
+            }}
+          >
             <button type="button">Other item</button>
           </Workspace>
         </>
@@ -3943,11 +3947,11 @@ it("renders native workspace controls for an independent source without consumin
 
   await user.click(screen.getByRole("button", { name: "New doc in Work" }));
   expect(create).toHaveBeenCalledExactlyOnceWith("work");
-  await user.click(screen.getByRole("button", { name: "New task in Other" }));
+  await user.click(screen.getByRole("button", { name: "Log call in Other" }));
   expect(create).toHaveBeenLastCalledWith("other");
-  // Plugins built before contentLabel keep the "tasks" disclosure.
+  // Without contentLabel, the disclosure still has a name.
   expect(
-    screen.getByRole("button", { name: "Hide tasks in Other" }),
+    screen.getByRole("button", { name: "Hide content in Other" }),
   ).toBeVisible();
 
   await user.click(screen.getByRole("button", { name: "Open Work summary" }));

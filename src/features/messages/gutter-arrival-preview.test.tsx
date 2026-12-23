@@ -22,7 +22,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Contribution } from "../../plugins/contributions";
-import { SubtaskIcon } from "../../shared/design-system/icons";
+import { FlagIcon } from "../../shared/design-system/icons";
 import { stubAvatarBrowserApis } from "../agents/avatar-testing";
 import type {
   ConversationExtensions,
@@ -217,7 +217,7 @@ function HarnessView({
             revision: "one",
             title: "Task",
             matches: (row) => row.content.startsWith("Task:"),
-            badge: SubtaskIcon,
+            badge: FlagIcon,
             open: (message) => {
               onMarkActivated?.(message);
               if (!message.content.startsWith("Task:")) return false;

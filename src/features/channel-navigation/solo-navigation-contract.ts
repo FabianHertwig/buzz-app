@@ -143,8 +143,8 @@ export type SoloRegionProps = Readonly<{
     channelGroupExpandable?: true;
     /** Workspace and ChannelGroup accept entries for their Solo overflow menus. */
     headerMenuActions?: true;
-    /** Workspace and ChannelGroup accept `headerCreateAction`. Older hosts take
-     * only the deprecated `onNewTask`. */
+    /** Workspace and ChannelGroup accept `headerCreateAction`. Older hosts
+     * ignore it. */
     headerCreateAction?: true;
     /** Workspace accepts `contentLabel`. Older hosts call its content "tasks". */
     workspaceContentLabel?: true;
@@ -212,10 +212,6 @@ export type SoloChannelGroupProps = Readonly<{
    * placement the host shows only the button, which narrow rows hide, and adds
    * no Actions menu item. */
   headerCreateAction?: SoloHeaderCreateAction | undefined;
-  /** @deprecated Use `headerCreateAction` where `ui.headerCreateAction` is
-   * true. Shown as a create action labelled "New task"; ignored when
-   * `headerCreateAction` is set. */
-  onNewTask?(): void;
   headerLeading?: SoloHeaderLeading | undefined;
   /** Team-row placement only: controls after the channel name, in order. Other placements ignore them. */
   rowControls?: readonly SoloRowControl[] | undefined;
@@ -244,15 +240,11 @@ export type SoloWorkspaceProps = Readonly<{
   selected?: boolean;
   onSelect?(): void;
   headerCreateAction?: SoloHeaderCreateAction | undefined;
-  /** @deprecated Use `headerCreateAction` where `ui.headerCreateAction` is
-   * true. Shown as a create action labelled "New task"; ignored when
-   * `headerCreateAction` is set. */
-  onNewTask?(): void;
   /** What the disclosure calls this content: a short plural noun in lower
    * case, such as "docs". The host names the disclosure "Show <label> in
    * <workspace name>" or "Hide …", and "Show <label> and chats in …" when the
    * workspace also lists its chats. Pass it where `ui.workspaceContentLabel`
-   * is true. Without it, the host uses the deprecated label "tasks". */
+   * is true. Without it, the host says "content". */
   contentLabel?: string | undefined;
   headerLeading?: SoloHeaderLeading | undefined;
   headerMenuActions?: readonly SoloHeaderMenuAction[] | undefined;
