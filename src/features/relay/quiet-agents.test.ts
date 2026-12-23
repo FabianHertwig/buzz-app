@@ -22,6 +22,14 @@ import {
   flush,
   signed,
 } from "./testing";
+import {
+  conversationRow,
+  threadRow,
+  totals,
+  firstPage,
+  memoryStorage,
+  applied,
+} from "./activity-relay-fixture";
 import { SOLO_LABEL } from "../solo/labels";
 
 const ORIGIN = "https://relay.example.com";
@@ -100,7 +108,7 @@ function setup(
     /** Messages a read by id finds, as a background lookup asks. */
     stored?: readonly RelayEvent[];
     /** Enable relay Activity mode so local tags auto-follow threads. */
-    relayActivity?: boolean;
+    relayPage?: ReturnType<typeof firstPage>;
   } = {},
 ) {
   const viewer = keypair(),
@@ -122,18 +130,15 @@ function setup(
           filters.some((filter) => filter.ids?.includes(event.id)),
         ),
       media: () => undefined,
-      ...(options.relayActivity
+      ...(options.relayPage
         ? {
             activityApi: {
-              request: async () =>
-                Response.json({
-                  rows: [],
-                  removed: [],
-                  totals: { channel: 0, dm: 0, solo: 0, thread: 0, mention: 0 },
-                  next: null,
-                  marker: "1.0",
-                  reset: false,
-                }),
+              request: async (_path: string, body?: unknown) =>
+                body
+                  ? Response.json(
+                      applied((body as { intents: unknown[] }).intents.length),
+                    )
+                  : Response.json(options.relayPage),
             },
           }
         : {}),
@@ -153,7 +158,16 @@ function setup(
     },
     {
       readStateFloor: () => 0,
-      ...(options.relayActivity ? { activityMode: "on" as const } : {}),
+      ...(options.relayPage
+        ? {
+            activityMode: "on" as const,
+            activityStorage: memoryStorage(undefined, {
+              v: 1,
+              carried: true,
+              mutesMoved: true,
+            }),
+          }
+        : {}),
       quietAgents: lists.registry,
       readStateStorage: {
         capture: async () => journal && readJournal(journal, viewer.pubkey),
@@ -374,7 +388,7 @@ it("agent mentions stay quiet unless an overlapping list counts them, then count
 });
 
 it("reclassifying a tagging agent as quiet drops its automatic thread follow", async () => {
-  const h = setup({ relayActivity: true });
+  const h = setup({ relayPage: firstPage([], { totals: totals() }) });
   await vi.waitFor(() =>
     expect(h.session.relayActivity?.snapshot().status).toBe("ready"),
   );
@@ -568,6 +582,77 @@ it("a mention keeps the setting last in effect when its list goes after the inde
   list.mentions("quiet");
   list.remove();
   expect(h.count("room")).toBe(0);
+});
+
+it("a quiet post cannot bring back a read thread or Solo chat in Activity", async () => {
+  const rows: Record<string, unknown>[] = [];
+  const h = setup({
+    relayPage: firstPage(rows, { totals: totals({ solo: 1, thread: 1 }) }),
+  });
+  const root = message(h.viewer, "room", "question", 10);
+  const tags = [["e", root.id, "", "reply"]];
+  const reply = message(h.person, "room", "answer", 11, tags);
+  const chat = message(h.person, "solo", "result", 12);
+  const quiet = message(h.agent, "room", "status", 13, tags);
+  const update = message(h.agent, "solo", "status", 14);
+  rows.push(
+    threadRow(root.id, "room", { preview: quiet.id }),
+    conversationRow("solo", { kind: "solo", preview: update.id }),
+  );
+  await h.profiles();
+  h.emit([
+    roster(h.relay, "solo", [h.viewer.pubkey, h.agent.pubkey]),
+    metadata(h.relay, "solo", "Solo", 1_700_000_000, [
+      ["t", "stream"],
+      ["t", SOLO_LABEL],
+    ]),
+  ]);
+  const list = h.lists.add(
+    "example-ci",
+    [{ channelId: "room", rootId: root.id }, { channelId: "solo" }],
+    "count",
+  );
+  await h.unread.ensure();
+  h.emit([root, reply, chat]);
+  const unread = () =>
+    h.unread.inbox().items.filter((item) => item.unreadCount);
+  expect(unread()).toHaveLength(2);
+  await h.unread.markMessageRead("room", reply.id);
+  await h.unread.markMessageRead("solo", chat.id);
+  await flush();
+  // Neither preview has been retained yet. Policy alone must refresh
+  // subscribers, even though the same local items and relay rows remain.
+  const seen: number[] = [];
+  onTestFinished(h.unread.subscribeInbox(() => seen.push(unread().length)));
+  expect(unread()).toEqual([]);
+  list.set([]);
+  expect(seen.at(-1)).toBe(2);
+  list.set([
+    { channelId: "room", rootId: root.id },
+    { channelId: "solo", rootId: update.id },
+  ]);
+  expect(seen.at(-1)).toBe(0);
+  seen.length = 0;
+  h.emit([quiet, update]);
+  await flush();
+  expect(
+    Array.from(h.session.relayActivity?.snapshot().rows.values() ?? []).filter(
+      (row) => row.unread,
+    ),
+  ).toHaveLength(2);
+  expect(h.unread.inbox().items).toHaveLength(2);
+  expect(seen.at(-1)).toBe(0);
+  expect(unread()).toEqual([]);
+  list.remove();
+  expect(unread()).toEqual([]);
+  h.lists.add("mentions", [{ channelId: "room" }], "count");
+  h.emit([
+    message(h.agent, "room", "please review", 15, [
+      ...tags,
+      ["p", h.viewer.pubkey],
+    ]),
+  ]);
+  expect(unread().map((item) => item.preview)).toEqual(["please review"]);
 });
 
 it("a Solo chat's row never shows a quiet agent message", async () => {

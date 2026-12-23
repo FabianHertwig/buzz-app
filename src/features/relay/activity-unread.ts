@@ -252,14 +252,20 @@ const locallyUnread = (item: InboxItem) =>
 /** Whether the relay lists unread the row `item` stands for: its thread's, or
  * a DM's or Solo chat's own. A channel's row can't say which of its messages
  * is unread, so an item for one top-level message has none. */
-function itemUnreadOnRelay(item: InboxItem, index: RowIndex): boolean {
+function itemUnreadOnRelay(
+  item: InboxItem,
+  index: RowIndex,
+  quiet?: (row: ActivityRow) => boolean,
+): boolean {
   if (item.target.kind !== "channel" && !item.timeline) {
     const rootId =
       item.target.kind === "thread" ? item.target.rootId : item.rootId;
-    return !!rootId && !!index.thread.get(rootId)?.unread;
+    const row = rootId && index.thread.get(rootId);
+    return !!row && row.unread && !quiet?.(row);
   }
   const conversation = index.conversation.get(item.channelId);
-  if (conversation?.unread) return true;
+  if (conversation?.unread)
+    return conversation.kind !== "solo" || !quiet?.(conversation);
   // A DM's replies share its item. A Solo chat's threads have their own.
   return (
     conversation?.kind === "dm" &&
@@ -269,8 +275,12 @@ function itemUnreadOnRelay(item: InboxItem, index: RowIndex): boolean {
 
 /** An item shown unread once the relay lists its row as unread, as when
  * another device flagged it: local evidence alone has it read. */
-const relayUnread = (item: InboxItem, index: RowIndex): InboxItem =>
-  !locallyUnread(item) && itemUnreadOnRelay(item, index)
+const relayUnread = (
+  item: InboxItem,
+  index: RowIndex,
+  quiet?: (row: ActivityRow) => boolean,
+): InboxItem =>
+  !locallyUnread(item) && itemUnreadOnRelay(item, index, quiet)
     ? Object.freeze({ ...item, unreadCount: 1 })
     : item;
 
@@ -372,6 +382,10 @@ export type ActivityUnreadOptions = Readonly<{
   /** Folded Inbox preview and verified root lookup from `createUnread`, so
    * device-marked previews reuse the exact same projection as `inbox()`. */
   projection?: MessageProjectionLookup;
+  quietAgents?: {
+    suppress(row: ActivityRow): boolean;
+    onChange(listener: () => void): void;
+  };
   /** `"relay"` (default) shows relay row state in the UI; `"local"` keeps
    * NIP-RS row state while still forwarding marks to the relay store. */
   display?: "local" | "relay";
@@ -655,6 +669,7 @@ function rowViews(
   store: ActivityStore,
   event: EventLookup,
   projection?: MessageProjectionLookup,
+  quietAgents?: ActivityUnreadOptions["quietAgents"],
 ) {
   const isMarked = (channelId: string, messageId: string) =>
     !!base.attention(channelId, messageId).marked;
@@ -667,13 +682,26 @@ function rowViews(
   const messageView = memo((snapshot: UnreadSnapshot) =>
     messageSnapshot(snapshot),
   );
-  const inboxView = memo((inbox: InboxSnapshot, index: RowIndex) =>
-    Object.freeze({
-      ...inbox,
-      items: inbox.items.map((item) =>
-        relayUnread(relayRead(item, index, isMarked, projection), index),
-      ),
-    }),
+  // A retained preview can change classification without changing either
+  // the locally counted items or the relay rows.
+  const listeners = new Set<() => void>();
+  let quietRevision = 0;
+  quietAgents?.onChange(() => {
+    quietRevision++;
+    for (const listener of [...listeners]) listener();
+  });
+  const inboxView = memo(
+    (inbox: InboxSnapshot, index: RowIndex, _quietRevision: number) =>
+      Object.freeze({
+        ...inbox,
+        items: inbox.items.map((item) =>
+          relayUnread(
+            relayRead(item, index, isMarked, projection),
+            index,
+            quietAgents?.suppress,
+          ),
+        ),
+      }),
   );
   const activityView = memo(
     (activity: ThreadActivitySnapshot, index: RowIndex) => {
@@ -725,10 +753,19 @@ function rowViews(
       both(base.subscribe(target, listener), listener),
     inbox() {
       const inbox = base.inbox();
-      return rows.loaded() ? inboxView("inbox", inbox, rows.index()) : inbox;
+      return rows.loaded()
+        ? inboxView("inbox", inbox, rows.index(), quietRevision)
+        : inbox;
     },
-    subscribeInbox: (listener: () => void) =>
-      both(base.subscribeInbox(listener), listener),
+    subscribeInbox(listener: () => void) {
+      const notify = () => listener();
+      listeners.add(notify);
+      const stop = both(base.subscribeInbox(listener), listener);
+      return () => {
+        listeners.delete(notify);
+        stop();
+      };
+    },
     activity(channelId: string) {
       const activity = base.activity(channelId);
       if (!rows.loaded()) return activity;
@@ -1164,6 +1201,7 @@ export function createActivityUnread({
   viewer,
   event,
   projection,
+  quietAgents,
   display = "relay",
   connection = () => 0,
   markChannelsReadThrough,
@@ -1180,7 +1218,7 @@ export function createActivityUnread({
   return Object.freeze<UnreadCapability>({
     ...base,
     ...(display === "relay"
-      ? rowViews(base, rows, store, event, projection)
+      ? rowViews(base, rows, store, event, projection, quietAgents)
       : {}),
     reading: relayReading(
       store,

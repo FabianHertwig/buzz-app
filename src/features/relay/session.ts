@@ -2503,6 +2503,26 @@ export function createRelaySession(
         viewer: transport?.viewer ?? "",
         event: unread.event,
         projection: unread.messageProjection,
+        ...(quietAgents && {
+          quietAgents: {
+            suppress({ channelId, rootId, preview }) {
+              // A retained quiet message stays quiet after list removal.
+              // While a named preview loads, rely on local unread evidence.
+              if (preview && unread.agentQuiet(preview.id) === "quiet")
+                return true;
+              return (
+                !!quietAgents.match(channelId, rootId ?? preview?.id) &&
+                (!preview || !unread.event(preview.id))
+              );
+            },
+            onChange(listener) {
+              stopActivityQuiet.push(
+                unread.subscribeQuietAgents(listener),
+                quietAgents.subscribe(listener),
+              );
+            },
+          },
+        }),
         display: activityMode === "on" ? "relay" : "local",
         connection: () => liveGeneration,
         markChannelsReadThrough: unread.markChannelsReadThrough,
