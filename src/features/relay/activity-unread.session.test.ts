@@ -906,6 +906,80 @@ it("undoing one message's read leaves later messages read on the relay", async (
   );
 });
 
+it("reading a thread's first message reads a reply marked in the channel and in the thread, in both", async () => {
+  const h = markable();
+  await h.unread.ensure();
+  const both = message(h.peer, CHANNEL, "both", 13, [
+    ["e", h.top.id, "", "reply"],
+    ["broadcast", "1"],
+  ]);
+  h.receive([both]);
+  h.relay.write(applied(1));
+  h.relay.write(applied(1));
+  h.relay.write(applied(4));
+  const target = {
+    kind: "message",
+    channelId: CHANNEL,
+    messageId: both.id,
+  } as const;
+  await h.unread.markUnreadLocal(target);
+  await h.unread.markUnreadLocal(target, h.top.id);
+  await h.unread.markMessageRead(CHANNEL, h.top.id);
+  const through = () =>
+    h.relay
+      .writes()
+      .flatMap(
+        ({ body }) =>
+          (body as { intents: { type: string; target: object }[] }).intents,
+      )
+      .filter(({ type }) => type === "mark_through")
+      .map((intent) => intent.target);
+  await vi.waitFor(() =>
+    expect(through()).toEqual([
+      { channel_id: CHANNEL },
+      { channel_id: CHANNEL, root_id: h.top.id },
+    ]),
+  );
+});
+
+it("posting here leaves a mark and its hold in place when the relay names no message", async () => {
+  const h = markable();
+  await h.unread.ensure();
+  const row = conversationRow(CHANNEL, { preview: h.plain.id });
+  h.relay.write(applied(1, [{ ...row, unread_from: null }]));
+  const reading = h.unread.reading(CHANNEL, undefined, {});
+  await h.mark(CHANNEL, h.plain.id);
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
+  await new Promise((resolve) => setTimeout(resolve));
+  h.session.messages.send(CHANNEL, "mine");
+  await vi.waitFor(() => expect(h.published).toHaveLength(1));
+  h.receive(h.published, { phase: "live", channelId: CHANNEL });
+  const now = Math.floor(Date.now() / 1000);
+  const next = message(h.peer, CHANNEL, "next", now + 1);
+  h.receive([next], { phase: "live", channelId: CHANNEL });
+  await reading.catchUp(next.id);
+  await new Promise((resolve) => setTimeout(resolve));
+  expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBe(true);
+  expect(h.relay.writes()).toHaveLength(1);
+});
+
+it("a mark already read on another device when the relay answers is cleared by the next list read", async () => {
+  vi.useFakeTimers();
+  const h = markable();
+  await h.unread.ensure();
+  const row = conversationRow(CHANNEL, {
+    unread: false,
+    preview: h.plain.id,
+  });
+  h.relay.write(applied(1, [row]));
+  await h.mark(CHANNEL, h.plain.id);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBe(true);
+  h.relay.read({ rows: [row], totals: totals(), marker: "200.1" });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBeUndefined();
+});
+
 it("a read on another device clears only the mark the relay had", async () => {
   vi.useFakeTimers();
   const h = markable();
@@ -969,10 +1043,6 @@ it("a mark read on another device while the app was closed is cleared once its m
   await h.session.unread.ensure();
   await vi.advanceTimersByTimeAsync(60_000);
   h.receive([plain]);
-  h.receive([message(peer, CHANNEL, "later", 20)], {
-    phase: "live",
-    channelId: CHANNEL,
-  });
   await vi.advanceTimersByTimeAsync(0);
   expect(h.session.unread.attention(CHANNEL, plain.id).marked).toBeUndefined();
 });

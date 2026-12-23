@@ -634,8 +634,6 @@ type MessageMark = {
   readonly through: string | undefined;
   /** Set once the relay shows the mark: what the row was then read through. */
   shown?: { through: string | undefined };
-  /** Read on another device, and not cleared here yet. */
-  ended?: boolean;
 };
 
 /** Messages marked unread. The visit that marked one never reads its scope on
@@ -709,8 +707,7 @@ class MessageMarks {
   private unread(target: ActivityTarget) {
     const key = scopeKeyOf(target);
     return [...this.marks.values()].filter(
-      (mark) =>
-        !mark.ended && scopeKeyOf(mark.scope) === key && this.saved(mark),
+      (mark) => scopeKeyOf(mark.scope) === key && this.saved(mark),
     );
   }
 
@@ -754,30 +751,31 @@ class MessageMarks {
     for (const [key, mark] of this.marks) {
       const { messageId, scope, intent } = mark;
       const row = this.store.confirmedRow(scope);
-      if (!mark.ended) {
-        if (!row || (intent && !this.store.applied(intent))) continue;
-        const through = row.readThrough;
-        const read = readOnRelay(row);
-        mark.ended = mark.shown
-          ? read || (!!through && through !== mark.shown.through)
-          : // Read before the mark's answer came: only a later list read tells
-            // it from the row as it was before the mark.
-            read && !!intent && this.store.readSince(intent);
+      if (!row || (intent && !this.store.applied(intent))) continue;
+      const through = row.readThrough;
+      const read = readOnRelay(row);
+      const ended = mark.shown
+        ? read || (!!through && through !== mark.shown.through)
+        : // Read before the mark's answer came: only a later list read tells
+          // it from the row as it was before the mark.
+          read && !!intent && this.store.readSince(intent);
+      if (!ended) {
         if (mark.shown || row.unread || row.unreadFrom)
           mark.shown = { through };
-        if (!mark.ended) continue;
+        continue;
       }
-      // One from before a restart may not have loaded yet.
-      if (this.display === "relay" && !intent && !this.saved(mark)) continue;
       this.marks.delete(key);
-      if (this.display === "relay" && this.saved(mark))
+      if (this.display === "relay")
         void this.base
           .clearUnreadLocal({
             kind: "message",
             channelId: scope.channelId,
             messageId,
           })
-          .catch(() => {});
+          .catch(() => {
+            // The channel may not be readable yet: the next row tries again.
+            if (!this.marks.has(key)) this.marks.set(key, mark);
+          });
     }
   }
 }
@@ -999,7 +997,9 @@ function relayReading(
           intents
             .messages([id])
             .some(({ target }) => marks.holds(target, stay));
-        const before = new Set(messageIds.filter(held));
+        const before = new Set(
+          messageIds.filter((id) => tagsYou(id) && held(id)),
+        );
         const read = (await handle.observe(messageIds)) ?? [];
         // One check per row, so a batch keeps every message it sends.
         const scopes = new Map<

@@ -5177,11 +5177,8 @@ export function createUnread({
       const channelValid = channelIntentValid(target.channelId);
       const valid = () => {
         if (!channelValid()) return false;
-        if (target.kind !== "channel")
-          requireMessage(
-            target,
-            target.kind === "thread" ? target.rootId : target.messageId,
-          );
+        // A message's own mark can go before the message has loaded.
+        if (target.kind === "thread") requireMessage(target, target.rootId);
         return true;
       };
       if (!valid()) throw new Error("Unread target unavailable");
