@@ -473,6 +473,9 @@ function recoveryFor(session: ComposerSession) {
 export type ComposerSeed = Pick<ChannelMessage, "id" | "mentions"> & {
   standIn?: true;
   latest?: Pick<ChannelMessage, "mentions"> | undefined;
+  /** Whom the reply answers is not known yet, as while the viewer's latest
+   * message is looked up: the seed tags no one for now, which is not final. */
+  awaited?: true;
 };
 export type MessageComposerProps = {
   extensions?: ConversationExtensions | undefined;
@@ -1212,7 +1215,9 @@ function Composer({
   // typed in, even for no one: a later target may tag again. `pending` while
   // that target's seed was not final. The viewer removing a seeded tag ends it.
   const seedSwapped = useRef<{ pending: boolean } | undefined>(undefined);
-  const swapping = useRef(false);
+  // While Buzz swaps its own tags: "shown" when only a draft loaded here asked
+  // for it, so the swap shows without being saved over the other window's.
+  const swapping = useRef<"saved" | "shown" | false>(false);
   const chatCards = value.chatCards;
   const gifs = value.gifs;
   const editorDraft = useMemo(() => {
@@ -3438,7 +3443,7 @@ function Composer({
   }
   /** Swaps the tags Buzz seeded for `next`, tag by tag: the viewer's tags
    * stay, even one for the same person. */
-  function swapSeeded(next: readonly MentionRecipient[]) {
+  function swapSeeded(next: readonly MentionRecipient[], shown = false) {
     if (
       !permitted.current ||
       editingDisabled ||
@@ -3464,7 +3469,7 @@ function Composer({
       tags(wanted) === tags(valueRef.current.recipients)
     )
       return true;
-    swapping.current = true;
+    swapping.current = shown ? "shown" : "saved";
     try {
       if (!input.current.replaceSeeded(wanted.map(editorMention))) return false;
     } finally {
@@ -4033,7 +4038,14 @@ function Composer({
       seedDeclined.current.clear();
       return;
     }
-    if (conflict || editing.target || completion.composing.current) return;
+    // A message being edited, sent or scheduled, keeps its own recipients.
+    if (
+      conflict ||
+      editing.target ||
+      replacingRef.current ||
+      completion.composing.current
+    )
+      return;
     // A set decides whom an untouched box tags. It leaves a typed draft alone,
     // so a new reply target still withdraws what Buzz tagged there before it.
     const setActive = !!recipientSet || recipientSetActive.current;
@@ -4061,10 +4073,12 @@ function Composer({
     const seededTags = valueRef.current.recipients.filter(
       (item) => item.seeded,
     );
-    const tagged = seededTags.find((item) => item.seededFor !== undefined);
-    const retargeted =
-      (tagged ? tagged.seededFor || undefined : seedTarget.current) !==
-      replyParentId;
+    // Any one of them added for another target counts, as one an undo
+    // brought back beside this target's own.
+    const tagged = seededTags.filter((item) => item.seededFor !== undefined);
+    const retargeted = tagged.length
+      ? tagged.some((item) => (item.seededFor || undefined) !== replyParentId)
+      : seedTarget.current !== replyParentId;
     // A page or plugin default stands in for the seed, whatever the target.
     const seedAwaited = !seedSource && !seedMention;
     // An agent whose tag the viewer removed is left out of that seed, in a
@@ -4121,17 +4135,26 @@ function Composer({
             ) &&
             (!setActive || stale.some((other) => other.pubkey === item.pubkey)),
         );
+        // Another window may hold this draft under its own reply target. A
+        // swap that only a draft loaded here asks for shows this window's tag
+        // and is sent, but is saved only once the viewer edits here or moves
+        // the target: saved, the two windows would rewrite each other's draft.
+        const loaded = !edited.current && seedTarget.current === replyParentId;
         if (
-          swapSeeded([
-            ...recipients
-              .filter((item) => item.seeded && stays(item))
-              .map((item) => ({ ...item, seededFor: replyParentId ?? "" })),
-            ...next,
-          ])
+          swapSeeded(
+            [
+              ...recipients
+                .filter((item) => item.seeded && stays(item))
+                .map((item) => ({ ...item, seededFor: replyParentId ?? "" })),
+              ...next,
+            ],
+            loaded,
+          )
         ) {
           seedTarget.current = replyParentId;
           seedSwapped.current = {
-            pending: !seedSource || !seedFinal(seedSource),
+            pending:
+              !seedSource || !!threadSeed?.awaited || !seedFinal(seedSource),
           };
         }
       }
@@ -6316,7 +6339,8 @@ function Composer({
                     // back, as by undo, accepts the seed again.
                     // Each is filed under the target its tag was added for,
                     // which a pending send or an undo may have left behind.
-                    if (!swapping.current) {
+                    // A scheduled message's text is not the draft's.
+                    if (!swapping.current && !replacingRef.current) {
                       const seeded = (draft: MentionDraft) =>
                         new Map(
                           draft.recipients.flatMap((item) =>
@@ -6352,7 +6376,10 @@ function Composer({
                     automaticTag.current = undefined;
                     viewerEdited.current = draftKey;
                   }
-                  saveDraft(next, "editor");
+                  saveDraft(
+                    next,
+                    swapping.current === "shown" ? "prefill" : "editor",
+                  );
                   completion.observe(true);
                   if (textChanged && next.text.trim()) notifyTyping();
                 }}

@@ -1155,7 +1155,8 @@ function ThreadMessages({
   // seed the root's agent. That seed is keyed by
   // the root, so the agent's next reply doesn't bring back a tag the viewer
   // removed. A level that tags no one says so with an empty seed, not none,
-  // so a dropped target's tag is withdrawn too. With no
+  // so a dropped target's tag is withdrawn too; `awaited` marks one that only
+  // stands in until the thread knows whom the reply answers. With no
   // target, undefined until the first page lands: the seeded root is not yet
   // the thread. A target still decides while older replies load or a read
   // fails, since its row can be on screen then.
@@ -1185,6 +1186,7 @@ function ThreadMessages({
         mentions: target && ownAgent(target.authorId) ? [target.authorId] : [],
         standIn: true,
         latest: own,
+        ...(target ? {} : { awaited: true as const }),
       };
     }
     if (own) return own;
@@ -1193,7 +1195,15 @@ function ThreadMessages({
       !snapshot.resumed &&
       ownAgent(root.authorId)
       ? { id: root.id, mentions: [root.authorId], standIn: true }
-      : { id: `${root.id}:`, mentions: [], standIn: true };
+      : {
+          id: `${root.id}:`,
+          mentions: [],
+          standIn: true,
+          // The lookup, or the refresh of resumed rows, may still name someone.
+          ...(earlier === "pending" || snapshot.resumed
+            ? { awaited: true as const }
+            : {}),
+        };
   }, [
     snapshot.status,
     snapshot.root,

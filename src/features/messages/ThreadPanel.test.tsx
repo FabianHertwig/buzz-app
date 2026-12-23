@@ -116,6 +116,7 @@ vi.mock("./MessageComposer", () => ({
       data-seed={threadSeed?.mentions.join(",")}
       data-seed-id={threadSeed?.id}
       data-seed-stand-in={threadSeed?.standIn}
+      data-seed-awaited={threadSeed?.awaited}
       data-channel={channelId}
       data-scope={scope}
       data-own-solo={ownSoloConversation}
@@ -2592,6 +2593,22 @@ it("seeds from the viewer's latest message beyond the loaded replies, and no one
     h.render();
     expect(composerSeed()).toBe("d".repeat(64));
   }
+});
+it("marks the seed that tags no one as awaited while the viewer's latest message is looked up", () => {
+  const h = messagesHarness();
+  const awaited = () =>
+    screen.getByLabelText("Composer").getAttribute("data-seed-awaited");
+  h.snapshot.root = { ...row, authorId: viewer, mentions: [] };
+  h.snapshot.replies = [{ ...row, id: "r9", createdAt: 9 }];
+  h.snapshot.canLoadMore = true;
+  h.snapshot.earlierOwn = "pending";
+  h.render();
+  expect(awaited()).toBe("true");
+  // The lookup found none of theirs: no one is tagged, and that is final.
+  h.snapshot.earlierOwn = "none";
+  h.render();
+  expect(composerSeed()).toBeNull();
+  expect(awaited()).toBeNull();
 });
 it("asks for the names the viewer's unloaded latest message tags while a reply target is chosen", () => {
   const h = messagesHarness();

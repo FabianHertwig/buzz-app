@@ -1942,10 +1942,14 @@ export function EditableInput({
         if (!span.seeded || span.team !== undefined) continue;
         const token = source.tokens.find((item) => item.start === span.start);
         const next = recipients.find((item) => item.pubkey === span.pubkey);
-        // The same agent keeps its place, now tagged for the new target.
+        // The same agent keeps its place, now tagged for the new target, and
+        // the name its text shows: renamed since, it would no longer match.
         if (token && next && !staying.has(span.pubkey)) {
           staying.add(span.pubkey);
-          tr.setNodeAttribute(token.from, "recipient", next);
+          tr.setNodeAttribute(token.from, "recipient", {
+            ...next,
+            name: span.name,
+          });
         } else deleteSpan(tr, source, span);
       }
       insertMentions(
