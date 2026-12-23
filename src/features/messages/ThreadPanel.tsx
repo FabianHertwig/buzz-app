@@ -27,6 +27,7 @@ import {
 import { useWorkPlaces } from "../conversation/typing-presentation";
 import { RelayedRunPreview } from "./RelayedRunPreview";
 import { GutterMarkRun } from "./GutterMarkRun";
+import { useGutterArrivalPreview } from "./use-gutter-arrival-preview";
 import { useThreadTitlePresentation } from "./thread-title-preference";
 import { rememberAgentsPreference } from "./mention-preferences";
 import { DayDivider } from "./MessageTimestamp";
@@ -1566,15 +1567,60 @@ function ThreadMessages({
     () => new Set(topLevelGutterRuns.flatMap((run) => run.ids)),
     [topLevelGutterRuns],
   );
-  const foldedGutterIds = useMemo(
+  const foldedGutterRuns = useMemo(
     () =>
-      new Set(
-        topLevelGutterRuns
-          .filter((run) => !run.ids.some((id) => expandedActivity.has(id)))
-          .flatMap((run) => run.ids),
+      topLevelGutterRuns.filter(
+        (run) => !run.ids.some((id) => expandedActivity.has(id)),
       ),
     [topLevelGutterRuns, expandedActivity],
   );
+  const foldedGutterIds = useMemo(
+    () => new Set(foldedGutterRuns.flatMap((run) => run.ids)),
+    [foldedGutterRuns],
+  );
+  const previewArrivals =
+    titlePresentation === "gutter" &&
+    !body &&
+    (composerShown ?? active ?? true);
+  // A background repair can add history to an already ready thread. Only
+  // live deliveries and local sends can start a preview. Minimized plugin
+  // cards can share a mark with relays but keep their own presentation.
+  const incomingRelays = useRef(new Set<string>());
+  const sourceRoot = snapshot.root?.threadRootId ?? resolvedRoot;
+  useLayoutEffect(() => {
+    if (!previewArrivals || !sourceRoot) return;
+    const pending = incomingRelays.current;
+    const stop = session.subscribeIncoming?.((messages) => {
+      for (const message of messages) {
+        if (
+          message.channelId === channelId &&
+          message.threadRootId === sourceRoot &&
+          message.relayedFrom
+        )
+          pending.add(message.messageId);
+      }
+    });
+    return () => {
+      stop?.();
+      pending.clear();
+    };
+  }, [previewArrivals, session, channelId, sourceRoot]);
+  const arrivalRows = useMemo(() => {
+    if (!previewArrivals || !snapshot.root) return [];
+    // Anchor the hook's history cutoff at the root. Two live deliveries
+    // can arrive in reverse timestamp order.
+    const rows = [snapshot.root];
+    for (const reply of snapshot.replies) {
+      if (
+        !previousReplies.current.ids.has(reply.id) &&
+        isVerifiedRelay(reply) &&
+        !minimized.has(reply.id) &&
+        (reply.delivery || incomingRelays.current.has(reply.id))
+      )
+        rows.push(reply);
+    }
+    return rows;
+  }, [previewArrivals, snapshot.root, snapshot.replies, minimized]);
   // Relays hidden inside an unexpanded gutter mark start closed when that mark
   // is plain-clicked open later, while open relays leaving an expanded tray
   // (e.g. when their first nested reply arrives) stay expanded inline.
@@ -1809,6 +1855,73 @@ function ThreadMessages({
     },
   });
   const { controller } = virtual;
+  const {
+    active: activeArrival,
+    exiting: exitingArrival,
+    pulse,
+    reducedMotion,
+    getProgress,
+    subscribeProgress,
+    dismiss: dismissArrival,
+    setPaused,
+  } = useGutterArrivalPreview({
+    enabled: previewArrivals,
+    runs: foldedGutterRuns,
+    rows: arrivalRows,
+    windowStatus: countsArrivals(snapshot) ? "ready" : "loading",
+    awaitingHead: !!snapshot.recovering,
+    loadingOlder:
+      snapshot.readKind === "older" && snapshot.status === "loading",
+    detached: false,
+    scrollerRef: scroller,
+    // Closing a tray can leave the reader at the bottom without restoring follow.
+    isAtBottom: () =>
+      controller.positioned &&
+      (controller.following || controller.nearBottom()),
+    viewer: session.viewer,
+    compact: density === "compact",
+    expandedIds: expandedActivity,
+  });
+  // Only observe scrolling while a card is visible. Keep virtual list
+  // movement out of the panel's render path.
+  useLayoutEffect(() => {
+    if (!activeArrival) return;
+    const dismissIfAway = () => {
+      if (controller.getSnapshot().showJump) dismissArrival();
+    };
+    dismissIfAway();
+    return controller.subscribe(dismissIfAway);
+  }, [activeArrival, controller, dismissArrival]);
+  const arrivalFor = useCallback(
+    (runId: string | undefined) => {
+      if (!runId) return;
+      const active = activeArrival?.runId === runId ? activeArrival : undefined;
+      const exiting =
+        exitingArrival?.runId === runId ? exitingArrival : undefined;
+      const pulseSide = pulse?.runId === runId ? pulse.side : undefined;
+      if (!active && !exiting && !pulseSide) return;
+      return {
+        active,
+        exiting,
+        pulseSide,
+        reducedMotion,
+        getProgress,
+        subscribeProgress,
+        onDismiss: () => dismissArrival(runId),
+        onPauseChange: setPaused,
+      };
+    },
+    [
+      activeArrival,
+      exitingArrival,
+      pulse,
+      reducedMotion,
+      getProgress,
+      subscribeProgress,
+      dismissArrival,
+      setPaused,
+    ],
+  );
   const openedDetails = useCallback(
     (id: string) => {
       if (id !== latestId.current || handledAutoOpen.has(id)) return;
@@ -2390,6 +2503,7 @@ function ThreadMessages({
     [scope, videoOwner, videoAttachment, onOpenMediaReview, openRootMedia],
   );
   useLayoutEffect(() => {
+    incomingRelays.current.clear();
     const previous = previousReplies.current;
     const complete = countsArrivals(snapshot);
     // Initial traversal has no baseline. Once complete, retain the last
@@ -2905,6 +3019,7 @@ function ThreadMessages({
                 <GutterMarkRun
                   minimized={minimized}
                   run={group}
+                  arrival={arrivalFor(group.ids[0])}
                   renderMembership={() => null}
                   gutterMarks={extensions?.gutterMarks}
                   session={session}
@@ -3034,6 +3149,7 @@ function ThreadMessages({
       );
     },
     [
+      arrivalFor,
       stableActivity,
       anchoredAgents,
       workPlaces,
@@ -3411,9 +3527,13 @@ function ThreadMessages({
           data-positioning={positioning || undefined}
           data-trailing={trailing ? "" : undefined}
           onFocus={(event) => {
-            const focusedRow =
-              event.target.closest<HTMLElement>("[data-message-id]");
-            const id = focusedRow?.dataset.messageId;
+            // Keep the mark mounted so dismissing a focused preview can
+            // return focus to it even after a jump outside the viewport.
+            const focusedRow = event.target.closest<HTMLElement>(
+              "[data-message-id], [data-arrival-item]",
+            );
+            const id =
+              focusedRow?.dataset.messageId ?? focusedRow?.dataset.arrivalItem;
             setFocusedMessageId(id && kept.has(id) ? id : undefined);
             controller.setPortalFocus(
               focusedRow && id && !rowsRef.current?.contains(focusedRow)
