@@ -638,6 +638,12 @@ export class ActivityStore {
   /** Deleted target IDs observed while a read is in flight, checked against
    * the resulting rows when that read applies. */
   private deletedDuringRead: Set<string> | undefined;
+  /** Set when a deletion may have lowered `totals.mention`, until a read that
+   * started after it applies. If that `since` read returns `totals: null` (the
+   * relay omits count-only changes past its `since` overlap), one `limit=1`
+   * page-one read refreshes `totals.mention` without moving `marker` or
+   * replacing rows. */
+  private pendingMentionTotalsCheck = false;
   /** Set when an in-flight read discarded a `liveDuringRead` override, exceeded
    * the per-read deleted ID cap, or met a `sentHere` message on an unread
    * relay row (which it may or may not have read), forcing a follow-up check. */
@@ -1303,6 +1309,7 @@ export class ActivityStore {
   private async readOnce(
     list: ActivityList,
     isCheck: boolean,
+    checkMentionTotals: boolean,
     shouldDrop: () => boolean,
   ) {
     const readSeq = ++this.readSeq;
@@ -1314,10 +1321,54 @@ export class ActivityStore {
         const sinceSeq = ++this.sinceStarted;
         const page = await this.readPage({ since: list.marker });
         if (shouldDrop())
-          return { list, sinceSeq, readSeq, page, dropped: true as const };
+          return {
+            list,
+            sinceSeq,
+            readSeq,
+            page,
+            dropped: true as const,
+          };
         if (!page.reset) {
+          let countPage: ActivityPage | undefined;
+          if (
+            checkMentionTotals &&
+            page.totals === null &&
+            (list.totals?.mention ?? 0) > 0
+          ) {
+            if (this.again) {
+              // Carry the count check to the already-queued refresh so it runs
+              // first instead of delaying row updates behind `limit=1`.
+              this.pendingMentionTotalsCheck = true;
+            } else {
+              // Consume deletions that arrived during `since` (the recount
+              // starts after them) while keeping `deletedDuringRead` for
+              // preview checks and catching any deletions after `limit=1`
+              // starts.
+              this.pendingMentionTotalsCheck = false;
+              countPage = await this.readPage({ limit: 1 });
+              if (shouldDrop())
+                return {
+                  list,
+                  sinceSeq,
+                  readSeq,
+                  page,
+                  dropped: true as const,
+                };
+            }
+          }
           this.applyPageWithLive(list, page, live);
-          return { list, sinceSeq, readSeq, page, dropped: false as const };
+          if (countPage?.totals && list.totals)
+            list.totals = Object.freeze({
+              ...list.totals,
+              mention: countPage.totals.mention,
+            });
+          return {
+            list,
+            sinceSeq,
+            readSeq,
+            page,
+            dropped: false as const,
+          };
         }
         this.readCounts.reset++;
       }
@@ -1397,6 +1448,8 @@ export class ActivityStore {
       return;
     }
     const writeSeqAtStart = this.writeSeq;
+    const checkMentionTotals = this.pendingMentionTotalsCheck;
+    this.pendingMentionTotalsCheck = false;
     const deleted = new Set<string>();
     this.deletedDuringRead = deleted;
     this.recheckDuringRead = false;
@@ -1404,6 +1457,7 @@ export class ActivityStore {
       const { list, sinceSeq, readSeq, page, dropped } = await this.readOnce(
         this.list,
         isCheck,
+        checkMentionTotals,
         () =>
           this.closed ||
           epoch !== this.epoch ||
@@ -1412,6 +1466,7 @@ export class ActivityStore {
       // Cleared or closed meanwhile: this read was for what came before.
       if (this.closed || epoch !== this.epoch) return;
       if (dropped) {
+        if (checkMentionTotals) this.pendingMentionTotalsCheck = true;
         // A write started during this check; drop the reply and keep the old
         // marker for the post-write refresh, leaving a check due if the write
         // fails instead of refreshing.
@@ -1453,13 +1508,22 @@ export class ActivityStore {
         !page ||
           page.rows.length > 0 ||
           page.removed.length > 0 ||
-          page.totals !== null,
+          page.totals !== null ||
+          checkMentionTotals,
       );
-      if (this.recheckDuringRead || this.hasPreview(deleted))
+      const checksMention =
+        this.pendingMentionTotalsCheck && this.hasUnreadMentions();
+      this.pendingMentionTotalsCheck = checksMention;
+      if (
+        this.recheckDuringRead ||
+        this.hasPreview(deleted) ||
+        (checksMention && !this.again)
+      )
         this.scheduleCheck(deleted.size > 0 ? DELETION_CHECK_JITTER_MS : 0);
       if (this.heldRetryTimer === undefined) this.flushHeld();
     } catch (error) {
       if (this.closed || epoch !== this.epoch) return;
+      if (checkMentionTotals) this.pendingMentionTotalsCheck = true;
       this.failed(error);
       this.again = false;
     } finally {
@@ -1679,10 +1743,10 @@ export class ActivityStore {
   /** Asks the relay for an updated `since` page when local live state can
    * disagree with the relay (own message from elsewhere, `sentHere` clearing a
    * row that may be manually unread, a live mention raising `totals.mention`,
-   * or a live deletion of a listed row's preview). Short bursts coalesce into
-   * one read within the bounded wait; a stream keeps reading at the bound and
-   * schedules a trailing read only when the latest change still needs time to
-   * settle. */
+   * or a live deletion of a listed row's preview or an unread mention). Short
+   * bursts coalesce into one read within the bounded wait; a stream keeps
+   * reading at the bound and schedules a trailing read only when the latest
+   * change still needs time to settle. */
   private scheduleCheck(jitterMs = 0) {
     if (this.postWriteSyncDebounceMs <= 0) {
       this.runCheck();
@@ -2175,6 +2239,10 @@ export class ActivityStore {
     return false;
   }
 
+  private hasUnreadMentions() {
+    return (this.list.totals?.mention ?? 0) > 0;
+  }
+
   /** Applies a live message to its rows (the contract's rule), until the
    * next `since` read corrects them. Schedules a debounced `since` check when
    * only the relay knows the result: your own message from elsewhere on an
@@ -2259,11 +2327,13 @@ export class ActivityStore {
     if (!this.closed) this.scheduleCheck(DELETION_CHECK_JITTER_MS);
   }
 
-  /** Reconciles listed rows when a live deletion removes a message a row
-   * previews. Does not guess the previous preview locally: only the relay
-   * knows the fallback preview and whether the row stays unread. */
-  observeDeletions(ids: ReadonlySet<string>) {
+  /** Reconciles listed rows and `totals.mention` when a live deletion removes
+   * a row's preview or a message that could be an unread mention. Does not
+   * guess the fallback preview or mention count locally: only the relay knows. */
+  observeDeletions(ids: ReadonlySet<string>, possibleMention = false) {
     if (this.closed || !ids.size) return;
+    // The recount's `limit=1` page has no mention ids to replace these with.
+    this.list.mentions = this.list.mentions?.filter((id) => !ids.has(id));
     if (this.liveDuringRead) {
       for (const update of this.liveDuringRead.values()) {
         if (update.preview && ids.has(update.preview.id)) {
@@ -2281,6 +2351,7 @@ export class ActivityStore {
       }
     }
     if (this.deletedDuringRead) {
+      if (possibleMention) this.pendingMentionTotalsCheck = true;
       for (const id of ids) {
         if (this.deletedDuringRead.size < LIST_MAX_ROWS)
           this.deletedDuringRead.add(id);
@@ -2288,7 +2359,11 @@ export class ActivityStore {
       }
       return;
     }
-    if (this.hasPreview(ids)) this.scheduleCheck(DELETION_CHECK_JITTER_MS);
+    const checksMention = possibleMention && this.hasUnreadMentions();
+    if (this.hasPreview(ids) || checksMention) {
+      if (checksMention) this.pendingMentionTotalsCheck = true;
+      this.scheduleCheck(DELETION_CHECK_JITTER_MS);
+    }
   }
 
   private stopTimers() {
@@ -2316,6 +2391,7 @@ export class ActivityStore {
     this.rewoundMarker = undefined;
     this.liveDuringRead = undefined;
     this.deletedDuringRead = undefined;
+    this.pendingMentionTotalsCheck = false;
     this.recheckDuringRead = false;
     this.refreshed = false;
     this.lastReadSuccessAt = 0;
@@ -2345,6 +2421,7 @@ export class ActivityStore {
     this.heldRetryClearable = false;
     this.liveDuringRead = undefined;
     this.deletedDuringRead = undefined;
+    this.pendingMentionTotalsCheck = false;
     this.recheckDuringRead = false;
     this.held = [];
     this.heldInFlight = [];

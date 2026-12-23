@@ -6126,6 +6126,8 @@ export function createRelaySession(
       store: relayActivity,
       follows: threadFollows,
       sentHere: (id) => localEvidence().has(id),
+      event: (id) =>
+        recent.peek(id)?.event ?? retainedEvent(id) ?? unread.event(id),
       followerMuted: followerMutedPreference,
       source: {
         viewer: transport?.viewer ?? "",

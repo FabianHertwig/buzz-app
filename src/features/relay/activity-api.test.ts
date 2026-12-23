@@ -263,6 +263,7 @@ test("only version 2 at /buzz/v1 turns the API on", () => {
   expect(readStateSignalSupported(listed)).toBe(true);
   expect(readStateSignalSupported({ supported_extensions: [] })).toBe(false);
   expect(activityQuery({})).toBe("/me/activity?limit=500");
+  expect(activityQuery({ limit: 1 })).toBe("/me/activity?limit=1");
   expect(activityQuery({ before: "MTc5Ng" })).toBe(
     "/me/activity?limit=500&before=MTc5Ng",
   );

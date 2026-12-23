@@ -620,12 +620,15 @@ export function activityFailure(
 
 /** The query of one list read. */
 export function activityQuery(
-  read: Readonly<{ since: string } | { before?: string | undefined }>,
+  read: Readonly<
+    | { since: string }
+    | { before?: string | undefined; limit?: number | undefined }
+  >,
 ) {
   const query = new URLSearchParams();
   if ("since" in read) query.set("since", read.since);
   else {
-    query.set("limit", String(ACTIVITY_PAGE_LIMIT));
+    query.set("limit", String(read.limit ?? ACTIVITY_PAGE_LIMIT));
     if (read.before) query.set("before", read.before);
   }
   return `/me/activity?${query.toString()}`;

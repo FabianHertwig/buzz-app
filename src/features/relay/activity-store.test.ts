@@ -599,6 +599,105 @@ test("a live deletion of a row's preview asks the relay, while non-preview delet
   expect(store.snapshot().totals?.channel).toBe(0);
 });
 
+test("a live deletion of a non-preview mention asks the relay only while totals.mention > 0", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: true, preview: hex("b") }),
+  ]);
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+    totals: totals({ channel: 1, mention: 1 }),
+    marker: "100.6",
+  });
+  await store.sync();
+  await store.sync();
+  expect(store.snapshot().totals?.mention).toBe(1);
+  expect(relay.reads()).toHaveLength(2);
+
+  // A known non-mention deletion that is not any row's preview schedules no read.
+  store.observeDeletions(new Set([hex("9")]), false);
+  await Promise.resolve();
+  expect(relay.reads()).toHaveLength(2);
+
+  // Deleting a non-preview message that could be an unread mention schedules a
+  // check and drops totals.mention (no limit=1 fallback when since includes
+  // fresh totals).
+  relay.read({
+    rows: [],
+    totals: totals({ channel: 1, mention: 0 }),
+    marker: "100.7",
+  });
+  store.observeDeletions(new Set([hex("a")]), true);
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(3));
+  await vi.waitFor(() => expect(store.snapshot().totals?.mention).toBe(0));
+
+  // With totals.mention back at 0, another non-preview deletion schedules no read.
+  store.observeDeletions(new Set([hex("8")]), true);
+  await Promise.resolve();
+  expect(relay.reads()).toHaveLength(3);
+
+  // Quiet-account case: when the mention deletion's since read returns
+  // totals: null (past the relay's 30 s overlap with no other changes), one
+  // page-one limit=1 read refreshes only totals.mention without adopting its
+  // marker or overwriting other totals. That page names no mentions, so only
+  // the deleted id leaves the cached ones.
+  relay.read({
+    rows: [],
+    totals: totals({ channel: 1, mention: 2 }),
+    unread_mentions: { ids: [hex("a"), hex("f")], after: 1 },
+    marker: "100.8",
+  });
+  await store.sync();
+  expect(store.snapshot().totals?.mention).toBe(2);
+
+  // Deleting a message that is not one of them keeps them all.
+  relay.read({
+    rows: [],
+    totals: null,
+    unread_mentions: null,
+    marker: "100.9",
+  });
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, preview: hex("0") })],
+    totals: totals({ channel: 9, mention: 2 }),
+    unread_mentions: null,
+    marker: "999.8",
+  });
+  store.observeDeletions(new Set([hex("b")]), true);
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(6));
+  expect(relay.reads()[4]?.path).toBe("/me/activity?since=100.8");
+  expect(relay.reads()[5]?.path).toBe("/me/activity?limit=1");
+  await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(4));
+  expect(store.snapshot().totals?.mention).toBe(2);
+  expect(store.snapshot().mentions).toEqual([hex("a"), hex("f")]);
+
+  relay.read({
+    rows: [],
+    totals: null,
+    unread_mentions: null,
+    marker: "100.10",
+  });
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, preview: hex("0") })],
+    totals: totals({ channel: 9, mention: 1 }),
+    unread_mentions: null,
+    marker: "999.9",
+  });
+  store.observeDeletions(new Set([hex("a")]), true);
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(8));
+  expect(relay.reads()[6]?.path).toBe("/me/activity?since=100.9");
+  expect(relay.reads()[7]?.path).toBe("/me/activity?limit=1");
+  await vi.waitFor(() => expect(store.snapshot().totals?.mention).toBe(1));
+  expect(store.snapshot().mentions).toEqual([hex("f")]);
+  expect(store.snapshot().totals?.channel).toBe(1);
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(true);
+
+  // The next since read continues from the since marker (100.10), not the
+  // limit=1 page-one marker (999.9), so no pending row updates are skipped.
+  relay.read({ rows: [], totals: null, marker: "100.11" });
+  await store.sync();
+  expect(relay.reads()[8]?.path).toBe("/me/activity?since=100.10");
+});
+
 test("a live mention raises totals.mention via the relay, even in a muted channel or unlisted thread", async () => {
   // Muted channel: row stays read, but mention total updates from the relay.
   const { relay, store } = loaded([
@@ -1614,6 +1713,197 @@ test("a held since response preserves newer live updates and reconciles totals",
       preview: { id: hex("2") },
     });
     expect(store.snapshot().totals?.channel).toBe(1);
+  }
+
+  // 4f. A non-preview mention deletion during an in-flight read schedules a
+  // follow-up check if the completing read still reports totals.mention > 0;
+  // a known non-mention deletion does not.
+  {
+    const { relay, store } = loaded([
+      conversationRow(CHANNEL, { unread: true, preview: hex("b") }),
+    ]);
+    await store.sync();
+    const gate = holdReads(relay);
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+      totals: totals({ channel: 1, mention: 1 }),
+      marker: "100.6",
+    });
+    void store.sync();
+    await gate.arrived();
+    store.observeDeletions(new Set([hex("9")]), false);
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(1));
+    await Promise.resolve();
+    expect(relay.reads()).toHaveLength(2);
+    expect(store.snapshot().totals?.mention).toBe(1);
+
+    // Now delete a possible mention while a stale read returning mention: 1 is
+    // in flight; the follow-up check drops totals.mention to 0.
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+      totals: totals({ channel: 1, mention: 1 }),
+      marker: "100.7",
+    });
+    relay.read({
+      rows: [],
+      totals: totals({ channel: 1, mention: 0 }),
+      marker: "100.8",
+    });
+    void store.sync();
+    await gate.arrived();
+    store.observeDeletions(new Set([hex("a")]), true);
+    gate.release();
+    await gate.arrived();
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(3));
+    expect(store.snapshot().totals?.mention).toBe(0);
+
+    // If a mention deletion arrives while a read is in flight and that read
+    // fails, the backoff retry still falls back to limit=1 when since returns
+    // totals: null.
+    vi.useFakeTimers();
+    try {
+      const retryRelay = scriptedRelay();
+      const retryStore = createTestStore({
+        host: retryRelay.host,
+        storage: memoryStorage({
+          v: 2,
+          marker: "100.5",
+          rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+          totals: totals({ channel: 1, mention: 1 }),
+        }),
+      });
+      const retryGate = holdReads(retryRelay);
+      retryRelay.read({ error: {} }, { status: 500 });
+      retryRelay.read({ rows: [], totals: null, marker: "100.6" });
+      retryRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+        totals: totals({ channel: 1, mention: 0 }),
+        marker: "999.9",
+      });
+      void retryStore.sync();
+      await retryGate.arrived();
+      retryStore.observeDeletions(new Set([hex("a")]), true);
+      retryGate.release();
+      // Backoff retry runs since=100.5 (totals: null) then limit=1.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await retryGate.arrived();
+      retryGate.release();
+      await retryGate.arrived();
+      retryGate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(retryStore.snapshot().totals?.mention).toBe(0);
+      expect(retryRelay.reads().map((r) => r.path)).toEqual([
+        "/me/activity?since=100.5",
+        "/me/activity?since=100.5",
+        "/me/activity?limit=1",
+      ]);
+
+      // If another refresh (e.g. focus) is already queued while a quiet
+      // mention-deletion `since` is in flight, carry the count check to that
+      // queued pass instead of delaying it behind `limit=1`.
+      const queuedRelay = scriptedRelay();
+      const queuedStore = createTestStore({
+        host: queuedRelay.host,
+        storage: memoryStorage({
+          v: 2,
+          marker: "100.5",
+          rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+          totals: totals({ channel: 1, mention: 1 }),
+        }),
+      });
+      const queuedGate = holdReads(queuedRelay);
+      queuedRelay.read({ rows: [], totals: null, marker: "100.6" });
+      queuedRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: false, preview: hex("b") })],
+        totals: totals({ channel: 0, mention: 0 }),
+        marker: "100.7",
+      });
+      queuedStore.observeDeletions(new Set([hex("a")]), true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await queuedGate.arrived();
+      const focusSync = queuedStore.sync();
+      queuedGate.release();
+      await queuedGate.arrived();
+      queuedGate.release();
+      await focusSync;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(queuedRelay.reads().map((r) => r.path)).toEqual([
+        "/me/activity?since=100.5",
+        "/me/activity?since=100.6",
+      ]);
+      expect(queuedStore.snapshot().totals).toEqual(totals());
+
+      // With three unread mentions (A, B, C), deleting B while A's quiet
+      // `since` is in flight is covered by the upcoming `limit=1` recount (no
+      // redundant second delta/recount), while deleting C after `limit=1`
+      // starts still triggers a follow-up check.
+      const multiRelay = scriptedRelay();
+      const multiStore = createTestStore({
+        host: multiRelay.host,
+        storage: memoryStorage({
+          v: 2,
+          marker: "100.5",
+          rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+          totals: totals({ channel: 1, mention: 3 }),
+        }),
+      });
+      const multiGate = holdReads(multiRelay);
+      multiRelay.read({ rows: [], totals: null, marker: "100.6" });
+      multiRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+        totals: totals({ channel: 1, mention: 1 }),
+        marker: "999.9",
+      });
+      multiStore.observeDeletions(new Set([hex("a")]), true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await multiGate.arrived();
+      multiStore.observeDeletions(new Set([hex("b")]), true);
+      multiGate.release();
+      await multiGate.arrived();
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(10_000);
+      // A read held at the gate is not in `reads()` yet.
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(multiRelay.reads().map((r) => r.path)).toEqual([
+        "/me/activity?since=100.5",
+        "/me/activity?limit=1",
+      ]);
+      expect(multiStore.snapshot().totals?.mention).toBe(1);
+
+      // Deleting C while `limit=1` is already in flight DOES schedule a
+      // follow-up check once `limit=1` finishes with stale `mention: 1`.
+      multiRelay.read({ rows: [], totals: null, marker: "100.7" });
+      multiRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+        totals: totals({ channel: 1, mention: 1 }),
+        marker: "999.9",
+      });
+      multiRelay.read({ rows: [], totals: null, marker: "100.8" });
+      multiRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+        totals: totals({ channel: 1, mention: 0 }),
+        marker: "999.9",
+      });
+      multiStore.observeDeletions(new Set([hex("9")]), true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await multiGate.arrived();
+      multiGate.release();
+      await multiGate.arrived();
+      multiStore.observeDeletions(new Set([hex("c")]), true);
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await multiGate.arrived();
+      multiGate.release();
+      await multiGate.arrived();
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(multiStore.snapshot().totals?.mention).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   }
 
   // 5. A write starting during a held own-message check drops that stale check
