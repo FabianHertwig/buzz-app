@@ -1218,8 +1218,12 @@ function Composer({
   // While Buzz swaps its own tags: "shown" when only a draft loaded here asked
   // for it, so the swap shows without being saved over the other window's.
   const swapping = useRef<"saved" | "shown" | false>(false);
-  // The draft as such an unsaved swap left it on screen; an edit clears it.
-  const shownSwap = useRef<string | undefined>(undefined);
+  // The draft such an unsaved swap left on screen, and what the editor
+  // reported for it. It holds only while that very draft is the one shown:
+  // every reset, send or load puts another in its place.
+  const shownSwap = useRef<
+    { draft: MentionDraft; emitted: string } | undefined
+  >(undefined);
   const chatCards = value.chatCards;
   const gifs = value.gifs;
   const editorDraft = useMemo(() => {
@@ -2495,7 +2499,6 @@ function Composer({
     edited.current = false;
     // A replacement from storage is not this editor's automatic prefill.
     automaticTag.current = undefined;
-    shownSwap.current = undefined;
     valueRef.current = next;
     updateDraft(next);
     input.current?.reset(next);
@@ -6310,15 +6313,21 @@ function Composer({
                     automaticTag.current === JSON.stringify(next)
                   )
                     return;
-                  // Or a swap Buzz showed without saving: that is no edit.
+                  // Or a swap Buzz showed without saving: that is no edit. A
+                  // replay changes nothing, so that draft is still the one on
+                  // screen. A message being edited is never it, and leaves it
+                  // for the draft that comes back when the edit closes.
+                  const editingMessage =
+                    !!editing.target || !!replacingRef.current;
                   if (
                     !swapping.current &&
-                    shownSwap.current !== undefined &&
-                    shownSwap.current === JSON.stringify(next)
+                    !editingMessage &&
+                    shownSwap.current?.draft === valueRef.current &&
+                    shownSwap.current.emitted === JSON.stringify(next)
                   )
                     return;
                   const shown = swapping.current === "shown";
-                  shownSwap.current = shown ? JSON.stringify(next) : undefined;
+                  if (!editingMessage) shownSwap.current = undefined;
                   setPasteTooLong(false);
                   // A clear back to the agents Buzz tags here is this
                   // composer's own prefill again, as after a send: nothing is
@@ -6392,6 +6401,11 @@ function Composer({
                     if (!shown) viewerEdited.current = draftKey;
                   }
                   saveDraft(next, shown ? "prefill" : "editor");
+                  if (shown)
+                    shownSwap.current = {
+                      draft: valueRef.current,
+                      emitted: JSON.stringify(next),
+                    };
                   completion.observe(true);
                   if (!shown && textChanged && next.text.trim()) notifyTyping();
                 }}
