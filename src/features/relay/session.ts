@@ -2528,9 +2528,7 @@ export function createRelaySession(
         projection: unread.messageProjection,
         ...(quietAgents && {
           quietAgents: {
-            suppress({ kind, channelId, rootId, preview, unreadFrom }) {
-              // You marked it unread from a message, here or elsewhere.
-              if (unreadFrom) return false;
+            suppress({ kind, channelId, rootId, preview }) {
               const classification = preview && unread.agentQuiet(preview.id);
               if (classification) return classification === "quiet";
               // A missing Solo preview can be a broadcast from any thread.

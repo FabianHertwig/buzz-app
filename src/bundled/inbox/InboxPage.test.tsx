@@ -3415,6 +3415,7 @@ it.each([false, true])(
       {
         target: { kind: "thread", channelId: "room", rootId: root.id },
         messageId: child.id,
+        wholeItem: true,
       },
     ]);
     const release = h.holdSave();

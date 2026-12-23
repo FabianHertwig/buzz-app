@@ -258,6 +258,7 @@ it("Inbox-only demand resolves direct conversation participation without countin
       {
         target: { kind: "thread", channelId: "c0", rootId: parent.id },
         messageId: sibling.id,
+        wholeItem: true,
       },
     ]);
     await owner.capability.markUnreadLocal(item.target);

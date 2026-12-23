@@ -377,14 +377,14 @@ export interface UnreadCapability {
    * unread on a later step's target, even one queued behind an earlier step,
    * rejects that step and stops the rest. */
   markReadThrough(
-    steps: readonly Readonly<{ target: ReadTarget; messageId: string }>[],
+    steps: InboxItem["readThrough"],
   ): Promise<readonly ReadMutationResult[]>;
   /** `markReadThrough`'s steps, each saved when its caller runs it, so a
    * caller can check between steps and retry one. The cut is still the
    * preparing call's: running a step again cannot clear a newer Mark as
    * unread on its target. Run them in order. */
   prepareReadThrough(
-    steps: readonly Readonly<{ target: ReadTarget; messageId: string }>[],
+    steps: InboxItem["readThrough"],
   ): readonly (() => Promise<ReadMutationResult>)[];
   /** Explicit read of these verified top-level messages in one save, as the
    * reader's catch-up reads a channel bottom: the channel catch-up mark reads
@@ -2777,8 +2777,9 @@ export function createUnread({
           entries.sort((a, b) => order(a.event, b.event));
           const project = (
             entries: readonly Evidence[],
-            timeline = false,
+            view: "all" | "mentions",
           ): InboxItem | undefined => {
+            const timeline = view === "all" && id === channel.id && session;
             const latest = entries[entries.length - 1];
             if (!latest) return;
             // The row shows its newest message, matching its time; opening
@@ -2827,7 +2828,7 @@ export function createUnread({
                   };
             // A DM reads its channel, and a session's top-level timeline reads
             // with one catch-up (`markTimelineRead`), not a step per message.
-            const readThrough: { target: ReadTarget; messageId: string }[] =
+            const readThrough: InboxItem["readThrough"][number][] =
               dm || timeline
                 ? []
                 : entries
@@ -2852,6 +2853,7 @@ export function createUnread({
                   rootId: lastReply.rootId,
                 },
                 messageId: lastReply.event.id,
+                ...(view === "all" && { wholeItem: true as const }),
               });
             const shownRow = rowsById.get(shown.id);
             return Object.freeze({
@@ -2937,13 +2939,14 @@ export function createUnread({
               ),
             });
           };
-          const item = project(entries, id === channel.id && session);
+          const item = project(entries, "all");
           if (item)
             contribution.push(
               Object.freeze({
                 ...item,
                 mention: project(
                   entries.filter((entry) => category(entry, dm) === "mention"),
+                  "mentions",
                 ),
               }),
             );

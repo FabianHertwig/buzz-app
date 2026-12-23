@@ -246,6 +246,59 @@ function listed(
   return { ...h, relay };
 }
 
+it.each([
+  ["channel", false],
+  ["dm", true],
+  ["solo", false],
+])(
+  "a whole-row read reaches a %s after its only marked message was deleted",
+  async (kind, all) => {
+    const id = hex("c");
+    const row = { ...conversationRow(CHANNEL, { kind }), preview: null };
+    const relay = scriptedRelay();
+    relay.read({
+      rows: [{ ...row, unread_from: id }],
+      totals: totals({ [kind]: 1 }),
+      marker: "100.6",
+    });
+    const h = setup(
+      memoryStorage(undefined, CARRIED_FLAGS),
+      "1",
+      keypair(),
+      keypair(),
+      { activityApi: relay.host },
+    );
+    await h.session.unread.ensure();
+    const current = () =>
+      h.session.relayActivity?.snapshot().rows.get(`${kind}:${CHANNEL}`);
+    await vi.waitFor(() => expect(current()?.unreadFrom).toBe(id));
+    const next = all
+      ? {
+          ...conversationRow(CHANNEL, { kind, preview: hex("d") }),
+          read_through: { id, at: 1796742806 },
+        }
+      : { ...row, unread: false, read_through: { id, at: 1796742806 } };
+    relay.write(applied(1, [next]));
+    if (all) await h.session.unread.markAllChannelsRead();
+    else await h.session.unread.markChannelRead(CHANNEL);
+    await vi.waitFor(() =>
+      expect(relay.writes()[0]?.body).toMatchObject({
+        intents: [
+          {
+            type: "mark_through",
+            target: { channel_id: CHANNEL },
+            message_id: id,
+          },
+        ],
+      }),
+    );
+    // A new arrival returned with the sweep must stay unread.
+    await vi.waitFor(() => expect(current()?.readAt).toBe(1796742806));
+    expect(current()?.unread).toBe(all);
+    if (all) expect(current()?.preview?.id).toBe(hex("d"));
+  },
+);
+
 it("Mark all as read saves the read position of a conversation only the relay lists as unread", async () => {
   const h = listed([
     conversationRow(CHANNEL, {
