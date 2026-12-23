@@ -399,27 +399,58 @@ it("retries a group mention's failed edits apart from direct mentions, which it 
     incomplete: [],
   });
 });
-it("shows a refused channel lookup after the group mentions read as an error, not as a refused read", async () => {
-  vi.useFakeTimers();
-  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+it("looks up no channel for a group mention outside the joined ones, so a failed channel list keeps its Retry", async () => {
+  let refused = false;
   const h = answering(
     () => [],
     () => [
-      message(h.alice, "unknown", "@team look", 20, [
+      message(h.alice, "open", "@team look", 20, [
+        ["g", "33333333-3333-4333-8333-333333333333"],
+      ]),
+      message(h.alice, "room", "@team here", 21, [
         ["g", "33333333-3333-4333-8333-333333333333"],
       ]),
     ],
   );
   const answer = h.query.getMockImplementation();
-  h.query.mockImplementation(async (filters) =>
-    filters[0]?.kinds?.includes(39000) ? refusal() : (answer?.(filters) ?? []),
+  const open = [
+    metadata(h.relay, "open", "Open", 10),
+    roster(h.relay, "open", [h.alice.pubkey], 10),
+  ];
+  const room = [
+    metadata(h.relay, "room", "Room", 10),
+    roster(h.relay, "room", [h.viewer.pubkey, h.alice.pubkey], 10),
+  ];
+  const named = (filters: readonly ReadFilter[]) =>
+    filters.some((filter) => filter["#d"]?.includes("open"));
+  h.query.mockImplementation(async (filters) => {
+    if (named(filters))
+      return open.filter((event) =>
+        filters.some((filter) => filter.kinds?.includes(event.kind)),
+      );
+    if (filters[0]?.kinds?.some((kind) => [39000, 39002].includes(kind))) {
+      if (refused)
+        throw new ReadError("unavailable", "Relay request failed (500)", 500);
+      return room.filter((event) =>
+        filters.some((filter) => filter.kinds?.includes(event.kind)),
+      );
+    }
+    return answer?.(filters) ?? [];
+  });
+  h.session.channels.ensureList();
+  await vi.waitFor(() =>
+    expect(h.session.channels.list().status).toBe("ready"),
   );
-  const work = h.session.inboxFeed.ensure();
-  await vi.advanceTimersByTimeAsync(20_000);
-  await work;
-  expect(h.session.inboxFeed.snapshot().status).toBe("error");
-  expect(warn).not.toHaveBeenCalled();
-  warn.mockRestore();
+  refused = true;
+  h.session.channels.refreshList?.();
+  await vi.waitFor(() =>
+    expect(h.session.channels.list().status).toBe("error"),
+  );
+  await h.session.inboxFeed.ensure();
+  expect(h.session.inboxFeed.snapshot().status).toBe("ready");
+  expect(rows(h)).toHaveLength(1);
+  expect(h.session.channels.list().status).toBe("error");
+  expect(h.query.mock.calls.some(([filters]) => named(filters))).toBe(false);
 });
 it("reads no group mentions where the relay doesn't advertise them for the reader", async () => {
   const h = setup();

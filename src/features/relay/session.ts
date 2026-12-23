@@ -1101,8 +1101,8 @@ export function createRelaySession(
       raw: readonly RelayEvent[],
     ) => void,
     page?: {
-      requestFailed: (error: unknown) => void;
       omit: ReadonlySet<string>;
+      knownChannelsOnly: true;
     },
   ): Promise<readonly RelayEvent[]>;
   async function readVerified(
@@ -1115,10 +1115,11 @@ export function createRelaySession(
     ) => void,
     page?: {
       withRelayCount?: true;
-      /** This read's own request failed, not a lookup its answer needed. */
-      requestFailed?: (error: unknown) => void;
       /** Events to leave out before anything admits them. */
       omit?: ReadonlySet<string>;
+      /** Never look up the channels its events name: only those already known
+       * count, and the channel list and its status stay as they are. */
+      knownChannelsOnly?: true;
     },
   ) {
     // A null session can never acquire a transport; retrying it cannot recover.
@@ -1161,7 +1162,6 @@ export function createRelaySession(
         filters.every((filter) => filter["#h"]?.length)
       )
         channels.denyChannel(id, error);
-      page?.requestFailed?.(error);
       throw error;
     }
     // A profile read stays valid across an access change; see isProfileFilter.
@@ -1188,7 +1188,11 @@ export function createRelaySession(
       !filter["#h"]?.length &&
       !!filter.kinds?.length &&
       (broad || filter.kinds.every(chat));
-    if (channelTraffic && filters.every((filter) => resolves(filter, broad))) {
+    if (
+      channelTraffic &&
+      !page?.knownChannelsOnly &&
+      filters.every((filter) => resolves(filter, broad))
+    ) {
       // A lookup may extend a discovered list, never stand in for it.
       if (broad && channels.queries.list().status !== "ready")
         throw new ReadError("unavailable", "Channels are not discovered yet.");
@@ -2765,23 +2769,19 @@ export function createRelaySession(
                 [filter],
                 settings,
                 async (signal) => {
-                  let refused = false;
                   try {
                     return await readVerified(
                       [filter],
                       { ...settings, signal },
                       true,
                       prepare,
-                      {
-                        omit: settled,
-                        requestFailed(error) {
-                          refused =
-                            error instanceof ReadError && error.status === 400;
-                        },
-                      },
+                      // As for `#p` mentions, only joined channels count, so
+                      // `since` must not make this a channel lookup.
+                      { omit: settled, knownChannelsOnly: true },
                     );
                   } catch (error) {
-                    if (refused) return undefined;
+                    if (error instanceof ReadError && error.status === 400)
+                      return undefined;
                     throw error;
                   }
                 },

@@ -21783,6 +21783,21 @@ function groupChips(
       });
       fireEvent.keyDown(h.input(), { key: " " });
     },
+    /** `hold`, typed after the draft rather than in place of it. */
+    async holdNext(
+      text: string,
+      name: string,
+      resolve: () => Promise<unknown>,
+    ) {
+      await h.user.keyboard(text);
+      act(() => {
+        publishes.at(-1)?.({
+          items: [],
+          spacePending: { name, resolve },
+        } as unknown as CompletionResult);
+      });
+      fireEvent.keyDown(h.input(), { key: " " });
+    },
     /** Types `text` after the draft and picks a row that makes `edit`. */
     async choose(text: string, edit: unknown) {
       await h.user.keyboard(text);
@@ -21896,6 +21911,31 @@ it("settles a name held on Space into the group its bundled resolver finds, and 
   expect(g.signed()).toEqual([
     { id: g.id, handle: "design", members: [first.pubkey, second.pubkey] },
   ]);
+});
+
+it("leaves a held name as text when the draft already has 32 group chips", async () => {
+  const g = groupChips(async () => [designGroup([first.pubkey])]);
+  const outcome = deferred<unknown>();
+  g.pick("Look @des");
+  g.h.input().focus();
+  const group = { id: g.id, handle: "design" };
+  for (let count = 1; count < 32; count++)
+    await g.choose("@d", { groupMention: group });
+  const chips = () =>
+    within(g.h.input()).getAllByRole("img", { name: "Group @design" });
+  expect(chips()).toHaveLength(32);
+  await g.holdNext("@design", "design", () => outcome.promise);
+  expect(
+    within(g.h.input()).getByRole("img", { name: "Resolving mention design" }),
+  ).toBeVisible();
+  await act(async () => outcome.resolve({ group }));
+  expect(
+    within(g.h.input()).queryByRole("img", {
+      name: "Resolving mention design",
+    }),
+  ).toBeNull();
+  expect(chips()).toHaveLength(32);
+  expect(g.h.input()).toHaveValue(`Look ${"@design ".repeat(33)}`);
 });
 
 it("returns a held name to text when a plugin's resolver answers with a group", async () => {

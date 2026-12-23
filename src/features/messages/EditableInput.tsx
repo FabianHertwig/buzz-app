@@ -2029,6 +2029,13 @@ export function EditableInput({
           : draft.recipients.length >= 32)
       )
         recipient = null;
+      // A 33rd group would not survive the draft's restore.
+      if (
+        recipient &&
+        "handle" in recipient &&
+        (draft.groups?.length ?? 0) >= 32
+      )
+        recipient = null;
       const convert = (chosen: MentionRecipient | GroupChip | null) =>
         editor.state.tr
           .replaceWith(
