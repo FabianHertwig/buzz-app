@@ -51,10 +51,13 @@ function setup(
   relayHost: {
     activityApi?: ActivityApiHost;
     query?: (filters: readonly ReadFilter[]) => Promise<RelayEvent[]>;
+    /** A host that cannot sign or publish read state. */
+    readOnlyReadState?: true;
   } = {},
   preferredMutes?: string[],
 ) {
   vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", flag);
+  const { readOnlyReadState, ...host } = relayHost;
   const relayKey = keypair();
   const relay = scriptedRelay();
   let receive: (
@@ -89,13 +92,17 @@ function setup(
           published.push(event);
         },
       },
-      ...relayHost,
+      ...host,
       readState: {
         decode: async (events: readonly RelayEvent[]) =>
           decodeReadState(events, viewer.secret),
-        sign: async (intent: ReadStateSigning) =>
-          signReadState(intent, viewer.secret),
-        publish: async () => {},
+        ...(readOnlyReadState
+          ? {}
+          : {
+              sign: async (intent: ReadStateSigning) =>
+                signReadState(intent, viewer.secret),
+              publish: async () => {},
+            }),
       },
       subscribe(callbacks) {
         receive = callbacks.receive;
@@ -208,7 +215,11 @@ it("a cold start shows the saved relay row before any read", () => {
 /** A session whose relay answers the first list read with `rows`, so the
  * list is fresh at once: a read scripted after `setup` waits out the failed
  * first read's backoff. */
-function listed(rows: ReturnType<typeof conversationRow>[], flag = "1") {
+function listed(
+  rows: ReturnType<typeof conversationRow>[],
+  flag = "1",
+  readOnlyReadState?: true,
+) {
   const relay = scriptedRelay();
   relay.read({
     rows,
@@ -217,6 +228,7 @@ function listed(rows: ReturnType<typeof conversationRow>[], flag = "1") {
   });
   const h = setup(undefined, flag, keypair(), keypair(), {
     activityApi: relay.host,
+    ...(readOnlyReadState ? { readOnlyReadState } : {}),
   });
   return { ...h, relay };
 }
@@ -244,6 +256,53 @@ it("Mark all as read saves the read position of a conversation only the relay li
   // Through the previewed message's time, not the click's: a message that
   // arrives later that second stays unread on other clients too.
   expect(h.frontiers()[CHANNEL]).toBe(1796742900);
+});
+
+it("Mark all as read saves a relay-listed conversation's read position through a newer message loaded here", async () => {
+  const h = listed([
+    conversationRow(CHANNEL, {
+      unread: true,
+      preview: hex("b"),
+      createdAt: 1796742900,
+    }),
+  ]);
+  // The viewer's own later message: loaded here, and not unread.
+  h.receive([message(h.viewer, CHANNEL, "mine", 1796742950)]);
+  await h.session.unread.ensure();
+  await vi.waitFor(() =>
+    expect(
+      h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)
+        ?.preview?.id,
+    ).toBe(hex("b")),
+  );
+  expect(h.frontiers()[CHANNEL]).toBeUndefined();
+  h.relay.write(applied(1));
+  await h.session.unread.markAllChannelsRead();
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
+  expect(h.frontiers()[CHANNEL]).toBe(1796742950);
+});
+
+it("Mark all as read on a host that can't sync read state sends the relay mark and saves no read position", async () => {
+  const h = listed(
+    [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+    "1",
+    true,
+  );
+  await h.session.unread.ensure();
+  await vi.waitFor(() =>
+    expect(
+      h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)
+        ?.preview?.id,
+    ).toBe(hex("b")),
+  );
+  h.relay.write(applied(1));
+  await h.session.unread.markAllChannelsRead();
+  await vi.waitFor(() =>
+    expect(h.relay.writes()[0]?.body).toMatchObject({
+      intents: [{ type: "mark_through", target: { channel_id: CHANNEL } }],
+    }),
+  );
+  expect(h.frontiers()[CHANNEL]).toBeUndefined();
 });
 
 it("Mark all as read saves those read positions in one write, leaving out a conversation marked unread since the click", async () => {
@@ -335,14 +394,25 @@ it("Mark all as read clears the Marks as unread another window saved just before
         ?.preview?.id,
     ).toBe(hex("b")),
   );
-  h.relay.write(applied(1));
+  h.relay.write(applied(2));
   // The conversation was read through its last message, then marked unread:
   // saved, and not yet loaded by this window.
   h.markUnreadElsewhere(CHANNEL, 1796742805);
   h.markUnreadElsewhere(`thread:${root}`);
   expect(h.markedUnread(CHANNEL)).toBe(true);
   await h.session.unread.markAllChannelsRead();
-  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
+  await vi.waitFor(() =>
+    expect(h.relay.writes()[0]?.body).toMatchObject({
+      intents: [
+        { type: "mark_through", target: { channel_id: CHANNEL } },
+        {
+          type: "mark_through",
+          target: { channel_id: CHANNEL, root_id: root },
+        },
+      ],
+    }),
+  );
+  expect(h.relay.writes()).toHaveLength(1);
   // The read position has nowhere to go; the marks are cleared all the same.
   expect(h.frontiers()[CHANNEL]).toBe(1796742805);
   expect(h.markedUnread(CHANNEL)).toBe(false);
