@@ -53,9 +53,16 @@ const tag = (event: RelayEvent, name: string) =>
 const channelOf = (event: RelayEvent) => tag(event, "h");
 const tagsViewer = (event: RelayEvent, viewer: string) =>
   event.tags.some(([name, value]) => name === "p" && value === viewer);
-/** Also sent to the channel: an "Also send to channel" reply. */
-const isBroadcast = (event: RelayEvent) =>
-  event.tags.some(([name, value]) => name === "broadcast" && value === "1");
+/** Also sent to the channel: an "Also send to channel" reply. The relay counts
+ * one in the channel only when it answers the thread's root. */
+const isBroadcast = (event: RelayEvent) => {
+  const ref = threadReference(event);
+  return (
+    !!ref &&
+    ref.parentId === ref.rootId &&
+    event.tags.some(([name, value]) => name === "broadcast" && value === "1")
+  );
+};
 /** The relay's rule, so a live message changes a row only when the relay's
  * own list would. */
 const isContent = (event: RelayEvent) =>
@@ -427,6 +434,11 @@ class RelayRows {
   all() {
     return [...this.store.snapshot().rows.values()];
   }
+
+  /** Whether the relay counts any mention unread. */
+  hasMentions() {
+    return (this.store.snapshot().totals?.mention ?? 0) > 0;
+  }
 }
 
 /** How long a list read or write echo is trusted to say a row is still read,
@@ -483,21 +495,28 @@ class ActivityIntents {
   }
 
   /** A row read through what it shows: the relay's preview, otherwise the
-   * newest message local evidence holds. */
+   * newest message local evidence holds. With every message deleted, the one
+   * the row was read through or marked unread from: the relay still takes it,
+   * and it clears the mark without reading anything new. */
   throughRow(target: ReadTarget): ReadIntent[] {
+    const row = this.rows.row(target);
     const messageId =
-      this.rows.row(target)?.preview?.id ??
-      this.base.snapshot(target).latestMessage?.id;
+      row?.preview?.id ??
+      this.base.snapshot(target).latestMessage?.id ??
+      row?.readThrough ??
+      row?.unreadFrom;
     return messageId
       ? [{ type: "mark_through", target: activityTarget(target), messageId }]
       : [];
   }
 
-  /** Whether a read sweeps this row: unread on the relay, or, before
-   * carryover lands, unread in NIP-RS (the pending `carry_unread` may make it
-   * unread, and the mark queues after it). */
+  /** Whether a read sweeps this row: unread on the relay; or muted while the
+   * relay counts a mention unread, since a muted row never says it holds one;
+   * or, before carryover lands, unread in NIP-RS (the pending `carry_unread`
+   * may make it unread, and the mark queues after it). */
   private sweeps(row: ActivityRow) {
     if (row.unread) return true;
+    if (row.muted && this.rows.hasMentions()) return true;
     if (this.rows.carried()) return false;
     const local = this.base.snapshot(rowTarget(row));
     return local.manual !== "none" || (local.observedCount ?? 0) > 0;
@@ -619,7 +638,7 @@ class ActivityIntents {
       return false;
     const ref = threadReference(event);
     if (target.kind === "thread") return ref?.rootId === target.rootId;
-    return !ref || (ref.parentId === ref.rootId && isBroadcast(event));
+    return !ref || isBroadcast(event);
   }
 
   /** Whether a message is for agents only: the relay never counts one as
