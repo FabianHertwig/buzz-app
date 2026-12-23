@@ -460,21 +460,30 @@ it.each([{ place: "a channel" }, { place: "a thread" }])(
   "a message marked unread in $place stays so on the relay for that visit, through a new message too",
   async ({ place }) => {
     const inThread = place === "a thread";
-    const h = await setup((post) => [post("root", 11)], { activity: true });
-    const [root] = h.events as [RelayEvent];
-    const tags = inThread ? [["e", root.id, "", "reply"]] : [];
+    const replyTo = (root: RelayEvent) =>
+      inThread ? [["e", root.id, "", "reply"]] : [];
+    const h = await setup(
+      (post, viewer) => {
+        const root = post("root", 11);
+        return [root, post("first", 12, [...replyTo(root), ["p", viewer]])];
+      },
+      { activity: true },
+    );
+    const [root, first] = h.events as [RelayEvent, RelayEvent];
     const props = inThread ? { rootId: root.id } : {};
-    const first = h.arrive("first", 12, tags);
-    for (let i = 0; i < 4; i++) h.relay.write(applied(1));
+    for (let i = 0; i < 6; i++) h.relay.write(applied(1));
     h.show([[first, 400, 100]], true);
     const visit = h.read(first, props);
     await h.dwell();
-    await vi.waitFor(() => expect(h.sent()).toEqual(["mark_through"]));
+    await vi.waitFor(() =>
+      expect(h.sent()).toEqual(["mark_through", "mark_read"]),
+    );
+    const since = () => h.sent().slice(2);
     await h.session.unread.markUnreadLocal(
       { kind: "message", channelId: "room", messageId: first.id },
       props.rootId,
     );
-    const next = h.arrive("next", 13, tags);
+    const next = h.arrive("next", 13, replyTo(root));
     visit.setLatest(next);
     h.show(
       [
@@ -487,13 +496,11 @@ it.each([{ place: "a channel" }, { place: "a thread" }])(
     // Read here, but the relay is not told.
     expect(h.unread(next)).toBe(false);
     expect(h.unread(first)).toBe(true);
-    expect(h.sent()).toEqual(["mark_through", "mark_unread"]);
+    expect(since()).toEqual(["mark_unread"]);
     visit.unmount();
     h.read(next, props);
     await h.dwell();
-    await vi.waitFor(() =>
-      expect(h.sent()).toEqual(["mark_through", "mark_unread", "mark_through"]),
-    );
+    await vi.waitFor(() => expect(since()).toContain("mark_through"));
     expect(h.unread(first)).toBe(false);
   },
 );

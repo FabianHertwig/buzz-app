@@ -275,7 +275,7 @@ function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
   switch (intent.type) {
     case "mark_through": {
       const { unreadFrom: _, ...rest } = row;
-      return { ...rest, unread: false };
+      return { ...rest, unread: false, readThrough: intent.messageId };
     }
     case "mark_unread":
       // A muted row is never unread; the flag shows once it is unmuted.
@@ -524,8 +524,7 @@ type LiveRowUpdate = {
     /** A mark on the row while it showed that message, applied after it. */
     | Readonly<{
         state: "marked";
-        unread: boolean;
-        messageId: string | undefined;
+        row: ActivityRow;
       }>;
 };
 
@@ -610,7 +609,7 @@ export class ActivityStore {
    * a slower POST's echoed rows from overwriting a newer `since` read. */
   private readonly rowReadSeq = new Map<string, number>();
   // Only the reading handle retains the marks whose outcomes it needs.
-  private readonly appliedThrough = new WeakSet<ReadIntent>();
+  private readonly appliedMarks = new WeakSet<ReadIntent>();
 
   private ownSignals: readonly string[] = [];
   private sendingFollows: Promise<unknown> = Promise.resolve();
@@ -705,8 +704,19 @@ export class ActivityStore {
     return this.refreshed;
   }
 
-  throughApplied(intent: ReadIntent) {
-    return this.appliedThrough.has(intent);
+  /** Whether the relay applied this `mark_through` or `mark_unread`. */
+  applied(intent: ReadIntent) {
+    return this.appliedMarks.has(intent);
+  }
+
+  /** The row as last confirmed, without the marks still waiting. */
+  confirmedRow(target: ActivityTarget) {
+    return this.list.rowFor({ type: "mark_unread", target });
+  }
+
+  /** The confirmed rows marked unread from a message. */
+  rowsMarkedUnread() {
+    return [...this.list.rows.values()].filter((row) => row.unreadFrom);
   }
 
   /** Whether a list read, or a write echo of `row`, landed within the last
@@ -1130,21 +1140,27 @@ export class ActivityStore {
 
   private mergeRow(pageRow: ActivityRow, update: LiveRowUpdate): ActivityRow {
     const { preview, definite } = update;
-    const marked = definite?.state === "marked";
+    const marked = definite?.state === "marked" ? definite.row : undefined;
     const pageId = pageRow.preview?.id;
     // Under a mark alone, a page row with another message is the newer one.
     if (
       preview
         ? preview.id === pageId && !marked
-        : !marked || definite.messageId !== pageId
+        : !marked || marked.preview?.id !== pageId
     )
       return pageRow;
     let unread = pageRow.unread;
-    if (marked) unread = definite.unread;
+    if (marked) unread = marked.unread;
     else if (definite?.state === "read") unread &&= !!pageRow.unreadFrom;
     else if (definite?.state === "unread" && pageId !== definite.messageId)
       unread = true;
-    const merged = { ...pageRow, unread: unread && !pageRow.muted };
+    const { unreadFrom, readThrough } = marked ?? pageRow;
+    const merged = {
+      ...pageRow,
+      unreadFrom,
+      readThrough,
+      unread: unread && !pageRow.muted,
+    };
     if (!preview) return merged;
     const { id, pubkey, createdAt, at } = preview;
     return { ...merged, preview: { id, pubkey, createdAt }, at };
@@ -1639,7 +1655,7 @@ export class ActivityStore {
     const update = live.get(key) ?? { startUnread: previous.unread };
     const messageId = row.preview?.id;
     if (update.preview && update.preview.id !== messageId) return;
-    update.definite = { state: "marked", unread: row.unread, messageId };
+    update.definite = { state: "marked", row };
     live.set(key, update);
   }
 
@@ -1725,8 +1741,11 @@ export class ActivityStore {
               return;
             }
             if (outcome !== "applied") return;
-            if (entry.intent.type === "mark_through")
-              this.appliedThrough.add(entry.intent);
+            if (
+              entry.intent.type === "mark_through" ||
+              entry.intent.type === "mark_unread"
+            )
+              this.appliedMarks.add(entry.intent);
             const row = this.list.rowFor(entry.intent);
             const newerRead =
               row !== undefined &&

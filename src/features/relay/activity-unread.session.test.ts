@@ -55,6 +55,8 @@ function setup(
     readOnlyReadState?: true;
   } = {},
   preferredMutes?: string[],
+  /** The read state saved before a restart. */
+  journal?: ReadJournal,
 ) {
   vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", flag);
   const { readOnlyReadState, ...host } = relayHost;
@@ -66,7 +68,6 @@ function setup(
   ) => void = () => {};
   let established: LiveCallbacks["established"] = () => {};
   let state: LiveCallbacks["state"] = () => {};
-  let journal: ReadJournal | undefined;
   const published: RelayEvent[] = [];
   const follows: { filters: readonly OwnFilter[]; sink: OwnSink }[] = [];
   const owner = createRelaySession(
@@ -152,6 +153,8 @@ function setup(
     follows,
     receive,
     snapshot,
+    /** The saved read state, for a restart. */
+    journal: () => journal,
     /** The read positions saved for NIP-RS. */
     frontiers: () => journal?.state.frontiers ?? {},
     /** How many times read state has been saved. */
@@ -802,6 +805,120 @@ it("a message marked unread here shows read once its row is read on another devi
   });
   expect(rowUnread(h.snapshot(), false, false)).toBe(true);
   expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(false);
+});
+
+it("Mark as read leaves a muted channel's unseen mention unread", async () => {
+  const peer = keypair();
+  const viewer = keypair();
+  const seen = message(peer, CHANNEL, "seen", 11);
+  const mention = message(peer, CHANNEL, "unseen", 12, [["p", viewer.pubkey]]);
+  const h = setup(
+    memoryStorage(
+      {
+        ...saved(false),
+        rows: [
+          {
+            ...conversationRow(CHANNEL, {
+              unread: false,
+              muted: true,
+              preview: mention.id,
+            }),
+            read_through: { id: seen.id, at: 11 },
+          },
+        ],
+      },
+      CARRIED_FLAGS,
+    ),
+    "1",
+    peer,
+    viewer,
+  );
+  h.receive([seen, mention]);
+  const { unread } = h.session;
+  await unread.ensure();
+  h.relay.write(applied(1));
+  h.relay.write(applied(2));
+  await unread.markUnreadLocal({
+    kind: "message",
+    channelId: CHANNEL,
+    messageId: seen.id,
+  });
+  await unread.markMessageRead(CHANNEL, seen.id);
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(2));
+  expect(h.relay.writes()[1]?.body).toMatchObject({
+    intents: [{ type: "mark_through", message_id: seen.id }, {}],
+  });
+});
+
+it("a read on another device clears only the mark the relay had", async () => {
+  vi.useFakeTimers();
+  const h = markable();
+  await h.unread.ensure();
+  const earlier = message(h.peer, CHANNEL, "earlier", 13);
+  h.receive([earlier]);
+  const row = conversationRow(CHANNEL, { preview: h.plain.id });
+  h.relay.write(applied(1, [{ ...row, unread_from: h.plain.id }]));
+  h.relay.write({ outcomes: ["blocked"], rows: [] });
+  await h.mark(CHANNEL, h.plain.id);
+  await vi.advanceTimersByTimeAsync(0);
+  await h.mark(CHANNEL, earlier.id);
+  await vi.advanceTimersByTimeAsync(0);
+  // Read elsewhere, then a new message: the row never shows read here.
+  h.relay.read({
+    rows: [
+      {
+        ...conversationRow(CHANNEL, { preview: hex("e") }),
+        read_through: { id: h.plain.id, at: 14 },
+      },
+    ],
+    totals: totals({ channel: 1 }),
+    marker: "200.1",
+  });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBeUndefined();
+  expect(h.unread.attention(CHANNEL, earlier.id).marked).toBe(true);
+});
+
+it("a mark read on another device while the app was closed is cleared once its message loads", async () => {
+  vi.useFakeTimers();
+  const peer = keypair();
+  const viewer = keypair();
+  const plain = message(peer, CHANNEL, "plain", 14);
+  const row = conversationRow(CHANNEL, { preview: plain.id });
+  const start = (rows: unknown[], journal?: ReadJournal) =>
+    setup(
+      memoryStorage({ ...saved(true), rows }, CARRIED_FLAGS),
+      "1",
+      peer,
+      viewer,
+      {},
+      undefined,
+      journal,
+    );
+  const first = start([row]);
+  first.receive([plain]);
+  await first.session.unread.ensure();
+  await first.session.unread.markUnreadLocal({
+    kind: "message",
+    channelId: CHANNEL,
+    messageId: plain.id,
+  });
+  first.dispose();
+  const h = start([{ ...row, unread_from: plain.id }], first.journal());
+  h.relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, preview: plain.id })],
+    totals: totals(),
+    marker: "200.1",
+  });
+  await h.session.unread.ensure();
+  await vi.advanceTimersByTimeAsync(60_000);
+  h.receive([plain]);
+  h.receive([message(peer, CHANNEL, "later", 20)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.unread.attention(CHANNEL, plain.id).marked).toBeUndefined();
 });
 
 it("a DM message marked unread on this device stays in Activity and lights its row, though the relay lists the DM read", async () => {

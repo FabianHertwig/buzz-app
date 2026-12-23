@@ -88,6 +88,7 @@ function nipRs() {
       return snapshot;
     },
     subscribe: () => () => {},
+    attention: () => ({ unread: false }),
     activity: (channelId: string) => ({
       channelId,
       coverage: "observed",
