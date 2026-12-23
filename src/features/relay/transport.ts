@@ -235,6 +235,10 @@ export interface ReadTransport {
   /** The relay advertises `buzz-mentionable-groups`: group owners and admins
    * may set a group's `handle` and turn `mentionable` on. */
   readonly mentionableGroups?: true;
+  /** NIP-11 `live_mentions.reader_groups`: a mentions-of-me read with
+   * `#t: ["buzz:mentions", "buzz:mentions-groups"]` also returns events
+   * that `g`-tag a group the reader is in. */
+  readonly mentionReaderGroups?: true;
   /** The relay advertises `buzz-search-sort`: bridge search accepts
    * `search_sort: "newest"`. Older relays silently rank by relevance. */
   readonly searchSort?: true;
@@ -739,6 +743,7 @@ export async function connectBrokerTransport(
     membershipAuthority?: boolean;
     groups?: boolean;
     mentionableGroups?: boolean;
+    mentionReaderGroups?: boolean;
     soloMemberRoleUpdates?: boolean;
     searchSort?: boolean;
     directMessageAgents?: boolean;
@@ -1169,6 +1174,9 @@ export async function connectBrokerTransport(
     ...(session.groups === true ? { groups: true as const } : {}),
     ...(session.mentionableGroups === true
       ? { mentionableGroups: true as const }
+      : {}),
+    ...(session.mentionReaderGroups === true
+      ? { mentionReaderGroups: true as const }
       : {}),
     ...(session.sidebarWorkspaceMigration
       ? { workspaceMigration: true as const }

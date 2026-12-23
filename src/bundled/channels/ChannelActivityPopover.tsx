@@ -827,6 +827,7 @@ const ActivityPopupBody = memo(function ActivityPopupBody({
               key={item.rootId}
               item={item}
               noun="thread"
+              previewId={item.latestMessageId}
               session={session}
               agents={activeAgents}
               onOpen={() => {

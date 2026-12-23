@@ -54,10 +54,19 @@ export const namedWithoutNotifying = (
 /** Whether `profileMentionParts` can bind a name in `row`. An edited body, or
  * one with no signed identities, binds none: its parts are its text. */
 export const bindsProfileMentions = (
-  row: Pick<ChannelMessage, "edited" | "mentions" | "mentionReferences">,
+  row: Pick<ChannelMessage, "edited" | "mentions" | "mentionReferences"> &
+    GroupHandles,
 ) =>
   !row.edited &&
-  (row.mentions.length > 0 || (row.mentionReferences?.length ?? 0) > 0);
+  (row.mentions.length > 0 ||
+    (row.mentionReferences?.length ?? 0) > 0 ||
+    (row.groupHandles?.size ?? 0) > 0);
+
+/** Display only: the handles of the mentionable groups a row's signed `g`
+ * tags name, as the reader's session knows them. */
+export type GroupHandles = { groupHandles?: ReadonlyMap<string, string> };
+/** The chip target of a bound group mention; it opens nothing. */
+export const groupMentionTarget = (id: string) => `buzz:group:${id}`;
 
 type Part = { text: string; target?: string | undefined };
 /** Display only: signed recipients bound by an unedited body's exact known names.
@@ -71,7 +80,8 @@ export function profileMentionParts(
     | "mentions"
     | "mentionReferences"
     | "mentionLabels"
-  >,
+  > &
+    GroupHandles,
   profiles: ReadonlyMap<string, Profile> | undefined,
   agents: AgentLibrary["identities"] = [],
 ): Part[] {
@@ -128,6 +138,16 @@ export function profileMentionParts(
       keys.add(target);
       names.set(name, keys);
     }
+  }
+  // A group binds by its handle alone: the handle is unique among
+  // mentionable groups, and a signed `g` tag names the group.
+  for (const [id, handle] of row.groupHandles ?? []) {
+    const keys = names.get(handle) ?? new Set<string>();
+    keys.add(groupMentionTarget(id));
+    names.set(handle, keys);
+    // A handle continues through `-` and `.` as a username does: @design
+    // never binds inside @design-system.
+    usernames.add(handle.toLowerCase());
   }
   // Ambiguous long names must still consume their span, never fall back to a prefix.
   const candidates = [...names].sort(([a], [b]) => b.length - a.length);

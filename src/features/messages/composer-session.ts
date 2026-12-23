@@ -52,6 +52,11 @@ export type ComposerSession = Pick<
       >
     >;
   profiles: RelaySession["profiles"];
+  /** Mentionable groups the @ completion offers and send checks chips against. */
+  groupMentions?: Pick<
+    RelaySession["groupMentions"],
+    "available" | "snapshot" | "subscribe" | "ensure"
+  >;
   /** GIF search in this session's community; absent where the host has none. */
   gifs?: import("../relay/gifs").CommunityGifs | undefined;
   emoji: Pick<

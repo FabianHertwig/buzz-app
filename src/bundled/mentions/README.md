@@ -7,12 +7,14 @@ Find and mention people, agents, and teams while you write.
 1. Type @ in the composer and pick someone from the suggestions.
 2. Or choose **Mention a member** to search everyone in your community.
 3. Pick a team to mention all of its members at once.
+4. Pick a group by its handle, such as `@design`, to mention everyone in a
+   group anyone may mention.
 
 ---
 
 # Mention rules
 
-`version 7` · `client contract` · `uses existing tags`
+`version 8` · `client contract` · `adds the g tag`
 
 ## Abstract
 
@@ -654,6 +656,85 @@ A reader:
   that form next to a `p` tag as display metadata for an addressed agent;
 - MUST ignore invalid keys and remove duplicates, keeping first-seen order; and
 - MUST resolve names for both lists. A key in both lists is addressed.
+
+### Group mentions (version 8)
+
+Where the relay advertises the NIP-11 extension `buzz-mentionable-groups`, a
+message may also mention a group. A group is mentionable when its relay-signed
+kind 39000 carries a bare `["mentionable"]` flag; its handle is that
+metadata's `["handle", h]` tag, never derived from its name.
+
+A group is chosen as a person is: picking it from the choices, or Space or
+closing punctuation after its exact handle (§5), inserts one chip that shows
+`@<handle>` and carries the group's id. The choices offer a mentionable group
+by its handle or name, ranked among teams, and never a handle two mentionable
+groups share. Space selects a group only when the typed name is exactly its
+handle, no other group's handle continues it, and no known person, agent or
+team has or continues that name. Typed `@handle` text that wasn't chosen stays
+text, as an unchosen name does (§3, §5). Editing a chip's text turns it back
+into text. An edit, of a sent or a scheduled message, keeps the message's `g`
+tags as it keeps its `p` tags, so it offers and selects no group. A scheduled
+message keeps no chips, so when it is edited, rescheduled, sent now or
+scheduled again, each kept group is checked again by id: still mentionable,
+with its current members within the 32-recipient limit.
+
+A writer:
+
+- MUST add one `["g", <group channel id>]` per group chip, with `@<handle>`
+  in the content, and MUST NOT add `p` tags for the group's members;
+- MUST take `g` tags only from chips, never from `@handle` text;
+- MUST, just before sending, read each chosen group's current relay-signed
+  metadata and members with a strong read, and refuse the message, keeping
+  the draft, when that read fails or finds either missing, when the group is
+  no longer mentionable or has another handle, or when another mentionable
+  group the read finds shares its handle;
+- MUST check a message's groups again the same way when it publishes later
+  (queued, retried or restored), and fail it as a failed `p` check does: the
+  client keeps each chip's group id and handle with the queued message and
+  re-checks both before it publishes, never the handle in the text, and fails
+  a message whose `g` tags don't match the chips it kept;
+- MUST count the union of its `p` recipients and the current members of every
+  mentioned group, without duplicates, toward the 32-recipient limit, and
+  reject the message instead of dropping a group; and
+- MUST NOT write a `g` tag where the relay doesn't advertise the extension.
+
+A reader:
+
+- reads its mentions through the relay's mentions-of-me read, where the
+  relay advertises NIP-11 `live_mentions.reader_groups`: `#p` naming only the
+  reader with `#t: ["buzz:mentions", "buzz:mentions-groups"]` and a time
+  window. The relay resolves which groups the reader is in when it reads, so
+  the reader keeps no group roster and makes no `#g` read of its own, and
+  everything that read returns is an addressed mention of the reader, except
+  on the reader's own message. A group's earlier mentions stay after its
+  mentions are turned off, which gates only new sends. When the relay refuses
+  that read, the reader keeps the group mentions it has, and its `p` mentions
+  never wait on it;
+- inside an ordinary channel read, treats a `g` tag as a mention of the
+  reader only when the group is one the channel list already shows them in;
+  and
+- shows `@handle` as a group mention only when the message's `g` tag names
+  that group and the handle names it unambiguously; otherwise the text stays
+  text.
+
+Group members who aren't in the channel or DM are shown as people outside it
+are (§7), with one difference: the relay notifies a group's members wherever
+they are, so the row never says they won't be notified. For the same reason,
+in a public channel whose draft mentions a group, a person's own outside row
+(§7) says they may still be notified through a group, and their chip isn't
+muted: a group's roster may have changed since the client read it. In a
+private channel or a DM, notifying needs membership, so the row says they
+won't be notified, as before. A client shows one
+row per mentioned group that has any: it names the group and how many of its
+people aren't in the channel or DM. In a channel where the viewer can add
+members, the row has an "Add when I send" switch, off by default; a DM has
+none. With it on, the client adds those people at send, waits for the relay
+to confirm each membership, and only then sends; a failed addition keeps the
+draft. It adds only the people the row showed when the switch was turned on:
+if send reads the group changed (someone new, or someone the row showed
+gone), the client adds no one, shows the group as read, switches it off and
+keeps the draft. With the switch off, or where the
+viewer can't add members, no one is added.
 
 ## Conformance fixtures
 

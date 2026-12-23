@@ -108,7 +108,7 @@ import {
   type Signer,
 } from "./transport";
 import { nativeSidebar } from "./native-sidebar";
-import { liveReplayLag } from "./live";
+import { liveReplayLag, readerGroupMentions } from "./live";
 import { scheduledSendLimits as readScheduledSendLimits } from "./scheduled-sends-protocol";
 import { readApiFailure, type CommunityRefusal } from "./http-admission";
 
@@ -563,6 +563,8 @@ export async function connectNativeTransport(
   const mentionableGroups =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("buzz-mentionable-groups");
+  // The mentions-of-me read also returns mentions of the reader's groups.
+  const mentionReaderGroups = readerGroupMentions(info);
   const artifactSupport =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("nip-ar");
@@ -1264,6 +1266,7 @@ export async function connectNativeTransport(
     ...(membershipAuthority ? { membershipAuthority: true as const } : {}),
     ...(groups ? { groups: true as const } : {}),
     ...(mentionableGroups ? { mentionableGroups: true as const } : {}),
+    ...(mentionReaderGroups ? { mentionReaderGroups: true as const } : {}),
     ...(searchSort ? { searchSort: true as const } : {}),
     ...(directMessageAgents ? { directMessageAgents: true as const } : {}),
     ...(searchFrom ? { searchFrom: true as const } : {}),

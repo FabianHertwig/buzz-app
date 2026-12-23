@@ -592,6 +592,67 @@ test("a mention whose edits or deletions are unchecked shows the Inbox placehold
   }
 });
 
+test("a thread whose latest reply is unchecked shows the Inbox placeholder, not the reply's body", async () => {
+  const user = userEvent.setup();
+  const thread: ThreadActivityItem = {
+    channelId: "studio",
+    rootId: "thread",
+    latestMessageId: "reply",
+    authorId: "sam",
+    createdAt: 1,
+    preview: "original reply body",
+    unreadCount: 1,
+  };
+  const snapshot: ThreadActivitySnapshot = {
+    channelId: "studio",
+    items: [thread],
+    mentions: [],
+    coverage: "observed",
+    freshness: "observed",
+  };
+  const waiting: InboxFeedSnapshot = {
+    status: "loading",
+    incomplete: ["reply"],
+  };
+  const profiles = new Map([["sam", { name: "Sam" }]]);
+  const session = {
+    agentChoices: { snapshot: () => ({ identities: [] }) },
+    unread: {
+      activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
+      subscribeActivity: () => () => {},
+    },
+    profiles: {
+      snapshot: () => profiles,
+      subscribe: () => () => {},
+      ensure: async () => {},
+    },
+    inboxFeed: { snapshot: () => waiting, subscribe: () => () => {} },
+  } as unknown as RelaySession;
+  render(
+    <ChannelActivityPopover
+      session={session}
+      channelId="studio"
+      channelName="Studio"
+      trigger={<Button>Activity</Button>}
+      onOpenThread={vi.fn()}
+      onOpenMention={vi.fn()}
+    />,
+  );
+  screen.getByRole("button", { name: "Activity" }).focus();
+  await user.keyboard("{Enter}");
+  const popup = await screen.findByRole("dialog", {
+    name: "Activity in Studio",
+  });
+  expect(popup).toHaveTextContent("Preview updating…");
+  expect(popup).not.toHaveTextContent("original reply body");
+});
+
 test("working agents open their thread when linked, otherwise the conversation", async () => {
   const user = userEvent.setup();
   const first = "a".repeat(64);

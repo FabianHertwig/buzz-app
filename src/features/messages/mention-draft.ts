@@ -3,6 +3,7 @@ import { canonicalChatCard } from "./chat-cards";
 import { chipLabel } from "./composer-token";
 import type { TeamMention } from "../relay/team-mentions";
 import {
+  groupChip,
   projectComposerDocument,
   readComposerDocument,
   readComposerSnapshot,
@@ -30,6 +31,10 @@ export type MentionRecipient = Readonly<{
  * the team's name as `team`: then the span is `@team`, not `@name`. */
 export type DraftRecipient = MentionRecipient &
   Readonly<{ start: number; end: number; team?: string }>;
+/** A mentionable group chosen in the editor: its chip's text is `@handle`.
+ * Send writes its `g` tag; typed text that names a group is never one. */
+export type GroupChip = Readonly<{ id: string; handle: string }>;
+export type DraftGroup = GroupChip & Readonly<{ start: number; end: number }>;
 
 let humanMentionSelection = false;
 /** The host's own composer entry points can collect local send evidence. */
@@ -99,6 +104,8 @@ export type MentionDraft = {
   /** People named with `@.`: sent as references, so the message names them
    * without notifying them. Never recipients. */
   quiet?: readonly DraftRecipient[];
+  /** Mentionable groups chosen as chips; absent when there are none. */
+  groups?: readonly DraftGroup[];
   /** Projection of the live document only; `mentionDraft()` never restores one. */
   pending?: readonly PendingMention[];
   document?: ComposerSnapshot;
@@ -150,7 +157,7 @@ export function mentionDraft(value: unknown): MentionDraft {
   if (!value || typeof value !== "object") return { text: "", recipients: [] };
   const record = value as Record<string, unknown>;
   const doc = readComposerSnapshot(record.document);
-  const { text, recipients, quiet, document } = doc
+  const { text, recipients, quiet, groups, document } = doc
     ? projectComposerDocument(doc).draft
     : record;
   if (typeof text !== "string") return { text: "", recipients: [] };
@@ -175,6 +182,24 @@ export function mentionDraft(value: unknown): MentionDraft {
       : [];
   const safe = spans(recipients, true).filter((item) => item.quiet !== true);
   const named = spans(quiet, false).filter((item) => item.quiet === true);
+  // Only an editor chip names a group, so a draft without a document has none.
+  const chosen =
+    doc && Array.isArray(groups)
+      ? groups
+          .flatMap((item: DraftGroup) => {
+            const chip = groupChip(item);
+            return chip &&
+              Number.isInteger(item.start) &&
+              Number.isInteger(item.end) &&
+              item.start >= 0 &&
+              item.end <= text.length &&
+              text.slice(item.start, item.end) === `@${chip.handle}` &&
+              mentionBoundary(text, item.end)
+              ? [{ ...chip, start: item.start, end: item.end }]
+              : [];
+          })
+          .slice(0, 32)
+      : [];
   // Drafts saved before the rename keep their cards under `sessionCards`.
   const cards = Array.isArray(record.chatCards)
     ? record.chatCards
@@ -242,6 +267,7 @@ export function mentionDraft(value: unknown): MentionDraft {
           })),
         }
       : {}),
+    ...(chosen.length ? { groups: chosen } : {}),
   };
 }
 /** What counts as a draft everywhere: text, an attached chat or GIF, or `files`.

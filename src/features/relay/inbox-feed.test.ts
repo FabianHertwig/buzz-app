@@ -4,11 +4,12 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
 import { eventDto } from "./events";
 import { createRelaySession } from "./session";
-import { keypair, message, metadata, roster, signed } from "./testing";
+import { flush, keypair, message, metadata, roster, signed } from "./testing";
 import type { RelayEvent, ReadFilter } from "./events";
 import type { LiveCallbacks } from "./live";
 import { byteSize } from "./budget";
 import { createInboxFeed } from "./inbox-feed";
+import { ReadError } from "./errors";
 
 // General #e reads return an empty terminal page. The ordinary #p response is
 // still explicitly gated by each test; no incidental timer orders admission.
@@ -26,7 +27,7 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
-function setup(attributed = false) {
+function setup(attributed = false, mentionableGroups = false) {
   const viewer = keypair(),
     relay = keypair(),
     alice = keypair();
@@ -45,6 +46,13 @@ function setup(attributed = false) {
     viewer: viewer.pubkey,
     relayAuthor: relay.pubkey,
     ...(attributed ? { archiveAuthority: relay.pubkey } : {}),
+    ...(mentionableGroups
+      ? {
+          groups: true as const,
+          mentionableGroups: true as const,
+          mentionReaderGroups: true as const,
+        }
+      : {}),
     query,
     media: () => undefined,
     subscribe(callbacks) {
@@ -105,6 +113,325 @@ it("reads addressed history independently of the retained unread window, never a
   expect(h.query.mock.calls[0]?.[0]).toEqual([
     { kinds: [40002, 9], "#p": [h.viewer.pubkey], limit: 50 },
   ]);
+});
+it("reads mentions of the viewer's groups through the relay's mentions-of-me filter, which decides which groups are theirs", async () => {
+  const h = setup(false, true);
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  // No group roster is known here: the relay resolves the viewer's groups.
+  const team = "33333333-3333-4333-8333-333333333333";
+  const grouped = message(h.alice, "room", "@team look", 20, [["g", team]]);
+  const direct = addressed(h, "direct", 21);
+  // The channel's own read delivers it first, before any group is known.
+  h.live.receive([grouped]);
+  await flush();
+  expect(h.session.unread.attention("room", grouped.id)).not.toMatchObject({
+    mentioned: true,
+  });
+  const first = h.session.inboxFeed.ensure();
+  (await take(h, 9)).resolve([direct]);
+  await vi.waitFor(() =>
+    expect(h.calls.some((call) => call.filters[0]?.["#t"])).toBe(true),
+  );
+  const filters = h.calls.find((call) => call.filters[0]?.["#t"])?.filters;
+  const groupRead = await take(h, 9);
+  expect(filters).toEqual([
+    expect.objectContaining({
+      "#p": [h.viewer.pubkey],
+      "#t": ["buzz:mentions", "buzz:mentions-groups"],
+      since: expect.any(Number),
+    }),
+  ]);
+  expect(filters?.[0]).not.toHaveProperty("#g");
+  groupRead.resolve([grouped, direct]);
+  await first;
+  await vi.waitFor(() =>
+    expect(
+      h.session.unread.inbox().items.map((item) => item.messageId),
+    ).toEqual([direct.id, grouped.id]),
+  );
+  expect(
+    h.session.unread
+      .inbox()
+      .items.find((item) => item.messageId === grouped.id),
+  ).toMatchObject({ mentioned: true });
+  expect(h.session.unread.attention("room", grouped.id)).toMatchObject({
+    mentioned: true,
+    viaGroup: true,
+  });
+  // A group mention the ordinary channel read delivers, outside that read,
+  // still needs the channel list to say the group is theirs.
+  const stray = message(h.alice, "room", "@team stray", 22, [["g", team]]);
+  h.live.receive([stray]);
+  await flush();
+  expect(
+    h.session.unread.inbox().items.map((item) => item.messageId),
+  ).not.toContain(stray.id);
+});
+it("guards a retained group message's preview before unread classifies it again from the group mentions read", async () => {
+  const h = setup(false, true);
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const grouped = message(h.alice, "room", "@team original", 25, [
+    ["g", "33333333-3333-4333-8333-333333333333"],
+  ]);
+  // The channel copy first, with no group known.
+  h.live.receive([grouped]);
+  await flush();
+  let unguarded = false;
+  h.session.unread.subscribeInbox(() => {
+    if (
+      h.session.unread.attention("room", grouped.id).mentioned &&
+      !h.session.inboxFeed.snapshot().incomplete.includes(grouped.id)
+    )
+      unguarded = true;
+  });
+  const work = h.session.inboxFeed.ensure();
+  (await take(h, 9)).resolve([]);
+  await vi.waitFor(() =>
+    expect(h.calls.some((call) => call.filters[0]?.["#t"])).toBe(true),
+  );
+  h.calls.find((call) => call.filters[0]?.["#t"])?.pending.resolve([grouped]);
+  await work;
+  expect(h.session.unread.attention("room", grouped.id)).toMatchObject({
+    mentioned: true,
+  });
+  expect(unguarded).toBe(false);
+});
+/** Answers each addressed read: `#p` with `direct`, the group read with
+ * `groups`, which may throw as a relay would. */
+function answering(
+  direct: () => RelayEvent[],
+  groups: () => RelayEvent[] | Promise<RelayEvent[]>,
+) {
+  const h = setup(false, true);
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  h.query.mockImplementation(async (filters: readonly ReadFilter[]) => {
+    if (filters[0]?.["#t"]) return groups();
+    return filters[0]?.["#p"] ? direct() : [];
+  });
+  const asked = (tag: "#t" | "#e") =>
+    h.query.mock.calls.filter(([filters]) => filters[0]?.[tag]).length;
+  return { ...h, asked };
+}
+const refusal = () => {
+  throw new ReadError("unavailable", "Relay request failed (400)", 400);
+};
+it("settles direct mentions when the relay refuses the group mentions read, asking and logging once", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const direct: RelayEvent[] = [];
+  let answer: () => RelayEvent[] = refusal;
+  const h = answering(
+    () => direct,
+    () => answer(),
+  );
+  const mention = addressed(h, "direct", 21);
+  direct.push(mention);
+  const grouped = message(h.alice, "room", "@team look", 20, [
+    ["g", "33333333-3333-4333-8333-333333333333"],
+  ]);
+  await h.session.inboxFeed.ensure();
+  expect(h.session.inboxFeed.snapshot()).toEqual({
+    status: "ready",
+    incomplete: [],
+    error: undefined,
+  });
+  expect(h.session.unread.inbox().items.map((item) => item.messageId)).toEqual([
+    mention.id,
+  ]);
+  expect(h.asked("#t")).toBe(1);
+  expect(h.asked("#e")).toBeGreaterThan(0);
+  await h.session.inboxFeed.refresh();
+  expect(h.asked("#t")).toBe(2);
+  expect(warn).toHaveBeenCalledTimes(1);
+  // A new connection logs again.
+  h.session.inboxFeed.reconnect();
+  await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(2));
+  await h.session.inboxFeed.refresh();
+  // The next refresh another server answers brings the group mention.
+  answer = () => [grouped];
+  await h.session.inboxFeed.refresh();
+  expect(h.session.unread.inbox().items.map((item) => item.messageId)).toEqual([
+    mention.id,
+    grouped.id,
+  ]);
+  warn.mockRestore();
+});
+it("keeps loaded group mentions, and that they mention the viewer, when a later read is refused", async () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  let answer: () => RelayEvent[] = refusal;
+  const h = answering(
+    () => [],
+    () => answer(),
+  );
+  const grouped = message(h.alice, "room", "@team look", 20, [
+    ["g", "33333333-3333-4333-8333-333333333333"],
+  ]);
+  answer = () => [grouped];
+  await h.session.inboxFeed.ensure();
+  const before = h.session.unread
+    .inbox()
+    .items.find((item) => item.messageId === grouped.id);
+  const attention = h.session.unread.attention("room", grouped.id);
+  expect(before).toMatchObject({ mentioned: true });
+  answer = refusal;
+  await h.session.inboxFeed.refresh();
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+  expect(
+    h.session.unread
+      .inbox()
+      .items.find((item) => item.messageId === grouped.id),
+  ).toEqual(before);
+  expect(h.session.unread.attention("room", grouped.id)).toEqual(attention);
+  warn.mockRestore();
+});
+it("settles direct mentions before the group mentions read, and shows its outage without holding them back", async () => {
+  const held = deferred<RelayEvent[]>();
+  const direct: RelayEvent[] = [];
+  const h = answering(
+    () => direct,
+    () => held.promise,
+  );
+  const mention = addressed(h, "direct", 21);
+  direct.push(mention);
+  const work = h.session.inboxFeed.ensure();
+  await vi.waitFor(() => expect(h.asked("#t")).toBe(1));
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "loading",
+    incomplete: [],
+  });
+  // Not a refusal or an outage worth retrying, so it fails at once.
+  held.reject(new ReadError("denied", "Relay request failed (403)", 403));
+  await work;
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "error",
+    error: "Relay request failed (403)",
+    incomplete: [],
+  });
+  expect(h.session.unread.inbox().items.map((item) => item.messageId)).toEqual([
+    mention.id,
+  ]);
+});
+it("never brings back an edited direct mention's original text when the group mentions read evicts it", async () => {
+  const held = deferred<RelayEvent[]>();
+  const direct: RelayEvent[] = [];
+  const h = answering(
+    () => direct,
+    () => held.promise,
+  );
+  const mention = addressed(h, "original", 20);
+  direct.push(mention);
+  const edit = signed(h.alice, {
+    kind: 40003,
+    content: "edited",
+    created_at: 21,
+    tags: [
+      ["e", mention.id],
+      ["h", "room"],
+    ],
+  });
+  const answer = h.query.getMockImplementation();
+  h.query.mockImplementation(async (filters) =>
+    filters[0]?.["#e"]?.includes(mention.id)
+      ? // One page, then the empty page that ends the walk.
+        filters[0].until === undefined
+        ? [edit]
+        : []
+      : (answer?.(filters) ?? []),
+  );
+  // Leaves unread's 8 MiB window too full for one more large message.
+  h.live.receive(
+    Array.from({ length: 18 }, (_, i) =>
+      message(h.alice, "room", "x".repeat(450_000), 30 + i),
+    ),
+  );
+  const work = h.session.inboxFeed.ensure();
+  await vi.waitFor(() => expect(h.asked("#t")).toBe(1));
+  const previews = () => rows(h).map((row) => row.preview);
+  expect(previews()).toEqual(["edited"]);
+  const grouped = message(h.alice, "room", "x".repeat(450_000), 60, [
+    ["g", "33333333-3333-4333-8333-333333333333"],
+  ]);
+  held.resolve([grouped, mention]);
+  await work;
+  expect(rows(h).map((row) => row.messageId)).toContain(grouped.id);
+  // Evicted, never shown unedited; the next refresh reads it with its edit.
+  expect(previews()).not.toContain("original");
+  expect(rows(h).map((row) => row.messageId)).not.toContain(mention.id);
+  await h.session.inboxFeed.refresh();
+  expect(previews()).toContain("edited");
+});
+it("retries a group mention's failed edits apart from direct mentions, which it never holds back", async () => {
+  const direct: RelayEvent[] = [];
+  const h = answering(
+    () => direct,
+    () => [grouped],
+  );
+  const grouped = message(h.alice, "room", "@team look", 20, [
+    ["g", "33333333-3333-4333-8333-333333333333"],
+  ]);
+  const answer = h.query.getMockImplementation();
+  let broken = true;
+  h.query.mockImplementation(async (filters) => {
+    // Denied, so it fails at once instead of retrying.
+    if (broken && filters[0]?.["#e"]?.includes(grouped.id))
+      throw new ReadError("denied", "Relay request failed (403)", 403);
+    return answer?.(filters) ?? [];
+  });
+  await h.session.inboxFeed.ensure();
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "error",
+    incomplete: [grouped.id],
+  });
+  const mention = addressed(h, "direct", 21);
+  direct.push(mention);
+  await h.session.inboxFeed.refresh();
+  expect(h.asked("#t")).toBe(2);
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "error",
+    incomplete: [grouped.id],
+  });
+  broken = false;
+  await h.session.inboxFeed.refresh();
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+});
+it("shows a refused channel lookup after the group mentions read as an error, not as a refused read", async () => {
+  vi.useFakeTimers();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const h = answering(
+    () => [],
+    () => [
+      message(h.alice, "unknown", "@team look", 20, [
+        ["g", "33333333-3333-4333-8333-333333333333"],
+      ]),
+    ],
+  );
+  const answer = h.query.getMockImplementation();
+  h.query.mockImplementation(async (filters) =>
+    filters[0]?.kinds?.includes(39000) ? refusal() : (answer?.(filters) ?? []),
+  );
+  const work = h.session.inboxFeed.ensure();
+  await vi.advanceTimersByTimeAsync(20_000);
+  await work;
+  expect(h.session.inboxFeed.snapshot().status).toBe("error");
+  expect(warn).not.toHaveBeenCalled();
+  warn.mockRestore();
+});
+it("reads no group mentions where the relay doesn't advertise them for the reader", async () => {
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const work = h.session.inboxFeed.ensure();
+  (await take(h, 9)).resolve([]);
+  await work;
+  expect(
+    h.query.mock.calls.some(([filters]) =>
+      filters.some((filter) => filter["#t"]),
+    ),
+  ).toBe(false);
 });
 it("reconciles live addressed updates and drops membership-revoked history before listeners", async () => {
   const h = setup();

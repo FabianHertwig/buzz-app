@@ -132,6 +132,17 @@ describe("serializeNode", () => {
     },
   );
 
+  it("copies a whole group mention as its @handle in every format", () => {
+    // The chip draws its @ as an icon, like a person's.
+    const group = `<button type="button" data-mention-kind="group" data-profile-target="buzz:group:design" data-mention-name="design"><svg aria-hidden="true"><path d="M0 0"></path></svg>design</button>`;
+    const paragraph = query("p", mount(row(`<p>Ask ${group} now</p>`)));
+    expect(each(paragraph)).toEqual({
+      text: "Ask @design now",
+      markdown: "Ask @design now",
+      html: "<p>Ask @design now</p>",
+    });
+  });
+
   it("keeps a whole mention's identity and drops it from a fragment", () => {
     const paragraph = query("p", mount(row(`<p>Hi ${mention()} there</p>`)));
     expect(each(paragraph)).toEqual({

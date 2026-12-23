@@ -1,4 +1,8 @@
-import type { MentionDraft, MentionRecipient } from "./mention-draft";
+import type {
+  GroupChip,
+  MentionDraft,
+  MentionRecipient,
+} from "./mention-draft";
 import type { ComposerResource } from "../conversation/contracts";
 import type { ComposerTeam } from "./composer-document";
 import type { ComposerToken } from "./composer-token";
@@ -128,13 +132,13 @@ export type ComposerInputElement = HTMLDivElement & {
     /** Typed as `@.name`: the chip settles as a name given without notifying. */
     quiet?: boolean,
   ): string | false;
-  /** Turn a pending chip into its recipient, or back into its typed text.
-   * Outside undo history and allowed while sending; false once the chip is
-   * gone. Under an IME composition the settle is held until it ends, and the
-   * promise is the replay's outcome. */
+  /** Turn a pending chip into its recipient or a mentionable group's chip,
+   * or back into its typed text. Outside undo history and allowed while
+   * sending; false once the chip is gone. Under an IME composition the settle
+   * is held until it ends, and the promise is the replay's outcome. */
   settlePendingMention(
     id: string,
-    recipient: MentionRecipient | null,
+    recipient: MentionRecipient | GroupChip | null,
   ): boolean | Promise<boolean>;
   /** Extend a pending chip over `remainder`, the text right after it, into one
    * chip named by both: the host matched the words typed after the chip to a
@@ -152,6 +156,17 @@ export type ComposerInputElement = HTMLDivElement & {
     token: ComposerToken,
     range: { start: number; end: number },
   ): boolean;
+  /** A mentionable group's chip over the open query, followed by the key
+   * that ended it (a space by default); one undo step. */
+  insertGroup(
+    group: GroupChip,
+    range: { start: number; end: number },
+    terminator?: string,
+  ): boolean;
+  /** Turn the chips of these groups back into the `@handle` text they
+   * show. Outside undo history and allowed while sending; false when no such
+   * chip is in the draft. */
+  ungroupMentions(ids: readonly string[]): boolean;
   toggleFormat(format: ComposerFormat): void;
   insertLineBreak(kind?: "paragraph" | "hard"): boolean;
   /** Turn an emoticon such as `:D` that ends right at the caret into its

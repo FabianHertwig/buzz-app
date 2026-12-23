@@ -101,6 +101,8 @@ function setup(
     stored?: readonly RelayEvent[];
     /** Enable relay Activity mode so local tags auto-follow threads. */
     relayActivity?: boolean;
+    /** The relay advertises mentionable groups. */
+    groupMentions?: boolean;
   } = {},
 ) {
   const viewer = keypair(),
@@ -117,6 +119,9 @@ function setup(
       viewer: viewer.pubkey,
       relayAuthor: relay.pubkey,
       scope: ORIGIN,
+      ...(options.groupMentions
+        ? { groups: true as const, mentionableGroups: true as const }
+        : {}),
       query: async (filters) =>
         (options.stored ?? []).filter((event) =>
           filters.some((filter) => filter.ids?.includes(event.id)),
@@ -400,6 +405,39 @@ it("reclassifying a tagging agent as quiet drops its automatic thread follow", a
   expect(h.unread.following("room", root.id)).toBe(true);
   list.mentions("quiet");
   expect(h.unread.following("room", root.id)).toBe(false);
+});
+
+it("the viewer's relay of their agent's group mention counts as the agent's, as a p mention does", async () => {
+  const h = setup({ groupMentions: true });
+  await h.profiles();
+  h.lists.add("example-ci", [{ channelId: "room" }]);
+  h.lists.add("example-review", [{ channelId: "room" }]).mentions("count");
+  const relay = relayed(
+    h,
+    "room",
+    "@team relayed",
+    Math.floor(Date.now() / 1000),
+    [["g", "team"]],
+  );
+  h.emit([relay]);
+  // Before the viewer's groups are in the channel list it passes as the
+  // viewer's own message; the group, once known, makes it the agent's.
+  expect(h.unread.attention("room", relay.id)).not.toMatchObject({
+    mentioned: true,
+  });
+  h.emit([
+    roster(h.relay, "team", [h.viewer.pubkey], 11),
+    metadata(h.relay, "team", "Team", 11, [
+      ["t", "group"],
+      ["handle", "team"],
+      ["mentionable"],
+    ]),
+  ]);
+  expect(h.unread.attention("room", relay.id)).toMatchObject({
+    status: "eligible",
+    category: "mention",
+    viaGroup: true,
+  });
 });
 
 it("the host ignores a listed DM: an agent's messages there count as usual", async () => {

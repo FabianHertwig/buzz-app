@@ -7,6 +7,11 @@ import { registerNavigationShortcuts } from "../../app/shortcuts";
 import { MESSAGE_TOKENS_TAG, signedMessageTokenTags } from "./message-tokens";
 import { TEAM_MENTION_TAG } from "../relay/team-mentions";
 import type { HostCompletionResult } from "../conversation/completion";
+import {
+  GROUP_MENTIONS_DROPPED,
+  signedGroupMentions,
+  type VerifiedGroupMention,
+} from "../relay/group-mentions";
 import { Context } from "@deepseek-ai/cordis";
 import { PluginRuntime } from "../../plugins/runtime";
 import { ConversationService } from "../conversation/service";
@@ -136,6 +141,7 @@ import type { RelayEvent } from "../relay/events";
 import type {
   ChannelMessage,
   ChannelSummary,
+  GroupMentionReads,
   Profile,
 } from "../relay/contracts";
 import {
@@ -233,7 +239,11 @@ const resourceRoute = {
 } as const;
 const resource = { uri: entityHref(resourceRoute), label: "Fix login" };
 
+// A composer send path that doesn't hand its checked groups to the message
+// fails here instead of only logging.
+let consoleError: ReturnType<typeof vi.spyOn> | undefined;
 beforeEach(() => {
+  consoleError = vi.spyOn(console, "error");
   localStorage.clear();
   sessionStorage.clear();
   forgetSoloModelPicks();
@@ -257,6 +267,8 @@ beforeEach(() => {
   HTMLElement.prototype.scrollIntoView = vi.fn();
 });
 afterEach(() => {
+  expect(consoleError).not.toHaveBeenCalledWith(GROUP_MENTIONS_DROPPED);
+  consoleError?.mockRestore();
   cleanup();
   for (const owner of owners.splice(0)) owner.dispose();
   Reflect.deleteProperty(navigator, "locks");
@@ -21624,6 +21636,608 @@ it("inserts a bundled provider's chip as one atom and signs it into the sent mes
   expect(signed).toEqual([[MESSAGE_TOKENS_TAG, JSON.stringify([folder])]]);
   // Nothing is left for a later, unrelated send.
   expect(signedMessageTokenTags()).toEqual([]);
+});
+
+/** A bundled `@` provider that offers the mentionable group `@design`, and a
+ * session whose relay answers `fresh` for an exact read of it. */
+function groupChips(
+  fresh: () => Promise<readonly ChannelSummary[]>,
+  /** The viewer's channel, which only they are in, and its member adds. */
+  room?: Readonly<{ add: (channel: string, key: string) => Promise<void> }>,
+) {
+  const publishes: ComposerCompletionProps["publish"][] = [];
+  function Completion({ publish }: ComposerCompletionProps) {
+    useLayoutEffect(() => {
+      publishes.push(publish);
+    }, [publish]);
+    return null;
+  }
+  const provider: Contribution<ComposerCompletion> = {
+    id: "groups",
+    key: "buzz.mentions/groups",
+    pluginId: "buzz.mentions",
+    endKeys: MENTION_END_KEYS,
+    style: "mention",
+    revision: "bundled",
+    title: "Mention",
+    match: ({ text, start }) => mentionQuery(text, start),
+    component: Completion,
+  };
+  bundledContribution(provider);
+  const providers = [provider];
+  const id = "33333333-3333-4333-8333-333333333333";
+  const listed = {
+    status: "ready" as const,
+    groups: [{ id, name: "Design", handle: "design", members: [first.pubkey] }],
+  };
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const h = mount();
+  const ensure = vi.fn(async (_refresh?: boolean) => {});
+  const viewer = "e".repeat(64);
+  const roomList = {
+    status: "ready",
+    channels: [
+      {
+        id: "channel",
+        name: "channel",
+        channelType: "stream",
+        members: [viewer],
+        viewerMembership: { pubkey: viewer, joined: true },
+      },
+    ],
+  };
+  // The relay's signed metadata and roster for each group `fresh` finds.
+  const findGroups = vi.fn(
+    async (_ids: readonly string[]): Promise<GroupMentionReads> => {
+      const found = await fresh();
+      const signed = (kind: number, group: ChannelSummary, tags: string[][]) =>
+        ({
+          id: `${kind}-${group.id}`,
+          kind,
+          pubkey: "r".repeat(64),
+          created_at: 1,
+          content: "",
+          sig: "",
+          tags: [["d", group.id], ...tags],
+        }) as unknown as RelayEvent;
+      return {
+        metadata: found.map((group) =>
+          signed(39000, group, [
+            ["t", "group"],
+            ...(group.handle ? [["handle", group.handle]] : []),
+            ...(group.mentionable ? [["mentionable"]] : []),
+          ]),
+        ),
+        rosters: found.map((group) =>
+          signed(
+            39002,
+            group,
+            (group.members ?? []).map((key) => ["p", key]),
+          ),
+        ),
+      };
+    },
+  );
+  const session = {
+    ...h.session,
+    groupMentions: {
+      ...h.session.groupMentions,
+      available: true,
+      snapshot: () => listed,
+      subscribe: () => () => {},
+      ensure,
+    },
+    channels: {
+      ...h.session.channels,
+      readGroupMentions: findGroups,
+      ...(room ? { list: () => roomList } : {}),
+    },
+    ...(room ? { viewer, memberAdditions: { add: room.add } } : {}),
+  } as unknown as RelaySession;
+  h.retarget({
+    extensions: {
+      tools: none,
+      inline: none,
+      completions: { snapshot: () => providers, subscribe: () => () => {} },
+    },
+    session,
+  });
+  let signed: readonly VerifiedGroupMention[] = [];
+  h.messages.send.mockImplementation(() => {
+    signed = signedGroupMentions();
+    return "channel-id";
+  });
+  return {
+    h,
+    id,
+    session,
+    findGroups,
+    ensure,
+    signed: () => signed,
+    /** Types `text` and picks the group from the completion. */
+    pick(text: string) {
+      h.fill(text);
+      act(() => {
+        publishes.at(-1)?.({
+          items: [
+            {
+              id: `group:${id}`,
+              label: "@design",
+              edit: { groupMention: { id, handle: "design" } },
+            },
+          ],
+        } as unknown as CompletionResult);
+      });
+      fireEvent.keyDown(h.input(), { key: "Enter" });
+    },
+    /** Types `text`, publishes its trailing name as undecided, and types
+     * Space: the chip holds until `resolve` answers. */
+    hold(text: string, name: string, resolve: () => Promise<unknown>) {
+      h.fill(text);
+      act(() => {
+        publishes.at(-1)?.({
+          items: [],
+          spacePending: { name, resolve },
+        } as unknown as CompletionResult);
+      });
+      fireEvent.keyDown(h.input(), { key: " " });
+    },
+    /** Types `text` after the draft and picks a row that makes `edit`. */
+    async choose(text: string, edit: unknown) {
+      await h.user.keyboard(text);
+      act(() => {
+        publishes.at(-1)?.({
+          items: [{ id: "row", label: "row", edit }],
+        } as unknown as CompletionResult);
+      });
+      fireEvent.keyDown(h.input(), { key: "Enter" });
+    },
+    /** Types `@` and `query` after the draft and picks `person`. */
+    async mention(query: string, person: MentionRecipient) {
+      h.input().focus();
+      await h.user.keyboard(`@${query}`);
+      act(() => {
+        publishes.at(-1)?.({
+          items: [
+            {
+              id: person.pubkey,
+              label: `@${person.name}`,
+              edit: { mention: person },
+            },
+          ],
+        } as unknown as CompletionResult);
+      });
+      fireEvent.keyDown(h.input(), { key: "Enter" });
+    },
+  };
+}
+const designGroup = (members: readonly string[]): ChannelSummary => ({
+  id: "33333333-3333-4333-8333-333333333333",
+  name: "Design",
+  channelType: "group",
+  handle: "design",
+  mentionable: true,
+  members,
+});
+
+it("sends a picked group as one chip whose group is checked and signed, without its members as recipients", async () => {
+  const g = groupChips(async () => [
+    designGroup([first.pubkey, second.pubkey]),
+  ]);
+  g.pick("Look @des");
+  expect(g.h.input()).toHaveValue("Look @design ");
+  expect(
+    within(g.h.input()).getByRole("img", { name: "Group @design" }),
+  ).toHaveTextContent(/^@design$/);
+  g.h.submit();
+  await waitFor(() => expect(g.h.messages.send).toHaveBeenCalledTimes(1));
+  expect(g.findGroups).toHaveBeenCalledWith([g.id], expect.anything());
+  expect(g.h.messages.send.mock.calls[0]?.slice(1, 3)).toEqual([
+    "Look @design ",
+    [],
+  ]);
+  expect(g.signed()).toEqual([
+    { id: g.id, handle: "design", members: [first.pubkey, second.pubkey] },
+  ]);
+  expect(signedGroupMentions()).toEqual([]);
+});
+
+it("sends a saved team, a quiet name and a group in one message, signing the team and the group", async () => {
+  const g = groupChips(async () => [designGroup([first.pubkey])]);
+  const quiet = { pubkey: "9".repeat(64), name: "Quinn" };
+  let tags: string[][] = [];
+  let signed: readonly VerifiedGroupMention[] = [];
+  g.h.messages.send.mockImplementation(() => {
+    tags = signedMessageTokenTags();
+    signed = signedGroupMentions();
+    return "channel-id";
+  });
+  g.pick("Look @des");
+  g.h.input().focus();
+  await g.choose("@Hon", {
+    mentions: [first, second],
+    team: "Honey Crew",
+  });
+  await g.choose("@Qui", { mention: { ...quiet, quiet: true } });
+  expect(g.h.input()).toHaveValue("Look @design @Honey Crew @Quinn ");
+  g.h.submit();
+  await waitFor(() => expect(g.h.messages.send).toHaveBeenCalledTimes(1));
+  const call = g.h.messages.send.mock.calls[0];
+  // The team's members are recipients; the quiet name is a reference; the
+  // group's members are neither.
+  expect(call?.[2]).toEqual([first.pubkey, second.pubkey]);
+  expect(call?.[5]).toEqual([quiet.pubkey]);
+  expect(tags).toEqual([
+    [TEAM_MENTION_TAG, "Honey Crew", first.pubkey, second.pubkey],
+  ]);
+  expect(signed).toEqual([
+    { id: g.id, handle: "design", members: [first.pubkey] },
+  ]);
+});
+
+it("settles a name held on Space into the group its bundled resolver finds, and sends it", async () => {
+  const g = groupChips(async () => [
+    designGroup([first.pubkey, second.pubkey]),
+  ]);
+  const outcome = deferred<unknown>();
+  g.hold("Look @design", "design", () => outcome.promise);
+  expect(
+    within(g.h.input()).getByRole("img", { name: "Resolving mention design" }),
+  ).toBeVisible();
+  await act(async () =>
+    outcome.resolve({ group: { id: g.id, handle: "design" } }),
+  );
+  expect(
+    within(g.h.input()).getByRole("img", { name: "Group @design" }),
+  ).toHaveTextContent(/^@design$/);
+  g.h.submit();
+  await waitFor(() => expect(g.h.messages.send).toHaveBeenCalledTimes(1));
+  expect(g.signed()).toEqual([
+    { id: g.id, handle: "design", members: [first.pubkey, second.pubkey] },
+  ]);
+});
+
+it("returns a held name to text when a plugin's resolver answers with a group", async () => {
+  const h = mountPendingMention();
+  const outcome = deferred<CompletionResolution>();
+  try {
+    expect(h.hold("design", outcome.promise)).toBe(false);
+    await act(async () =>
+      outcome.resolve({
+        group: { id: "33333333-3333-4333-8333-333333333333", handle: "design" },
+      } as unknown as CompletionResolution),
+    );
+    expect(h.chip("design")).toBeNull();
+    expect(h.input()).toHaveValue("@design ");
+    expect(
+      within(h.input()).queryByRole("img", { name: "Group @design" }),
+    ).toBeNull();
+  } finally {
+    outcome.resolve(null);
+  }
+});
+
+it("sends typed group text that wasn't picked as text, with no group", async () => {
+  const g = groupChips(async () => [designGroup([first.pubkey])]);
+  g.h.fill("Look @design ");
+  g.h.submit();
+  await waitFor(() => expect(g.h.messages.send).toHaveBeenCalledTimes(1));
+  expect(g.findGroups).not.toHaveBeenCalled();
+  expect(g.signed()).toEqual([]);
+});
+
+it("refuses to send a group chip it can't check, or whose current members pass 32, keeping the draft", async () => {
+  const g = groupChips(async () => {
+    throw new Error("offline");
+  });
+  g.pick("Look @des");
+  g.h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Couldn't check the groups you mentioned. Your draft is kept; try again.",
+  );
+  expect(g.h.messages.send).not.toHaveBeenCalled();
+  expect(g.h.input()).toHaveValue("Look @design ");
+  // A read failure keeps the chip.
+  expect(
+    within(g.h.input()).getByRole("img", { name: "Group @design" }),
+  ).toBeInTheDocument();
+  expect(g.ensure).not.toHaveBeenCalledWith(true);
+  cleanup();
+  // The directory knew one member; the relay has 33 now.
+  const many = Array.from({ length: 33 }, (_, n) =>
+    n.toString(16).padStart(64, "c"),
+  );
+  const over = groupChips(async () => [designGroup(many)]);
+  over.pick("Look @des");
+  over.h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "A message can notify at most 32 people, counting everyone in the groups it mentions.",
+  );
+  expect(over.h.messages.send).not.toHaveBeenCalled();
+});
+
+it("counts only notified people toward 32: an outside person left as a reference doesn't push a full group over", async () => {
+  const full = Array.from({ length: 32 }, (_, n) =>
+    n.toString(16).padStart(64, "c"),
+  );
+  const add = vi.fn(async () => {});
+  const g = groupChips(async () => [designGroup(full)], { add });
+  g.pick("Look @des");
+  await g.mention("Hon", first);
+  // Switched off, Honey goes out as a reference and notifies no one.
+  expect(
+    await screen.findByRole("switch", { name: "Add Honey when I send" }),
+  ).not.toBeChecked();
+  g.h.submit();
+  await waitFor(() => expect(g.h.messages.send).toHaveBeenCalledOnce());
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(add).not.toHaveBeenCalled();
+  expect(g.h.messages.send.mock.calls[0]?.[2]).toEqual([]);
+  expect(g.h.messages.send.mock.calls[0]?.at(-1)).toEqual([first.pubkey]);
+  expect(g.signed()).toEqual([
+    {
+      id: g.id,
+      handle: "design",
+      members: expect.arrayContaining(full),
+    },
+  ]);
+  expect(g.signed()[0]?.members).toHaveLength(32);
+});
+
+it("refuses a full group plus an outside person switched on before adding anyone", async () => {
+  const full = Array.from({ length: 32 }, (_, n) =>
+    n.toString(16).padStart(64, "c"),
+  );
+  const add = vi.fn(async () => {});
+  const g = groupChips(async () => [designGroup(full)], { add });
+  g.pick("Look @des");
+  await g.mention("Hon", first);
+  fireEvent.click(
+    await screen.findByRole("switch", { name: "Add Honey when I send" }),
+  );
+  g.h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "A message can notify at most 32 people, counting everyone in the groups it mentions.",
+  );
+  expect(add).not.toHaveBeenCalled();
+  expect(g.h.messages.send).not.toHaveBeenCalled();
+});
+
+it("refuses a full group plus an agent who hasn't joined a Solo chat before adding the agent", async () => {
+  const full = Array.from({ length: 32 }, (_, n) =>
+    n.toString(16).padStart(64, "c"),
+  );
+  const g = groupChips(async () => [designGroup(full)]);
+  const list = {
+    status: "ready",
+    channels: [{ id: "channel", channelType: "solo", members: [] as string[] }],
+  };
+  const library = { status: "ready", definitions: [], identities: [first] };
+  const addAgents = vi.fn(async () => {});
+  g.h.retarget({
+    session: {
+      ...g.session,
+      channels: {
+        ...g.session.channels,
+        list: () => list,
+        subscribeList: () => () => {},
+      },
+      agentLibrary: {
+        snapshot: () => library,
+        subscribe: () => () => {},
+        refresh: async () => {},
+        retain: () => () => {},
+      },
+      channelWrites: {
+        addAgents,
+        refreshMembership: vi.fn(async () => list.channels[0]),
+      },
+    } as unknown as RelaySession,
+    soloConversation: true,
+  });
+  g.pick("Look @des");
+  await g.mention("Hon", first);
+  g.h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "A message can notify at most 32 people, counting everyone in the groups it mentions.",
+  );
+  expect(addAgents).not.toHaveBeenCalled();
+  expect(list.channels[0]?.members).toEqual([]);
+  expect(g.h.messages.send).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["public", "and may still be notified through a group you mentioned."],
+  ["private", "and won't be notified."],
+] as const)(
+  "says whether a group can still reach someone outside a %s channel, whatever its cached roster says",
+  async (visibility, says) => {
+    // The cached directory doesn't list Honey in @design; the relay may.
+    const g = groupChips(async () => [designGroup([second.pubkey])], {
+      add: vi.fn(async () => {}),
+    });
+    const viewer = "e".repeat(64);
+    const list = {
+      status: "ready",
+      channels: [
+        {
+          id: "channel",
+          name: "channel",
+          channelType: "stream",
+          visibility,
+          ...(visibility === "private" ? { private: true } : {}),
+          members: [viewer],
+          viewerMembership: { pubkey: viewer, joined: true },
+        },
+      ],
+    };
+    g.h.retarget({
+      session: {
+        ...g.session,
+        channels: {
+          ...g.session.channels,
+          list: () => list,
+          subscribeList: () => () => {},
+        },
+      } as unknown as RelaySession,
+    });
+    g.pick("Look @des");
+    await g.mention("Hon", first);
+    expect(
+      await screen.findByRole("group", { name: "People outside this channel" }),
+    ).toHaveTextContent(`Honey isn't in this channel ${says}`);
+  },
+);
+
+it("tells someone outside a private channel they'll be added when a group switched on includes them", async () => {
+  // The directory lists Honey in @design; neither is in the channel.
+  const g = groupChips(async () => [designGroup([first.pubkey])], {
+    add: vi.fn(async () => {}),
+  });
+  const viewer = "e".repeat(64);
+  const list = {
+    status: "ready",
+    channels: [
+      {
+        id: "channel",
+        name: "channel",
+        channelType: "stream",
+        visibility: "private",
+        private: true,
+        members: [viewer],
+        viewerMembership: { pubkey: viewer, joined: true },
+      },
+    ],
+  };
+  g.h.retarget({
+    session: {
+      ...g.session,
+      channels: {
+        ...g.session.channels,
+        list: () => list,
+        subscribeList: () => () => {},
+      },
+    } as unknown as RelaySession,
+  });
+  g.pick("Look @des");
+  await g.mention("Hon", first);
+  const people = await screen.findByRole("group", {
+    name: "People outside this channel",
+  });
+  expect(people).toHaveTextContent(
+    "Honey isn't in this channel and won't be notified.",
+  );
+  fireEvent.click(
+    await screen.findByRole("switch", {
+      name: "Add the people in @design when I send",
+    }),
+  );
+  expect(people).toHaveTextContent(
+    "Honey will be added to this channel with a group you're adding when you send. This channel is private, so they'll see its full history.",
+  );
+  // Their own switch stays theirs.
+  expect(
+    screen.getByRole("switch", { name: "Add Honey when I send" }),
+  ).not.toBeChecked();
+});
+
+it("turns a group that stopped being mentionable into text at send, keeping the draft, and the next send carries no group", async () => {
+  // Renamed since the picker listed it.
+  const g = groupChips(async () => [
+    { ...designGroup([first.pubkey]), handle: "crit" },
+  ]);
+  g.pick("Look @des");
+  g.h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "@design is no longer a group you can mention, so it's now plain text. Send again to send it without notifying the group.",
+  );
+  expect(g.h.messages.send).not.toHaveBeenCalled();
+  expect(g.h.input()).toHaveValue("Look @design ");
+  expect(
+    within(g.h.input()).queryByRole("img", { name: "Group @design" }),
+  ).toBeNull();
+  expect(g.ensure).toHaveBeenCalledWith(true);
+  g.h.submit();
+  await waitFor(() => expect(g.h.messages.send).toHaveBeenCalledTimes(1));
+  expect(g.h.messages.send.mock.calls[0]?.[1]).toBe("Look @design ");
+  expect(g.findGroups).toHaveBeenCalledTimes(1);
+  expect(g.signed()).toEqual([]);
+});
+
+it("adds a group-only message's missing people when switched on, before it publishes with no p tags", async () => {
+  const calls: string[] = [];
+  const add = vi.fn(async (_channel: string, key: string) => {
+    calls.push(`add ${key}`);
+  });
+  const g = groupChips(
+    async () => [designGroup([first.pubkey, second.pubkey])],
+    { add },
+  );
+  g.h.messages.send.mockImplementation(() => {
+    calls.push("send");
+    expect(signedGroupMentions()).toHaveLength(1);
+    return "channel-id";
+  });
+  g.pick("Look @des");
+  const toggle = () =>
+    screen.findByRole("switch", {
+      name: "Add the people in @design when I send",
+    });
+  fireEvent.click(await toggle());
+  g.h.submit();
+  // The directory showed one person; the relay has two now. No one joins
+  // whom the sender didn't see: the row shows both, switched off.
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "@design has changed since you switched on adding them. Check who will be added, then send again.",
+  );
+  expect(add).not.toHaveBeenCalled();
+  expect(g.h.messages.send).not.toHaveBeenCalled();
+  expect(
+    screen.getByRole("group", { name: "Group members outside this channel" }),
+  ).toHaveTextContent("2 people in @design aren't in this channel.");
+  expect(await toggle()).not.toBeChecked();
+  fireEvent.click(await toggle());
+  g.h.submit();
+  await waitFor(() => expect(g.h.messages.send).toHaveBeenCalledOnce());
+  expect(calls).toEqual([
+    `add ${first.pubkey}`,
+    `add ${second.pubkey}`,
+    "send",
+  ]);
+  expect(g.h.messages.send.mock.calls[0]?.[2]).toEqual([]);
+});
+
+it("picks no group while editing a scheduled message, which keeps its original tags", () => {
+  const g = groupChips(async () => [designGroup([first.pubkey])]);
+  const at = Math.floor(Date.now() / 1000) + 3600;
+  act(() =>
+    requestScheduledEdit({
+      id: "a".repeat(32),
+      eventId: "e",
+      createdAt: at - 3600,
+      generation: 1,
+      state: "pending",
+      sendAt: at,
+      channelId: "channel",
+      message: {
+        id: "m",
+        pubkey: "p",
+        created_at: at,
+        kind: 9,
+        tags: [
+          ["h", "channel"],
+          ["g", g.id],
+        ],
+        content: "@design ",
+      },
+    }),
+  );
+  expect(screen.getByText(/Editing message scheduled for/)).toBeInTheDocument();
+  g.pick("@design and @des");
+  expect(
+    within(g.h.input()).queryByRole("img", { name: "Group @design" }),
+  ).toBeNull();
 });
 
 /** A mention provider the test publishes for, over the real `@` syntax. */

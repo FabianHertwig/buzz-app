@@ -1,4 +1,5 @@
-import type { MentionRecipient } from "../messages/mention-draft";
+import type { GroupChip, MentionRecipient } from "../messages/mention-draft";
+import { groupChip } from "../messages/composer-document";
 import {
   chipLabel,
   composerToken,
@@ -11,16 +12,18 @@ import type {
   ComposerObservation,
   CompletionContext,
   CompletionEdit,
+  CompletionPending,
   CompletionQuery,
+  CompletionResolution,
   CompletionResult,
   CompletionSuggestion,
 } from "./contracts";
 import { chosenWorkspace } from "./workspace-completion";
 
 type MentionsEdit = Extract<CompletionEdit, { mentions: readonly unknown[] }>;
-/** Host-internal edits, outside the plugin contract: a semantic chip, or the
- * saved team `mentions` are, which go in as one `@team` chip notifying each,
- * is accepted only from a provider a bundled plugin registered. */
+/** Host-internal edits, outside the plugin contract: a semantic or group
+ * chip, or the saved team `mentions` are, which go in as one `@team` chip
+ * notifying each, is accepted only from a provider a bundled plugin registered. */
 export type HostCompletionEdit =
   | Exclude<CompletionEdit, MentionsEdit>
   | (MentionsEdit & Readonly<{ team?: string }>)
@@ -30,15 +33,67 @@ export type HostCompletionEdit =
       mention?: never;
       mentions?: never;
       pending?: never;
+    }>
+  | Readonly<{
+      groupMention: GroupChip;
+      token?: never;
+      text?: never;
+      mention?: never;
+      mentions?: never;
+      pending?: never;
+    }>
+  /** Host-only, as `CompletionEdit`'s pending is, with a bundled resolver. */
+  | Readonly<{
+      pending: HostCompletionPending;
+      token?: never;
+      text?: never;
+      mention?: never;
+      mentions?: never;
     }>;
+/** A pending name's resolution, which a bundled provider may also settle as a
+ * mentionable group's chip, as its rows may insert one (`groupMention`). */
+export type HostCompletionResolution =
+  | CompletionResolution
+  | Readonly<{ continued: readonly HostCompletionPending[] }>
+  | Readonly<{ group: GroupChip }>;
+export type HostCompletionPending = Readonly<{
+  name: string;
+  resolve(signal: AbortSignal): Promise<HostCompletionResolution>;
+  /** As `CompletionPending`'s. */
+  quiet?: true | undefined;
+}>;
 export type HostCompletionSuggestion = Omit<CompletionSuggestion, "edit"> &
   Readonly<{
     edit: HostCompletionEdit;
     /** The heading the host shows above a run of rows; bundled providers only. */
     group?: string;
   }>;
-export type HostCompletionResult = Omit<CompletionResult, "items"> &
-  Readonly<{ items: readonly HostCompletionSuggestion[] }>;
+export type HostCompletionResult = Omit<
+  CompletionResult,
+  "items" | "spacePending"
+> &
+  Readonly<{
+    items: readonly HostCompletionSuggestion[];
+    spacePending?: HostCompletionPending | undefined;
+  }>;
+
+/** A plugin's resolver, held to the contract: a group outcome, at any link of
+ * its longer names, returns the name to prose. */
+function contractResolve(
+  resolve: HostCompletionPending["resolve"],
+): CompletionPending["resolve"] {
+  return async (signal) => {
+    const outcome = await resolve(signal);
+    if (!outcome || "group" in outcome) return null;
+    if (!("continued" in outcome)) return outcome;
+    return {
+      continued: outcome.continued.map((next) => ({
+        name: next.name,
+        resolve: contractResolve(next.resolve),
+      })),
+    };
+  };
+}
 
 export type CompletionMatch = Readonly<{
   provider: Contribution<ComposerCompletion>;
@@ -170,10 +225,16 @@ export function completionResult(
       "token" in edit && provider && isBundledContribution(provider)
         ? composerToken(edit.token)
         : undefined;
+    const groupMention =
+      "groupMention" in edit && provider && isBundledContribution(provider)
+        ? groupChip(edit.groupMention)
+        : undefined;
     if (host) {
       // Host-made and frozen: kept as is.
     } else if ("token" in edit) {
       if (!token) continue;
+    } else if ("groupMention" in edit) {
+      if (!groupMention) continue;
     } else if ("mentions" in edit) {
       if (
         !Array.isArray(edit.mentions) ||
@@ -235,26 +296,28 @@ export function completionResult(
           : Object.freeze(
               token
                 ? { token }
-                : "mentions" in edit && edit.mentions
-                  ? {
-                      mentions: Object.freeze(
-                        edit.mentions.map((person: MentionRecipient) =>
-                          Object.freeze({
-                            pubkey: person.pubkey,
-                            name: person.name,
-                          }),
+                : groupMention
+                  ? { groupMention: Object.freeze(groupMention) }
+                  : "mentions" in edit && edit.mentions
+                    ? {
+                        mentions: Object.freeze(
+                          edit.mentions.map((person: MentionRecipient) =>
+                            Object.freeze({
+                              pubkey: person.pubkey,
+                              name: person.name,
+                            }),
+                          ),
                         ),
-                      ),
-                      // A saved team's chip is the bundled picker's alone.
-                      ...(chipLabel(edit.team) &&
-                      provider &&
-                      isBundledContribution(provider)
-                        ? { team: edit.team }
-                        : {}),
-                    }
-                  : "mention" in edit
-                    ? { mention: Object.freeze(mentionEdit(edit.mention)) }
-                    : { text: edit.text },
+                        // A saved team's chip is the bundled picker's alone.
+                        ...(chipLabel(edit.team) &&
+                        provider &&
+                        isBundledContribution(provider)
+                          ? { team: edit.team }
+                          : {}),
+                      }
+                    : "mention" in edit
+                      ? { mention: Object.freeze(mentionEdit(edit.mention)) }
+                      : { text: edit.text },
             ),
       }),
     );
@@ -274,7 +337,10 @@ export function completionResult(
       ? {
           spacePending: Object.freeze({
             name: result.spacePending.name,
-            resolve: result.spacePending.resolve,
+            resolve:
+              provider && isBundledContribution(provider)
+                ? result.spacePending.resolve
+                : contractResolve(result.spacePending.resolve),
             ...(result.spacePending.quiet === true &&
             !supplement &&
             provider &&

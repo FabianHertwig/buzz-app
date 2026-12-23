@@ -51,6 +51,7 @@ function setup(
   signer = true,
   preloaded?: (journal: ReadJournal) => ReadJournal,
   workflowAuthority = false,
+  relayInfo: { groups?: true; mentionableGroups?: true } = {},
 ) {
   const viewer = keypair(),
     relay = keypair(),
@@ -112,6 +113,7 @@ function setup(
       viewer: viewer.pubkey,
       relayAuthor: relay.pubkey,
       ...(workflowAuthority ? { archiveAuthority: relay.pubkey } : {}),
+      ...relayInfo,
       query,
       media: () => undefined,
       readState: signer ? host : { decode: host.decode },
@@ -2030,6 +2032,137 @@ it("previews a details message by its brief in activity and the Inbox", () => {
     .map((item) => item.preview);
   expect(previews).toContain("Brief.");
   expect(previews.join()).not.toContain("Appendix marker.");
+});
+
+it("counts a g tag naming a group the viewer is in as a mention, and no other group's", async () => {
+  const h = setup({}, true, undefined, false, {
+    groups: true,
+    mentionableGroups: true,
+  });
+  h.grant("room");
+  h.grant("team");
+  h.emit([
+    metadata(h.relay, "team", "Team", 11, [
+      ["t", "group"],
+      ["handle", "team"],
+      ["mentionable"],
+    ]),
+  ]);
+  h.emit([metadata(h.relay, "other", "Other", 11, [["t", "group"]])]);
+  const mine = message(h.alice, "room", "@team look", 20, [["g", "team"]]);
+  const theirs = message(h.alice, "room", "@other look", 21, [["g", "other"]]);
+  const own = message(h.viewer, "room", "@team mine", 22, [["g", "team"]]);
+  // Naming the viewer too makes it a direct mention.
+  const both = message(h.alice, "room", "@team @viewer", 23, [
+    ["g", "team"],
+    ["p", h.viewer.pubkey],
+  ]);
+  expect(h.session.channels.get?.("team")).toMatchObject({
+    handle: "team",
+    mentionable: true,
+  });
+  h.emit([mine, theirs, own, both]);
+  expect(
+    h.session.unread
+      .activity("room")
+      .mentions?.map(({ messageId, viaGroup }) => [messageId, viaGroup]),
+  ).toEqual([
+    [both.id, undefined],
+    [mine.id, true],
+  ]);
+  expect(h.session.unread.attention("room", mine.id)).toMatchObject({
+    mentioned: true,
+    viaGroup: true,
+  });
+  expect(h.session.unread.attention("room", both.id)).not.toHaveProperty(
+    "viaGroup",
+  );
+});
+
+it("counts a workflow message naming the viewer only as its owner as a mention of a group it names", () => {
+  const h = setup({}, true, undefined, false, {
+    groups: true,
+    mentionableGroups: true,
+  });
+  h.grant("room");
+  h.grant("team");
+  h.emit([
+    metadata(h.relay, "team", "Team", 11, [
+      ["t", "group"],
+      ["handle", "team"],
+      ["mentionable"],
+    ]),
+  ]);
+  const workflow = (at: number, extra: string[][]) =>
+    signed(h.relay, {
+      kind: 9,
+      created_at: at,
+      content: "Workflow output",
+      tags: [
+        ["h", "room"],
+        ["p", h.viewer.pubkey],
+        ["buzz:workflow", "true"],
+        ["buzz:workflow-owner", h.viewer.pubkey],
+        ...extra,
+      ],
+    });
+  // The owner tag is attribution: the group still reaches the owner.
+  const grouped = workflow(20, [["g", "team"]]);
+  const plain = workflow(21, []);
+  h.emit([grouped, plain]);
+  expect(h.session.unread.attention("room", grouped.id)).toMatchObject({
+    mentioned: true,
+    viaGroup: true,
+  });
+  expect(h.session.unread.attention("room", plain.id).mentioned).toBe(
+    undefined,
+  );
+});
+
+it("counts a g mention indexed before the viewer's group roster once it arrives", () => {
+  const h = setup({}, true, undefined, false, {
+    groups: true,
+    mentionableGroups: true,
+  });
+  h.grant("room");
+  const now = Math.floor(Date.now() / 1000);
+  const early = message(h.alice, "room", "@team look", now, [["g", "team"]]);
+  const elsewhere = message(h.alice, "room", "@ops look", now, [["g", "ops"]]);
+  h.emit([early, elsewhere]);
+  const mentions = () =>
+    h.session.unread
+      .activity("room")
+      .mentions?.map(({ messageId }) => messageId) ?? [];
+  expect(mentions()).toEqual([]);
+  // A group is never a listed channel, so only its roster changes here.
+  h.emit([
+    roster(h.relay, "team", [h.viewer.pubkey], 11),
+    metadata(h.relay, "team", "Team", 11, [
+      ["t", "group"],
+      ["handle", "team"],
+      ["mentionable"],
+    ]),
+  ]);
+  expect(mentions()).toEqual([early.id]);
+  const settled = h.session.unread.attention("room", early.id);
+  expect(settled).toMatchObject({
+    status: "eligible",
+    category: "mention",
+    viaGroup: true,
+  });
+  // A group the viewer isn't in never becomes theirs.
+  expect(h.session.unread.attention("room", elsewhere.id)).not.toHaveProperty(
+    "category",
+  );
+});
+
+it("counts no g tag as a mention where the relay doesn't advertise group mentions", () => {
+  const h = setup();
+  h.grant("room");
+  h.grant("team");
+  h.emit([metadata(h.relay, "team", "Team", 11, [["t", "group"]])]);
+  h.emit([message(h.alice, "room", "@team look", 20, [["g", "team"]])]);
+  expect(h.session.unread.activity("room").mentions ?? []).toEqual([]);
 });
 
 it("lists a top-level mention that cites or quotes a message, and keeps the snapshot through an unrelated publish", () => {

@@ -47,7 +47,10 @@ const sentence = (text: string) => text.replace(/\.?$/, ".");
 
 /** Conversations where the sender decides, in the draft, whether to add
  * someone. In a DM only agents can be added, in place. */
-function decides(channel: ChannelSummary | undefined) {
+/** Where the draft decides about people outside the conversation: a
+ * listed channel or DM that allows outside mentions, never a Solo chat.
+ * Group members outside it follow the same rule. */
+export function decides(channel: ChannelSummary | undefined) {
   return (
     !!channel?.members &&
     allowsOutsideMentions(channel) &&
@@ -107,6 +110,8 @@ export function useOutsideMentions({
   channelId,
   channelName,
   recipients,
+  groupsMentioned = false,
+  groupAdds = [],
   sending,
   focusComposer,
 }: {
@@ -114,6 +119,11 @@ export function useOutsideMentions({
   channelId: string;
   channelName: string;
   recipients: readonly MentionRecipient[];
+  /** The draft mentions a group, which may notify people outside the
+   * channel: any group's roster may have changed since it was read. */
+  groupsMentioned?: boolean;
+  /** People a group switched on to "Add when I send" will add. */
+  groupAdds?: readonly string[];
   /** A send is preparing: the switches it read are fixed until it ends. */
   sending: boolean;
   focusComposer(): void;
@@ -138,6 +148,16 @@ export function useOutsideMentions({
         ? directMessageAddsAgents(session, channel, fixed)
         : canAddMembers(session, channel)),
   );
+  // Group mentions push to members outside only a public, listed channel.
+  const listedPublic = useListedChannel(
+    session.channels,
+    channelId,
+    (channel) =>
+      channel?.visibility === "public" &&
+      !channel.private &&
+      channel.channelType !== "dm",
+  );
+  const groupMayReach = groupsMentioned && listedPublic;
   const isPrivate = useListedChannel(
     session.channels,
     channelId,
@@ -273,20 +293,15 @@ export function useOutsideMentions({
   }
 
   /**
-   * At send, for the outside keys the draft addresses: adds the viewer's own
-   * agents picked in this draft and the people switched on, each confirmed by
-   * the relay. Resolves with the keys that stay references, and the Undo toast
-   * to show once the message is out. Throws, keeping the draft, when an
-   * addition fails or the draft or its switches change meanwhile.
+   * Who the send would add and who stays a reference, without adding anyone:
+   * what `prepare` then does. A key named twice is decided once, and a pick
+   * in any of its spans counts.
    */
-  async function prepare(
+  async function decide(
     missing: readonly MentionRecipient[],
     signal: AbortSignal,
-    current: () => boolean,
-  ): Promise<OutsideDecision> {
-    // One decision per key: a key named twice is added once, and a pick in
-    // any of its spans counts.
-    missing = [
+  ) {
+    const people = [
       ...missing
         .reduce((keys, person) => {
           const seen = keys.get(person.pubkey);
@@ -303,21 +318,25 @@ export function useOutsideMentions({
     const channel = session.channels
       .list()
       .channels.find((item) => item.id === channelId);
-    const changed = () => {
-      signal.throwIfAborted();
-      if (!current())
-        throw new Error(
-          "The draft changed while adding people. Review it and send again.",
-        );
-    };
-    if (channel?.channelType === "dm")
-      return addToDirectMessage(channel, missing, signal, changed);
-    if (!channel || !canAddMembers(session, channel))
-      return {
-        references: missing.map((person) => person.pubkey),
-        announce() {},
-        release() {},
-      };
+    const split = (
+      join: readonly MentionRecipient[],
+      agentsJoining: readonly MentionRecipient[] = [],
+    ) => ({
+      channel,
+      join,
+      agentsJoining,
+      references: people
+        .filter((person) => !join.includes(person))
+        .map((person) => person.pubkey),
+    });
+    // A DM adds the agents switched on in place; everyone else is a reference.
+    if (channel?.channelType === "dm") {
+      const captured = directMessageAddsAgents(session, channel, fixed)
+        ? chosenRef.current
+        : none_;
+      return split(people.filter((person) => captured.includes(person.pubkey)));
+    }
+    if (!channel || !canAddMembers(session, channel)) return split([]);
     // Only a complete read tells a name is not the viewer's agent.
     if (!session.agentChoices.snapshot().complete) {
       await session.agentChoices.refresh().catch(() => {});
@@ -325,20 +344,48 @@ export function useOutsideMentions({
     }
     const mine = ownAgents(session);
     const captured = chosenRef.current;
-    const agentsJoining = missing.filter((person) =>
+    const agentsJoining = people.filter((person) =>
       joinsOnSend(person, mine, undoable),
     );
-    const join = [
-      ...agentsJoining,
-      ...missing.filter(
-        (person) =>
-          !agentsJoining.includes(person) && captured.includes(person.pubkey),
-      ),
-    ];
-    const references = missing
-      .filter((person) => !join.includes(person))
-      .map((person) => person.pubkey);
-    if (!join.length) return { references, announce() {}, release() {} };
+    return split(
+      [
+        ...agentsJoining,
+        ...people.filter(
+          (person) =>
+            !agentsJoining.includes(person) && captured.includes(person.pubkey),
+        ),
+      ],
+      agentsJoining,
+    );
+  }
+
+  /**
+   * At send, for the outside keys the draft addresses: adds the viewer's own
+   * agents picked in this draft and the people switched on, each confirmed by
+   * the relay. Resolves with the keys that stay references, and the Undo toast
+   * to show once the message is out. Throws, keeping the draft, when an
+   * addition fails or the draft or its switches change meanwhile.
+   */
+  async function prepare(
+    missing: readonly MentionRecipient[],
+    signal: AbortSignal,
+    current: () => boolean,
+  ): Promise<OutsideDecision> {
+    const changed = () => {
+      signal.throwIfAborted();
+      if (!current())
+        throw new Error(
+          "The draft changed while adding people. Review it and send again.",
+        );
+    };
+    const { channel, join, agentsJoining, references } = await decide(
+      missing,
+      signal,
+    );
+    if (!channel || !join.length)
+      return { references, announce() {}, release() {} };
+    if (channel.channelType === "dm")
+      return addToDirectMessage(join, references, signal, changed);
     changed();
     // Undo may only take back what this send granted: an agent someone else
     // added meanwhile is already a member and gets no toast.
@@ -397,19 +444,11 @@ export function useOutsideMentions({
    * of them or none. Everyone else stays a reference. A failure keeps the
    * draft and its switches, so sending again retries. */
   async function addToDirectMessage(
-    channel: ChannelSummary,
-    missing: readonly MentionRecipient[],
+    join: readonly MentionRecipient[],
+    references: readonly string[],
     signal: AbortSignal,
     changed: () => void,
   ): Promise<OutsideDecision> {
-    const captured = directMessageAddsAgents(session, channel, fixed)
-      ? chosenRef.current
-      : none_;
-    const join = missing.filter((person) => captured.includes(person.pubkey));
-    const references = missing
-      .filter((person) => !join.includes(person))
-      .map((person) => person.pubkey);
-    if (!join.length) return { references, announce() {}, release() {} };
     changed();
     try {
       await addAgentsToDirectMessage(
@@ -439,7 +478,10 @@ export function useOutsideMentions({
       data-outside-mentions=""
     >
       {outside.map((person) => {
-        const on = canAdd && chosen.includes(person.pubkey);
+        const own = canAdd && chosen.includes(person.pubkey);
+        // A group switched on adds them too, before the message goes out.
+        const throughGroup = !own && groupAdds.includes(person.pubkey);
+        const on = own || throughGroup;
         const control = `${id}-${person.pubkey}`;
         return (
           <div
@@ -463,6 +505,7 @@ export function useOutsideMentions({
               {on ? (
                 <>
                   <strong>{person.name}</strong> will be added to this {place}{" "}
+                  {throughGroup ? "with a group you're adding " : null}
                   when you send.
                   {dm ? (
                     <span className={styles.warning}>
@@ -476,15 +519,13 @@ export function useOutsideMentions({
                     </span>
                   ) : null}
                 </>
-              ) : canAdd ? (
-                <>
-                  <strong>{person.name}</strong> isn't in this {place} and won't
-                  be notified.
-                </>
               ) : (
                 <>
-                  <strong>{person.name}</strong> isn't in this {place} and won't
-                  be notified. You can't add members here.
+                  <strong>{person.name}</strong> isn't in this {place}
+                  {groupMayReach
+                    ? " and may still be notified through a group you mentioned."
+                    : " and won't be notified."}
+                  {canAdd ? null : " You can't add members here."}
                 </>
               )}
             </span>
@@ -499,7 +540,7 @@ export function useOutsideMentions({
                 <Switch
                   id={control}
                   aria-label={`Add ${person.name} when I send`}
-                  checked={on}
+                  checked={own}
                   disabled={sending}
                   onKeyDown={refuseEnter}
                   onCheckedChange={(checked) => choose(person.pubkey, checked)}
@@ -517,8 +558,18 @@ export function useOutsideMentions({
     covered: outside.map((person) => person.pubkey),
     /** Outside people who stay references if sent now: their chips are muted. */
     muted: outside
-      .filter((person) => !canAdd || !chosen.includes(person.pubkey))
+      .filter(
+        (person) =>
+          (!canAdd || !chosen.includes(person.pubkey)) &&
+          !groupMayReach &&
+          !groupAdds.includes(person.pubkey),
+      )
       .map((person) => person.pubkey),
+    /** The keys a send now would leave as references, adding no one. */
+    references: async (
+      missing: readonly MentionRecipient[],
+      signal: AbortSignal,
+    ) => (await decide(missing, signal)).references,
     prepare,
     strip,
     /** The draft was replaced (a saved or peer revision): its choices go. */

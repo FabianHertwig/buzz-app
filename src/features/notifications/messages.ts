@@ -347,6 +347,8 @@ export function bindMessageNotifications(
                   .channels.find((item) => item.id === message.channelId)
                   ?.members ?? [],
               ),
+              owned.unread.attention(message.channelId, message.messageId)
+                .viaGroup,
             ),
         );
       }

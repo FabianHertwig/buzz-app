@@ -98,6 +98,7 @@ export function ProfileMention({
   onOpen,
   signed = false,
   reference = false,
+  groupReach = false,
   handles,
   hideAvatar,
   media,
@@ -108,6 +109,8 @@ export function ProfileMention({
   signed?: boolean;
   /** Named by a reference tag only: the message didn't notify them. */
   reference?: boolean;
+  /** The message also mentions a group, which may have notified them. */
+  groupReach?: boolean;
   /** Verified handles a frozen copy carries, ahead of live profiles. */
   handles?: ReadonlyMap<string, string> | undefined;
   profiles: ReadonlyMap<string, Profile>;
@@ -165,11 +168,19 @@ export function ProfileMention({
     <Mention
       type={onOpen ? "button" : undefined}
       className={styles.link}
-      data-mention-kind={agent ? "agent" : "person"}
+      data-mention-kind={
+        target.startsWith("buzz:group:") ? "group" : agent ? "agent" : "person"
+      }
       // A name that wasn't notified reads as not notified, you included.
       data-mention-self={key && key === viewer && !reference ? "" : undefined}
       data-mention-reference={reference ? "" : undefined}
-      title={reference ? `${label} wasn't notified` : undefined}
+      title={
+        reference
+          ? groupReach
+            ? `${label} may have been notified through a group`
+            : `${label} wasn't notified`
+          : undefined
+      }
       data-profile-target={target}
       data-mention-name={label}
       data-mention-avatar={avatar ? "" : undefined}

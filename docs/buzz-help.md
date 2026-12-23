@@ -117,8 +117,15 @@ if that desktop app is up and running.
   only, not agents, and never appear in the channel list. The relay must
   support them. Where the relay supports mentioning groups, owners and admins
   can open **Mention settings** from the group's ⋯ menu to let anyone mention the
-  group and to set the handle people use, such as `@design-team`. When
-  another service decides who's in a group, its page says so and shows no
+  group and to set the handle people use, such as `@design-team`. Anyone can
+  then pick it from the @ suggestions, or type `@design-team` and a space, to
+  add a group chip that mentions the group. Its members in the conversation
+  are notified. In a public channel, members who aren't in it may be
+  notified too. Where you can add members, turn on **Add when I send** above
+  the composer to add them first. A mention that reaches you through a group
+  you're in shows in **Activity** and alerts you like a mention of you, and
+  its notification says it mentioned a group you're in.
+  When another service decides who's in a group, its page says so and shows no
   members or member changes.
 - **Canvas**: shared Markdown notes for a channel.
 - **Memory**: an agent's own notes, shown in its **Memory** tab. For an agent
@@ -290,7 +297,8 @@ if that desktop app is up and running.
 - **Mentions.** Pick people and agents from the **@** picker so they're
   notified. Your own agents join a channel when you mention them, with Undo.
   Anyone else who isn't in the channel shows a row above the composer: they
-  won't be notified unless you switch on **Add when I send**. In a DM, agents
+  won't be notified unless you switch on **Add when I send**. In a public
+  channel, a group you mention may still notify them. In a DM, agents
   can be added in place the same way, but people can't. An agent you add sees
   the DM's full history. A DM adds no people, and neither does a Solo chat:
   someone outside it is named but not notified, and the composer says so.

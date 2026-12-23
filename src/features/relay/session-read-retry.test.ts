@@ -15,7 +15,10 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
-function setup(options?: Parameters<typeof createRelaySession>[1]) {
+function setup(
+  options?: Parameters<typeof createRelaySession>[1],
+  mentionReaderGroups = false,
+) {
   const viewer = keypair(),
     relay = keypair();
   const query = vi.fn(
@@ -27,6 +30,9 @@ function setup(options?: Parameters<typeof createRelaySession>[1]) {
     {
       viewer: viewer.pubkey,
       relayAuthor: relay.pubkey,
+      ...(mentionReaderGroups
+        ? { groups: true as const, mentionReaderGroups: true as const }
+        : {}),
       query,
       media: () => undefined,
       subscribe: (callbacks) => {
@@ -282,6 +288,34 @@ it.each([
     expect(activityReads(h.query, kind)).toBe(2);
   },
 );
+
+it("reads group mentions once in recovery's background retry, and leaves their failure on Retry", async () => {
+  const h = setup(undefined, true);
+  const feed = h.owner.session.inboxFeed;
+  h.owner.session.channels.refreshList?.();
+  await vi.advanceTimersByTimeAsync(0);
+  let failure: () => Error = signIn;
+  let asked = 0;
+  h.query.mockImplementation(async (filters) => {
+    if (!filters[0]?.["#t"]?.includes("buzz:mentions-groups")) return [];
+    asked++;
+    throw failure();
+  });
+  await feed.refresh();
+  expect(feed.snapshot().status).toBe("error");
+  expect(asked).toBe(1);
+  // Recovery owns the backoff, so its reads aren't retried on their own, as
+  // the direct mentions read isn't.
+  failure = unavailable;
+  h.owner.session.recovery?.retryAll();
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(asked).toBe(2);
+  // Only the first read's failure is recovery's; this one waits for Retry.
+  expect(feed.snapshot()).toMatchObject({
+    status: "error",
+    transient: undefined,
+  });
+});
 
 const unavailable = () => new ReadError("unavailable", "offline", 503);
 /** Which Activity feed a query is the initial read of: 0 feed, 1 reactions. */

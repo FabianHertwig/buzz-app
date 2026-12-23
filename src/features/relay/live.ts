@@ -107,6 +107,32 @@ export const LIVE_RESUME_LAG = RELAY_TIMESTAMP_DRIFT_SECS + 60;
  * earlier replays nothing. */
 export const OBSERVER_SKEW_SECS = 300;
 
+/** Whether the relay's mentions-of-me read also returns mentions of the
+ * reader's groups: NIP-11 lists `buzz-live-mentions`, and `live_mentions`
+ * carries `reader_groups` with the `buzz:mentions-groups` marker and its
+ * kinds, including a chat or forum kind the app reads. The relay sends it
+ * only while group mentions are switched on. */
+export function readerGroupMentions(info: Record<string, unknown>): boolean {
+  if (
+    !Array.isArray(info.supported_extensions) ||
+    !info.supported_extensions.includes("buzz-live-mentions")
+  )
+    return false;
+  const live = info.live_mentions;
+  if (!live || typeof live !== "object") return false;
+  const groups = (live as Record<string, unknown>).reader_groups;
+  if (!groups || typeof groups !== "object" || Array.isArray(groups))
+    return false;
+  const { marker, kinds } = groups as Record<string, unknown>;
+  return (
+    !!marker &&
+    typeof marker === "object" &&
+    (marker as Record<string, unknown>).tag === "t" &&
+    (marker as Record<string, unknown>).value === "buzz:mentions-groups" &&
+    Array.isArray(kinds) &&
+    [9, 40002].some((kind) => kinds.includes(kind))
+  );
+}
 /** How far live replay must reach back on this relay. A released scheduled
  * message keeps its created_at but can be stored up to `release_window` later,
  * so any reader's overlap covers that window plus the shared minute, never less

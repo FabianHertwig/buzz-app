@@ -105,7 +105,11 @@ function makeHarness(
       signal: AbortSignal,
     ) => Promise<ScheduledSendLimits | undefined>;
     saved?: ScheduledSendsStorage;
-    sign?: (template: EventTemplate) => Promise<RelayEvent>;
+    sign?: (
+      template: EventTemplate,
+      signal: AbortSignal,
+      groups?: readonly { id: string; handle: string }[],
+    ) => Promise<RelayEvent>;
     publish?: (event: RelayEvent) => Promise<unknown>;
     query?: (filters: ReadFilter[]) => Promise<RelayEvent[]>;
     follow?: (
@@ -952,6 +956,55 @@ describe("NIP-SL status trust, NIP-11 refresh, live delivery & refusals", () => 
         ],
       }),
     ).rejects.toThrow("An edit can't move a scheduled message.");
+  });
+
+  it("checks a new message's group chips before signing it, and has a rescheduled one checked again by id", async () => {
+    const chips: (readonly unknown[] | undefined)[] = [];
+    const h = makeHarness({
+      sign: async (template, _signal, groups) => {
+        if (template.kind === 9) chips.push(groups);
+        return signAs(authorSk, template);
+      },
+    });
+    const design = [{ id: "g1", handle: "design" }];
+    await h.client.schedule(
+      {
+        kind: 9,
+        content: "@design",
+        tags: [
+          ["h", "c1"],
+          ["g", "g1"],
+        ],
+        groups: design,
+      },
+      nowSec() + 3600,
+    );
+    expect(chips).toEqual([design]);
+    const scheduled = openScheduledInstruction(
+      h.published.at(-1) as RelayEvent,
+      authorPk,
+    )?.message;
+    expect(scheduled?.tags).toContainEqual(["g", "g1"]);
+    expect(scheduled).not.toHaveProperty("groups");
+
+    const id = "a".repeat(32);
+    const inner = signAs(authorSk, {
+      kind: 9,
+      created_at: nowSec() + 3600,
+      content: "@design",
+      tags: [
+        ["h", "c1"],
+        ["g", "g1"],
+      ],
+    });
+    h.storedInstructions.set(id, makeInstruction(authorSk, id, 1, inner));
+    await h.client.refresh();
+    const published = h.published.length;
+    // A reschedule keeps the g tag, as it keeps p tags, and has the group
+    // checked again by id: there are no chips to check a handle against.
+    await h.client.reschedule(id, nowSec() + 7200);
+    expect(h.published.length).toBeGreaterThan(published);
+    expect(chips.at(-1)).toEqual([{ id: "g1" }]);
   });
 
   it("keeps a scheduled message's mentions through a text-only edit and takes only its emoji from the new text", async () => {

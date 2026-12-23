@@ -5,7 +5,7 @@
 import type { EventTemplate } from "nostr-tools";
 import type { ReadFilter, RelayEvent } from "./events";
 import type { OwnFilter, OwnSink } from "./live";
-import { PublishRejected } from "./outbox";
+import { type KeptGroup, PublishRejected } from "./outbox";
 import { retryRead } from "./read-retry";
 import { viewRevision, writeView } from "../../shared/view-state";
 import {
@@ -24,6 +24,18 @@ import {
   utf8Bytes,
   type ScheduledSendLimits,
 } from "./scheduled-sends-protocol";
+
+/** A stored message keeps its `g` tags through an edit, reschedule or
+ * restore, as it keeps its `p` tags. It doesn't keep the chips, so each
+ * group is checked again by id: still mentionable, with its current
+ * members. */
+export function keptGroups(message: Pick<RelayEvent, "tags">): KeptGroup[] {
+  return [
+    ...new Set(
+      message.tags.flatMap(([name, id]) => (name === "g" && id ? [id] : [])),
+    ),
+  ].map((id) => ({ id }));
+}
 
 export {
   SCHEDULE_ALT,
@@ -110,9 +122,13 @@ export type ScheduledSends = Readonly<{
   refresh(): Promise<void>;
   /** The connection came back: read again if anything was read before. */
   reconnected(): void;
-  /** Schedule an unsigned kind:9 template for `at`; resolves with its id. */
+  /** Schedule an unsigned kind:9 template for `at`; resolves with its id.
+   * `groups` are the composer's chips behind its `g` tags, checked before
+   * it is signed. */
   schedule(
-    template: Omit<EventTemplate, "created_at">,
+    template: Omit<EventTemplate, "created_at"> & {
+      groups?: readonly KeptGroup[];
+    },
     at: number,
   ): Promise<string>;
   /** Replace the message with an unsigned kind:9 template for the same
@@ -323,7 +339,14 @@ export function createScheduledSends(options: {
   /** Re-read NIP-11 `send_later` limits (used when a status arrives signed by
    * a key other than `limits.relaySelf`, or when a lost descriptor returns). */
   readLimits?(signal: AbortSignal): Promise<ScheduledSendLimits | undefined>;
-  sign(template: EventTemplate, signal: AbortSignal): Promise<RelayEvent>;
+  /** `groups`: the composer's chips behind a new message's `g` tags. A
+   * stored message signed again (edited, rescheduled, sent now, scheduled
+   * again) has none. */
+  sign(
+    template: EventTemplate,
+    signal: AbortSignal,
+    groups?: readonly KeptGroup[],
+  ): Promise<RelayEvent>;
   query(filters: ReadFilter[], signal: AbortSignal): Promise<RelayEvent[]>;
   /** The live-only own subscription a complete read opens and keeps while
    * sends remain pending; absent where the connection has none. */
@@ -1119,11 +1142,13 @@ export function createScheduledSends(options: {
     return run;
   }
 
-  const sign = (template: EventTemplate) => options.sign(template, signal);
+  const sign = (template: EventTemplate, groups?: readonly KeptGroup[]) =>
+    options.sign(template, signal, groups);
   const requireAccepting = () => {
     if (descriptorLost || !currentLimits.accepting)
       throw new Error(REFUSALS.disabled);
   };
+
   const resign = (
     current: ScheduledSend,
     at: number,
@@ -1133,12 +1158,16 @@ export function createScheduledSends(options: {
     const message = current.message;
     if (!message)
       throw new Error("This scheduled message can't be changed here.");
-    return sign({
-      kind: 9,
-      created_at: at,
-      content: template?.content ?? message.content,
-      tags: (template?.tags ?? message.tags).map((value) => [...value]),
-    });
+    const tags = (template?.tags ?? message.tags).map((value) => [...value]);
+    return sign(
+      {
+        kind: 9,
+        created_at: at,
+        content: template?.content ?? message.content,
+        tags,
+      },
+      keptGroups({ tags }),
+    );
   };
   const checkTime = (at: number) => {
     const current = now();
@@ -1431,6 +1460,7 @@ export function createScheduledSends(options: {
             kind: 9,
             content: message.content,
             tags: message.tags.map((value) => [...value]),
+            groups: keptGroups(message),
           },
           at,
         );
@@ -1456,7 +1486,8 @@ export function createScheduledSends(options: {
           `You can have up to ${currentLimits.maxPending} scheduled messages.`,
         );
       const id = randomD();
-      const message = await sign({ ...template, created_at: at });
+      const { groups, ...unsigned } = template;
+      const message = await sign({ ...unsigned, created_at: at }, groups);
       await write(id, { d: id, generation: 1, createdAt: now(), message });
       return id;
     },

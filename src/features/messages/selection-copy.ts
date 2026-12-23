@@ -221,19 +221,24 @@ function serialize(
       : text(names, format);
   }
   const target = node.getAttribute("data-profile-target");
-  if (target !== null)
-    return whole(node, range) && profileKey(target)
-      ? link(
-          format,
-          target,
-          `@${node.getAttribute("data-mention-name") ?? node.textContent}`,
-          undefined,
-          // A name the message didn't notify pastes back as a quiet name,
-          // whether it draws as a reference or as a muted chip.
-          node.hasAttribute("data-mention-reference") ||
-            node.hasAttribute("data-muted"),
-        )
-      : inner;
+  if (target !== null) {
+    if (!whole(node, range)) return inner;
+    // The chip draws its `@` as an icon, so copy writes it back.
+    const label = `@${node.getAttribute("data-mention-name") ?? node.textContent}`;
+    if (profileKey(target))
+      return link(
+        format,
+        target,
+        label,
+        undefined,
+        // A name the message didn't notify pastes back as a quiet name,
+        // whether it draws as a reference or as a muted chip.
+        node.hasAttribute("data-mention-reference") ||
+          node.hasAttribute("data-muted"),
+      );
+    // A group's handle copies as text: pasting it doesn't carry the mention.
+    return target.startsWith("buzz:group:") ? text(label, format) : inner;
+  }
   if (tag === "A")
     return whole(node, range) ? anchor(node, inner, format) : inner;
   switch (tag) {

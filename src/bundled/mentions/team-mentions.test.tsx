@@ -27,12 +27,14 @@ import * as communityConfig from "../../features/agents/community-config";
 import { SyncedTeams, teamArtifact } from "../../features/agents/team-config";
 import type { RelayEvent } from "../../features/relay/events";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { MentionCompletion } from "./MentionCompletion";
+import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
+import { SEARCH_DEBOUNCE_MS } from "../../shared/search-debounce";
+import { MentionCompletion, QuietMentionCompletion } from "./MentionCompletion";
 import { MentionPicker } from "./MentionPicker";
 import { mentionQuery } from "./mention-query";
 import { MENTION_ROWS, useMentionChoices } from "./use-mention-choices";
 import { useTeamMentions } from "./use-team-mentions";
+import { spaceGroup } from "./use-group-mentions";
 import { createAgentLibrary } from "../../features/agents/library";
 import { createAgentChoices } from "../../features/agents/choices";
 import { ComposerCompletions } from "../../features/conversation/ComposerCompletions";
@@ -43,7 +45,10 @@ import type {
 import type { CompletionEditor } from "../../features/conversation/useCompletionEditor";
 import type { ComposerInputElement } from "../../features/messages/composer-dom";
 import type { MentionRecipient } from "../../features/messages/mention-draft";
-import { SelectedMentionContext } from "../../features/messages/selected-mention-context";
+import {
+  GroupMentionsContext,
+  SelectedMentionContext,
+} from "../../features/messages/selected-mention-context";
 import type { RelaySession } from "../../features/relay/session";
 import type { Contribution } from "../../plugins/contributions";
 import { bundledContribution } from "../../plugins/provenance";
@@ -1599,4 +1604,495 @@ it("projects confirmed synced teams through the real service without colliding w
     h.library.dispose();
     await h.context.fiber.dispose();
   }
+});
+
+function withGroups(h: ReturnType<typeof fixture>) {
+  const groups = [
+    {
+      id: "33333333-3333-4333-8333-333333333333",
+      name: "Design crit",
+      handle: "design",
+      members: h.people.slice(0, 2).map((person) => person.pubkey),
+    },
+  ];
+  const ensure = vi.fn(async () => {});
+  Object.assign(h.session, {
+    groupMentions: {
+      available: true,
+      snapshot: () => ({ status: "ready", groups }),
+      subscribe: () => () => {},
+      ensure,
+    },
+  });
+  return { groups, ensure, id: `group:${groups[0]?.id}` };
+}
+
+it("offers a mentionable group as one chip carrying the group, ranked within the rows people fill", async () => {
+  const h = fixture({ count: MENTION_ROWS + 5 });
+  const { id, ensure } = withGroups(h);
+  const view = inline(h.session);
+  await waitFor(() =>
+    expect(view.result()?.items.find((item) => item.id === id)).toMatchObject({
+      label: "@design",
+      detail: "Design crit · 2 people",
+      edit: {
+        groupMention: {
+          id: "33333333-3333-4333-8333-333333333333",
+          handle: "design",
+        },
+      },
+    }),
+  );
+  expect(view.result()?.items).toHaveLength(MENTION_ROWS);
+  expect(ensure).toHaveBeenCalled();
+  // A name runs on past a space, as a person's does; a handle doesn't.
+  view.view.rerender(
+    <MentionCompletion
+      {...view.props}
+      observation={{ revision: 2, text: "@Design c", start: 9, end: 9 }}
+      query={{ start: 0, end: 9, query: "Design c" }}
+    />,
+  );
+  await waitFor(() =>
+    expect(view.result()?.items.some((item) => item.id === id)).toBe(true),
+  );
+  // Compared without accents or case, as people's names are.
+  view.view.rerender(
+    <MentionCompletion
+      {...view.props}
+      observation={{ revision: 3, text: "@DÉSIGN", start: 7, end: 7 }}
+      query={{ start: 0, end: 7, query: "DÉSIGN" }}
+    />,
+  );
+  await waitFor(() =>
+    expect(view.result()?.items.some((item) => item.id === id)).toBe(true),
+  );
+  // A query that starts neither the handle nor the name offers no group.
+  view.view.rerender(
+    <MentionCompletion
+      {...view.props}
+      observation={{ revision: 4, text: "@zz", start: 3, end: 3 }}
+      query={{ start: 0, end: 3, query: "zz" }}
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      view.result()?.items.some((item) => item.id.startsWith("group:")) ??
+        false,
+    ).toBe(false),
+  );
+});
+
+// Every input a group's Space decision reads, each still arriving while the
+// rest are ready: Space holds the exact handle, and the resolver turns it into
+// the group once that input lands.
+it.each([
+  "members",
+  "member names",
+  "the people directory",
+  "saved teams",
+  "the group directory",
+] as const)(
+  "holds an exact group handle while %s load, and resolves it to the group",
+  async (input) => {
+    const h = fixture({ count: 2, loading: input === "saved teams" });
+    const { groups } = withGroups(h);
+    const ready = h.session.channels.list;
+    let waiting = true;
+    const release: (() => void)[] = [];
+    if (input === "members")
+      Object.assign(h.session.channels, {
+        list: () => (waiting ? { status: "loading", channels: [] } : ready()),
+      });
+    if (input === "member names") {
+      const profiles = h.session.profiles.snapshot() as Map<
+        string,
+        { name: string }
+      >;
+      const [member] = h.people;
+      assert(member);
+      profiles.delete(member.pubkey);
+      let landed = () => {};
+      const read = new Promise<void>((resolve) => {
+        landed = resolve;
+      });
+      release.push(() => {
+        profiles.set(member.pubkey, { name: member.name });
+        landed();
+      });
+      Object.assign(h.session.profiles, { ensure: () => read });
+    }
+    if (input === "the people directory") {
+      let landed = () => {};
+      const page = new Promise((resolve) => {
+        landed = () => resolve({ people: [], hasMore: false });
+      });
+      release.push(() => landed());
+      vi.mocked(h.session.directMessages.people).mockImplementation(
+        () => page as never,
+      );
+    }
+    if (input === "the group directory") {
+      let snapshot = { status: "loading", groups: [] as typeof groups };
+      const listeners = new Set<() => void>();
+      let landed = () => {};
+      const read = new Promise<void>((resolve) => {
+        landed = resolve;
+      });
+      release.push(() => {
+        snapshot = { status: "ready", groups };
+        for (const listener of listeners) listener();
+        landed();
+      });
+      Object.assign(h.session, {
+        groupMentions: {
+          available: true,
+          snapshot: () => snapshot,
+          subscribe: (listener: () => void) => {
+            listeners.add(listener);
+            return () => listeners.delete(listener);
+          },
+          ensure: () => read,
+        },
+      });
+    }
+    const view = inline(h.session);
+    view.view.rerender(
+      <MentionCompletion
+        {...view.props}
+        observation={{ revision: 2, text: "@design", start: 7, end: 7 }}
+        query={{ start: 0, end: 7, query: "design" }}
+      />,
+    );
+    // Held once everything else has landed (the directory search waits out
+    // its debounce), not only on the first render.
+    await act(
+      () =>
+        new Promise((resolve) => setTimeout(resolve, SEARCH_DEBOUNCE_MS + 50)),
+    );
+    expect(view.result()?.spacePending?.name).toBe("design");
+    expect(view.result()?.spaceId).toBeUndefined();
+    const pending = view.result()?.spacePending;
+    assert(pending);
+    const outcome = pending.resolve(new AbortController().signal);
+    waiting = false;
+    h.notify();
+    if (input === "saved teams") h.loaded();
+    for (const go of release.splice(0)) act(go);
+    await expect(outcome).resolves.toEqual({
+      group: { id: groups[0]?.id, handle: "design" },
+    });
+  },
+);
+
+it("resolves a held one-character handle to its group, though the directory never searches it", async () => {
+  const h = fixture({ count: 2 });
+  const groups = [
+    {
+      id: "33333333-3333-4333-8333-333333333333",
+      name: "Zed",
+      handle: "z",
+      members: [],
+    },
+  ];
+  let snapshot = { status: "loading", groups: [] as typeof groups };
+  const listeners = new Set<() => void>();
+  let landed = () => {};
+  const read = new Promise<void>((resolve) => {
+    landed = resolve;
+  });
+  Object.assign(h.session, {
+    groupMentions: {
+      available: true,
+      snapshot: () => snapshot,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      ensure: () => read,
+    },
+  });
+  const view = inline(h.session);
+  view.view.rerender(
+    <MentionCompletion
+      {...view.props}
+      observation={{ revision: 2, text: "@z", start: 2, end: 2 }}
+      query={{ start: 0, end: 2, query: "z" }}
+    />,
+  );
+  await act(
+    () =>
+      new Promise((resolve) => setTimeout(resolve, SEARCH_DEBOUNCE_MS + 50)),
+  );
+  const pending = view.result()?.spacePending;
+  assert(pending);
+  const outcome = pending.resolve(new AbortController().signal);
+  act(() => {
+    snapshot = { status: "ready", groups };
+    for (const listener of listeners) listener();
+    landed();
+  });
+  await expect(outcome).resolves.toEqual({
+    group: { id: groups[0]?.id, handle: "z" },
+  });
+});
+
+it("holds nothing for a group where the relay has no group mentions", async () => {
+  const h = fixture({ count: 2 });
+  const idle = { status: "idle", groups: [] };
+  Object.assign(h.session, {
+    groupMentions: {
+      available: false,
+      snapshot: () => idle,
+      subscribe: () => () => {},
+      ensure: async () => {},
+    },
+  });
+  const view = inline(h.session);
+  view.view.rerender(
+    <MentionCompletion
+      {...view.props}
+      observation={{ revision: 2, text: "@z", start: 2, end: 2 }}
+      query={{ start: 0, end: 2, query: "z" }}
+    />,
+  );
+  await act(
+    () =>
+      new Promise((resolve) => setTimeout(resolve, SEARCH_DEBOUNCE_MS + 50)),
+  );
+  expect(view.result()?.spacePending).toBeUndefined();
+});
+
+it("waits for saved teams before a held handle becomes a group, so a late team named for it blocks the group", async () => {
+  const h = fixture({ count: 2, loading: true });
+  withGroups(h);
+  const view = inline(h.session);
+  view.view.rerender(
+    <MentionCompletion
+      {...view.props}
+      observation={{ revision: 2, text: "@design", start: 7, end: 7 }}
+      query={{ start: 0, end: 7, query: "design" }}
+    />,
+  );
+  await act(
+    () =>
+      new Promise((resolve) => setTimeout(resolve, SEARCH_DEBOUNCE_MS + 50)),
+  );
+  const pending = view.result()?.spacePending;
+  assert(pending);
+  let settled = false;
+  const outcome = pending
+    .resolve(new AbortController().signal)
+    .finally(() => (settled = true));
+  await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+  expect(settled).toBe(false);
+  h.catalog({
+    status: "ready",
+    entries: [
+      {
+        eventId: "design-team",
+        createdAt: 2,
+        record: {
+          version: 1,
+          community: "fixture",
+          deleted: false,
+          value: {
+            type: "team",
+            id: "design-team",
+            name: "design",
+            agents: [h.agent.pubkey],
+          },
+        },
+      },
+    ] as never,
+  });
+  await expect(outcome).resolves.toBeNull();
+});
+
+it("resolves a held person's name without waiting on a stalled group read", async () => {
+  const h = fixture({ count: 2 });
+  const { ensure } = withGroups(h);
+  ensure.mockImplementation(() => new Promise<void>(() => {}));
+  const jordan = h.people[1];
+  assert(jordan);
+  (h.session.profiles.snapshot() as Map<string, { name: string }>).set(
+    jordan.pubkey,
+    { name: "jordan" },
+  );
+  const ready = h.session.channels.list;
+  let loading = true;
+  Object.assign(h.session.channels, {
+    list: () => (loading ? { status: "loading", channels: [] } : ready()),
+  });
+  const view = inline(h.session);
+  view.view.rerender(
+    <MentionCompletion
+      {...view.props}
+      observation={{ revision: 2, text: "@jordan", start: 7, end: 7 }}
+      query={{ start: 0, end: 7, query: "jordan" }}
+    />,
+  );
+  await waitFor(() => expect(view.result()?.spacePending?.name).toBe("jordan"));
+  const pending = view.result()?.spacePending;
+  assert(pending);
+  const outcome = pending.resolve(new AbortController().signal);
+  loading = false;
+  h.notify();
+  await expect(outcome).resolves.toMatchObject({
+    pubkey: jordan.pubkey,
+    name: "jordan",
+  });
+});
+
+it("resolves a held outside name from the directory without waiting on a stalled group read", async () => {
+  const h = fixture({ count: 2 });
+  const { ensure } = withGroups(h);
+  ensure.mockImplementation(() => new Promise<void>(() => {}));
+  const outside = { pubkey: "f".repeat(64), name: "jordan" };
+  vi.mocked(h.session.directMessages.people).mockResolvedValue({
+    people: [outside],
+    hasMore: false,
+  } as never);
+  const ready = h.session.channels.list;
+  let loading = true;
+  Object.assign(h.session.channels, {
+    list: () => (loading ? { status: "loading", channels: [] } : ready()),
+  });
+  const view = inline(h.session);
+  view.view.rerender(
+    <MentionCompletion
+      {...view.props}
+      observation={{ revision: 2, text: "@jordan", start: 7, end: 7 }}
+      query={{ start: 0, end: 7, query: "jordan" }}
+    />,
+  );
+  await waitFor(() => expect(view.result()?.spacePending?.name).toBe("jordan"));
+  const pending = view.result()?.spacePending;
+  assert(pending);
+  const outcome = pending.resolve(new AbortController().signal);
+  loading = false;
+  h.notify();
+  await expect(outcome).resolves.toMatchObject({ pubkey: outside.pubkey });
+});
+
+it("decides a held group handle again over the names current when the group read lands", async () => {
+  const h = fixture({ count: 2 });
+  const { ensure } = withGroups(h);
+  let release = () => {};
+  ensure.mockImplementation(
+    () => new Promise<void>((resolve) => (release = resolve)),
+  );
+  const ready = h.session.channels.list;
+  let loading = true;
+  Object.assign(h.session.channels, {
+    list: () => (loading ? { status: "loading", channels: [] } : ready()),
+  });
+  const view = inline(h.session);
+  view.view.rerender(
+    <MentionCompletion
+      {...view.props}
+      observation={{ revision: 2, text: "@design", start: 7, end: 7 }}
+      query={{ start: 0, end: 7, query: "design" }}
+    />,
+  );
+  await waitFor(() => expect(view.result()?.spacePending?.name).toBe("design"));
+  const pending = view.result()?.spacePending;
+  assert(pending);
+  const outcome = pending.resolve(new AbortController().signal);
+  loading = false;
+  h.notify();
+  await waitFor(() =>
+    expect(h.session.directMessages.people).toHaveBeenCalled(),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  // A team saved as `design` while the read was out now blocks the group.
+  h.catalog({
+    status: "ready",
+    entries: [
+      {
+        eventId: "design-team",
+        createdAt: 2,
+        record: {
+          version: 1,
+          community: "fixture",
+          deleted: false,
+          value: {
+            type: "team",
+            id: "design-team",
+            name: "design",
+            agents: [h.agent.pubkey],
+          },
+        },
+      },
+    ] as never,
+  });
+  release();
+  await expect(outcome).resolves.toBeNull();
+});
+
+it("lets Space select a group only by its exact, unique handle", async () => {
+  const h = fixture({ count: 2 });
+  const { id, groups } = withGroups(h);
+  const view = inline(h.session);
+  const typed = (query: string, revision: number) =>
+    view.view.rerender(
+      <MentionCompletion
+        {...view.props}
+        observation={{
+          revision,
+          text: `@${query}`,
+          start: query.length + 1,
+          end: query.length + 1,
+        }}
+        query={{ start: 0, end: query.length + 1, query }}
+      />,
+    );
+  typed("design", 2);
+  await waitFor(() => expect(view.result()?.spaceId).toBe(id));
+  typed("des", 3);
+  await waitFor(() =>
+    expect(view.result()?.items.some((item) => item.id === id)).toBe(true),
+  );
+  expect(view.result()?.spaceId).toBeUndefined();
+  // A composer that can't send a group chip offers and selects none.
+  view.view.rerender(
+    <GroupMentionsContext.Provider value={false}>
+      <MentionCompletion
+        {...view.props}
+        observation={{ revision: 4, text: "@design", start: 7, end: 7 }}
+        query={{ start: 0, end: 7, query: "design" }}
+      />
+    </GroupMentionsContext.Provider>,
+  );
+  await waitFor(() =>
+    expect(view.result()?.items.some((item) => item.id === id)).toBe(false),
+  );
+  expect(view.result()?.spaceId).toBeUndefined();
+  // `@.` notifies no one, so it neither offers nor selects a group.
+  view.view.rerender(
+    <QuietMentionCompletion
+      {...view.props}
+      observation={{ revision: 5, text: "@.design", start: 8, end: 8 }}
+      query={{ start: 0, end: 8, query: "design" }}
+    />,
+  );
+  await waitFor(() =>
+    expect(view.result()?.items.some((item) => item.id === id)).toBe(false),
+  );
+  expect(view.result()?.spaceId).toBeUndefined();
+  // A name that is or continues the handle keeps Space from choosing.
+  expect(spaceGroup(groups, "design", ["Design Lead"])).toBeUndefined();
+  // Compared without accents or case, as the mention rules compare names.
+  expect(
+    spaceGroup([{ ...groups[0], handle: "jose" }] as never, "jose", [
+      "José Luis",
+    ]),
+  ).toBeUndefined();
+  expect(
+    spaceGroup(
+      [...groups, { ...groups[0], id: "x", handle: "design-team" }] as never,
+      "design",
+      [],
+    ),
+  ).toBeUndefined();
 });

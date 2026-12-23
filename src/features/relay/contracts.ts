@@ -54,6 +54,10 @@ export type ChannelSummary = Readonly<{
    * `group`: a named list of people managed in Settings; never in list().
    * `solo`: a stream with the Solo label (`SOLO_LABEL`), regardless of visibility. */
   channelType?: "stream" | "forum" | "dm" | "solo" | "system" | "group";
+  /** A group's mention handle, from its signed `["handle", h]` tag. */
+  handle?: string;
+  /** The group's metadata carries a bare `["mentionable"]` flag. */
+  mentionable?: true;
   /** Relay-authored channel visibility; private channels use restricted presentation. */
   private?: true;
   /** Relay-advertised default: the relay joins new community members here. */
@@ -227,6 +231,9 @@ export type ChannelMessage = Readonly<{
   /** Saved teams the message was written to, with the members tagged at send
    * time that it also tags. Display only: the body names each member. */
   teamMentions?: readonly import("./team-mentions").TeamMention[];
+  /** Group channel ids named by signed `g` tags (Mentionable groups). The
+   * group's current members are recipients; absent when there are none. */
+  mentionGroups?: readonly string[];
   /** Frozen display labels inside a forwarded copy; never notification intent. */
   mentionLabels?: readonly {
     id: string;
@@ -316,6 +323,13 @@ export type ChannelReadOptions = ReadOptions &
      * false` implies it. */
     agentLookup?: boolean;
   };
+/** Relay-signed group events, the latest per group: metadata (39000) and
+ * rosters (39002). */
+export type GroupMentionReads = Readonly<{
+  metadata: readonly RelayEvent[];
+  rosters: readonly RelayEvent[];
+}>;
+
 export type PublicChannelSearch = Readonly<{
   channels: readonly ChannelSummary[];
   /** The metadata read stopped at its bound, so some channels were not checked. */
@@ -392,6 +406,22 @@ export interface ChannelQueries {
   findGroups?(
     options?: ChannelReadOptions & { ids?: readonly string[] },
   ): Promise<readonly ChannelSummary[]>;
+  /** Ids of the groups the viewer is in, from what discovery holds. Present
+   * only where the relay advertises `buzz-mentionable-groups`. */
+  viewerGroups?(): readonly string[];
+  /** Mentionable groups with their members, one page. Present only where the
+   * relay advertises `buzz-mentionable-groups`. */
+  findMentionableGroups?(
+    options?: ChannelReadOptions,
+  ): Promise<readonly ChannelSummary[]>;
+  /** Strong exact reads of the relay-signed metadata of the groups `ids`
+   * names and of one page of mentionable groups, and of the named groups'
+   * rosters: the latest event of each group's. Present only where the relay
+   * advertises `buzz-mentionable-groups`. */
+  readGroupMentions?(
+    ids: readonly string[],
+    options?: Pick<ChannelReadOptions, "signal" | "priority">,
+  ): Promise<GroupMentionReads>;
   /** Synchronous: the last `searchPublic` answer's channels, or its latest
    * `progress` rows while its read goes on, that still match `query` and are
    * still open previews. Keeps rows while the next search runs, even across

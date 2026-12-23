@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { DeliveryNotice } from "./DeliveryNotice";
 import type { ChannelMessage } from "../relay/contracts";
+import { GROUP_CHANGED, GROUP_UNVERIFIED } from "../relay/group-mentions";
 import { OLD_EVENT_NOT_FOUND } from "../relay/outbox";
 import { READ_STATE_TIMESTAMP_REFUSAL } from "../relay/read-state-host";
 import { TOO_OLD_TO_RETRY } from "./delivery";
@@ -125,4 +126,90 @@ it("keeps Retry for the relay's timestamp refusal, even past its window here", (
   );
   expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   expect(screen.getByRole("status")).not.toHaveTextContent(TOO_OLD_TO_RETRY);
+});
+
+it("says a group it mentions changed, with no Retry, when a retry was refused for that", () => {
+  render(
+    <DeliveryNotice
+      row={{
+        ...row,
+        delivery: "failed",
+        deliveryError: `Retry blocked: ${GROUP_CHANGED}`,
+      }}
+      retry={vi.fn()}
+    />,
+  );
+  const status = screen.getByRole("status");
+  expect(status).toHaveTextContent(
+    `Couldn’t send this message. ${GROUP_CHANGED} Send it again from the composer and pick the group there.`,
+  );
+  expect(status).not.toHaveClass("sr-only");
+  expect(
+    screen.queryByRole("button", { name: "Retry" }),
+  ).not.toBeInTheDocument();
+});
+
+it("keeps Retry when the groups couldn't be read", () => {
+  render(
+    <DeliveryNotice
+      row={{
+        ...row,
+        delivery: "failed",
+        deliveryError:
+          "Retry blocked: Couldn't check the groups you mentioned. Your draft is kept; try again.",
+      }}
+      retry={vi.fn()}
+    />,
+  );
+  expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  expect(screen.getByRole("status")).not.toHaveTextContent(GROUP_CHANGED);
+});
+
+it.each([GROUP_CHANGED, GROUP_UNVERIFIED])(
+  "says an unconfirmed delivery can't be retried for %s, and to check the conversation first, with no Retry",
+  (reason) => {
+    vi.useFakeTimers({ now: 100_000 });
+    render(
+      <DeliveryNotice
+        row={{
+          ...row,
+          delivery: "unknown",
+          deliveryError: `Retry blocked: ${reason}`,
+        }}
+        retry={vi.fn()}
+      />,
+    );
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent(
+      /^Delivery not yet confirmed, and it can’t be retried: /,
+    );
+    expect(status).toHaveTextContent(
+      "Check the conversation before you send it again.",
+    );
+    expect(status).not.toHaveTextContent("Couldn’t send");
+    expect(status).not.toHaveTextContent("composer");
+    expect(status).not.toHaveClass("sr-only");
+    expect(
+      screen.queryByRole("button", { name: "Retry" }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+it("says a failed message's saved group mention couldn't be verified, without claiming a group changed", () => {
+  render(
+    <DeliveryNotice
+      row={{
+        ...row,
+        delivery: "failed",
+        deliveryError: GROUP_UNVERIFIED,
+      }}
+      retry={vi.fn()}
+    />,
+  );
+  const status = screen.getByRole("status");
+  expect(status).toHaveTextContent(GROUP_UNVERIFIED);
+  expect(status).not.toHaveTextContent(GROUP_CHANGED);
+  expect(
+    screen.queryByRole("button", { name: "Retry" }),
+  ).not.toBeInTheDocument();
 });

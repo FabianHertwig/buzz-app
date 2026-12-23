@@ -11,3 +11,7 @@ export const AddressedAgentsContext = createContext<readonly string[]>([]);
  * send notifies them whatever the text says, so they can't be named without
  * notifying them. Host-internal. */
 export const ToolbarAgentsContext = createContext<readonly string[]>([]);
+/** Whether a group chip can be sent from this composer: not while editing a
+ * message or a scheduled one, which keep their tags, nor where send hands the
+ * draft elsewhere. Without it, `@` offers no group and selects none. */
+export const GroupMentionsContext = createContext(true);

@@ -65,6 +65,7 @@ import {
   teamKeeping,
   tokenRecipients,
   type ComposerTeam,
+  groupChip,
 } from "./composer-document";
 import { scanMarkdown } from "../relay/message-content";
 import { pastedMentionRanges } from "./pasted-mentions";
@@ -161,6 +162,7 @@ import {
   mentionBoundary,
   mentionDraft,
   type DraftRecipient,
+  type GroupChip,
   type MentionDraft,
   type MentionRecipient,
 } from "./mention-draft";
@@ -631,6 +633,7 @@ export function EditableInput({
         source: string;
         resource: ComposerResource | null;
         semantic: ComposerToken | null;
+        group: GroupChip | null;
         pending: PendingChip | null;
         position(): number | undefined;
       }
@@ -1075,12 +1078,12 @@ export function EditableInput({
           // the start of the paragraph three times per chip on every key.
           const exact = tokensAt.get(item.start);
           if (exact?.end === item.end && !exact.node.marks.length)
-            return !exact.node.attrs.semantic;
-          // A decoration never adopts a semantic chip.
+            return !exact.node.attrs.semantic && !exact.node.attrs.group;
+          // A decoration never adopts a semantic or group chip.
           if (
             next.tokens.some(
               (token) =>
-                token.node.attrs.semantic &&
+                (token.node.attrs.semantic || token.node.attrs.group) &&
                 item.start < token.end &&
                 item.end > token.start,
             )
@@ -1122,6 +1125,7 @@ export function EditableInput({
               !attrs.recipient &&
               !attrs.team &&
               !attrs.reference &&
+              !attrs.group &&
               !attrs.resource &&
               !attrs.semantic &&
               !attrs.pending
@@ -1189,15 +1193,21 @@ export function EditableInput({
                   (item) =>
                     item.start === token.start && item.end === token.end,
                 )
-              : token.node.attrs.semantic ||
-                token.node.attrs.resource ||
-                (token.node.attrs.pending &&
-                  mentionBoundary(next.draft.text, token.end)) ||
-                retained.has(token.start) ||
-                decorations.some(
-                  // A larger decoration has already adopted any tokens inside it.
-                  (item) => item.start <= token.start && item.end >= token.end,
-                )
+              : token.node.attrs.group
+                ? !!safe.groups?.some(
+                    (item) =>
+                      item.start === token.start && item.end === token.end,
+                  )
+                : token.node.attrs.semantic ||
+                  token.node.attrs.resource ||
+                  (token.node.attrs.pending &&
+                    mentionBoundary(next.draft.text, token.end)) ||
+                  retained.has(token.start) ||
+                  decorations.some(
+                    // A larger decoration has already adopted any tokens inside it.
+                    (item) =>
+                      item.start <= token.start && item.end >= token.end,
+                  )
           )
             continue;
           const from = tr.mapping.map(token.from),
@@ -1980,7 +1990,7 @@ export function EditableInput({
      * and a later undo still restores the typed text through it. */
     const settlePendingMention = (
       id: string,
-      recipient: MentionRecipient | null,
+      recipient: MentionRecipient | GroupChip | null,
     ): boolean | Promise<boolean> => {
       if (released || !pendingToken(id)) return false;
       // A document change under a composition can drop or commit it early,
@@ -1998,41 +2008,58 @@ export function EditableInput({
       new Promise<boolean>((resolve) => {
         heldSettles.current.push({ apply, resolve });
       });
-    const applySettle = (id: string, recipient: MentionRecipient | null) => {
+    const applySettle = (
+      id: string,
+      settled: MentionRecipient | GroupChip | null,
+    ) => {
       const token = pendingToken(id);
       if (!token) return false;
       const quiet = (token.node.attrs.pending as PendingChip).quiet === true;
       const { draft } = projection();
+      let recipient: MentionRecipient | GroupChip | null =
+        settled && "handle" in settled ? (groupChip(settled) ?? null) : settled;
       // Capacity can change between identity resolution and an IME replay.
+      const person =
+        recipient && !("handle" in recipient) ? recipient : undefined;
       if (
-        quiet
-          ? !draft.quiet?.some(
-              (person) => person.pubkey === recipient?.pubkey,
-            ) && quietPeople(draft.quiet) >= MAX_QUIET
-          : draft.recipients.length >= 32
+        person &&
+        (quiet
+          ? !draft.quiet?.some(({ pubkey }) => pubkey === person.pubkey) &&
+            quietPeople(draft.quiet) >= MAX_QUIET
+          : draft.recipients.length >= 32)
       )
         recipient = null;
-      const convert = (person: MentionRecipient | null) =>
+      const convert = (chosen: MentionRecipient | GroupChip | null) =>
         editor.state.tr
           .replaceWith(
             token.from,
             token.to,
-            person
-              ? composerSchema.nodes.token.create(
-                  quiet
-                    ? {
-                        source: `@${person.name}`,
-                        reference: {
-                          pubkey: person.pubkey,
-                          name: person.name,
-                          quiet: true,
-                        },
-                      }
-                    : { source: `@${person.name}`, recipient: person },
-                  null,
-                  token.node.marks,
-                )
-              : literalMention(token.node),
+            !chosen
+              ? literalMention(token.node)
+              : "handle" in chosen
+                ? composerSchema.nodes.token.create(
+                    {
+                      source: `@${chosen.handle}`,
+                      group: chosen,
+                      editAsText: false,
+                    },
+                    null,
+                    token.node.marks,
+                  )
+                : composerSchema.nodes.token.create(
+                    quiet
+                      ? {
+                          source: `@${chosen.name}`,
+                          reference: {
+                            pubkey: chosen.pubkey,
+                            name: chosen.name,
+                            quiet: true,
+                          },
+                        }
+                      : { source: `@${chosen.name}`, recipient: chosen },
+                    null,
+                    token.node.marks,
+                  ),
           )
           .setMeta("composer-normalized", true)
           .setMeta("addToHistory", false);
@@ -2138,6 +2165,99 @@ export function EditableInput({
       );
       editor.dispatch(tr.scrollIntoView());
       editor.focus();
+      return true;
+    };
+    /** A mentionable group's chip over the open query, followed by the key
+     * that ended it (a space by default); one undo step. Refused in code and
+     * literal Markdown, where a chip would not be sent as a mention. */
+    const insertGroup = (
+      value: GroupChip,
+      range: { start: number; end: number },
+      terminator?: string,
+    ) => {
+      if (!editable() || composing.current || editor.composing) return false;
+      const group = groupChip(value);
+      if (!group) return false;
+      const source = projection();
+      const from = source.position(range.start),
+        to = source.position(range.end, -1);
+      if (
+        source.source(from) !== range.start ||
+        source.source(to) !== range.end
+      )
+        return false;
+      const $from = editor.state.doc.resolve(from);
+      if ($from.parent.type.spec.code) return false;
+      const context = composerMarkdownContext(editor.state.doc, source);
+      if (
+        [...context.protected, ...markdownRanges(context.text).literal].some(
+          (span) => range.start < span.end && range.end > span.start,
+        )
+      )
+        return false;
+      const marks = $from.parent.type
+        .allowedMarks(editor.state.storedMarks ?? $from.marks())
+        .filter(
+          (mark) =>
+            mark.type !== composerSchema.marks.recipient &&
+            mark.type !== composerSchema.marks.link &&
+            mark.type !== composerSchema.marks.literal,
+        );
+      const tr = closeHistory(editor.state.tr).replaceWith(
+        from,
+        to,
+        Fragment.fromArray([
+          composerSchema.nodes.token.create(
+            { source: `@${group.handle}`, group, editAsText: false },
+            null,
+            marks,
+          ),
+          composerSchema.text(terminator ?? " ", marks),
+        ]),
+      );
+      const next = projectComposerDocument(tr.doc);
+      if (
+        (next.draft.groups?.length ?? 0) > 32 ||
+        current.current.serializeDraft(next.draft).length >
+          current.current.maxLength
+      )
+        return false;
+      tr.setSelection(
+        Selection.near(tr.doc.resolve(tr.mapping.map(to, 1)), -1),
+      );
+      editor.dispatch(tr.scrollIntoView());
+      editor.focus();
+      return true;
+    };
+    /** A send refused these groups: their chips become the text they show,
+     * so the next send carries no `g` for them. Like a settle: outside
+     * history, while sending too, held under a composition. */
+    const ungroupMentions = (ids: readonly string[]): boolean => {
+      const chips = () =>
+        projection().tokens.filter((token) => {
+          const group = groupChip(token.node.attrs.group);
+          return !!group && ids.includes(group.id);
+        });
+      if (!chips().length) return false;
+      const apply = () => {
+        const found = chips();
+        if (!found.length) return false;
+        const tr = editor.state.tr;
+        for (const token of [...found].reverse())
+          tr.replaceWith(
+            token.from,
+            token.to,
+            composerSchema.text(token.node.attrs.source, token.node.marks),
+          );
+        editor.dispatch(
+          tr
+            .setMeta("composer-normalized", true)
+            .setMeta("addToHistory", false),
+        );
+        return true;
+      };
+      if (composing.current) void hold(apply);
+      else apply();
       return true;
     };
     /** True, or the reason shown by the host. The link must survive its context. */
@@ -2429,6 +2549,7 @@ export function EditableInput({
           (token) =>
             (token.node.attrs.recipient ||
               token.node.attrs.team ||
+              token.node.attrs.group ||
               token.node.attrs.reference ||
               token.node.attrs.pending) &&
             token.from < to &&
@@ -2484,6 +2605,7 @@ export function EditableInput({
             if (
               node.attrs.recipient ||
               node.attrs.team ||
+              node.attrs.group ||
               node.attrs.reference ||
               node.attrs.pending
             )
@@ -2538,6 +2660,7 @@ export function EditableInput({
           (node.type === composerSchema.nodes.token &&
             (node.attrs.recipient ||
               node.attrs.team ||
+              node.attrs.group ||
               node.attrs.reference ||
               node.attrs.pending)) ||
           (node.isText && composerSchema.marks.recipient.isInSet(node.marks))
@@ -3268,6 +3391,7 @@ export function EditableInput({
               source: node.attrs.source,
               resource: node.attrs.resource,
               semantic: composerToken(node.attrs.semantic) ?? null,
+              group: groupChip(node.attrs.group) ?? null,
               pending: node.attrs.pending,
               position: getPos,
             });
@@ -4043,6 +4167,8 @@ export function EditableInput({
       },
       insertResource: { configurable: true, value: insertResource },
       insertToken: { configurable: true, value: insertToken },
+      insertGroup: { configurable: true, value: insertGroup },
+      ungroupMentions: { configurable: true, value: ungroupMentions },
       toggleFormat: { configurable: true, value: toggleFormat },
       insertLineBreak: {
         configurable: true,
@@ -4554,6 +4680,15 @@ export function EditableInput({
               aria-label={composerTokenName(host.semantic)}
             >
               <span className="inline-chip-label">{host.semantic.label}</span>
+            </span>
+          ) : host.group ? (
+            <span
+              data-buzz-ui=""
+              className="inline-chip"
+              role="img"
+              aria-label={`Group @${host.group.handle}`}
+            >
+              <span className="inline-chip-label">@{host.group.handle}</span>
             </span>
           ) : host.pending ? (
             <InlineChip

@@ -665,6 +665,50 @@ describe("a group scan the list didn't wait for", () => {
     }
   });
 
+  it("stops counting an omitted group as the viewer's for mentions, but keeps one a failed scan held", async () => {
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+    const owner = createRelaySession({
+      ...wire.transport,
+      channelIdentity: true,
+      groups: true,
+      mentionableGroups: true,
+    });
+    const channels = owner.session.channels;
+    // What unread's `inMentionedGroup` reads: a `g` tag mentions the viewer
+    // only for a group they've joined.
+    const joined = () => !!channels.get?.(groupA)?.viewerMembership?.joined;
+    const answer = answerer(() => []);
+    try {
+      channels.ensureList();
+      await fullPass(wire, owner, [groupRoster(groupA)]);
+      expect(joined()).toBe(true);
+      expect(channels.viewerGroups?.()).toContain(groupA);
+      // A held refresh whose scan fails proves nothing: still theirs.
+      channels.refreshList?.();
+      const failing = await heldPass(wire);
+      await vi.waitFor(() => {
+        for (const request of wire.pending.splice(0)) answer(request);
+        expect(owner.session.live.snapshot().roster.state).toBe("verified");
+      });
+      failing.fail(new Error("Group scan failed"));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(joined()).toBe(true);
+      // The viewer missed their removal: a held refresh's successful scan
+      // omits the group, so a later post tagging only it mentions no one.
+      channels.refreshList?.();
+      const late = await heldPass(wire);
+      await vi.waitFor(() => {
+        for (const request of wire.pending.splice(0)) answer(request);
+        expect(owner.session.live.snapshot().roster.state).toBe("verified");
+      });
+      late.respond([]);
+      await vi.waitFor(() => expect(joined()).toBe(false));
+      expect(channels.viewerGroups?.()).not.toContain(groupA);
+    } finally {
+      owner.dispose();
+    }
+  });
+
   it("confirms a group a paged late scan omits before losing it", async () => {
     const { wire, owner, channels } = setup();
     try {
