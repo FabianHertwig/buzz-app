@@ -9,6 +9,7 @@ import {
   disposeStores,
   DM,
   hex,
+  holdWrites,
   memoryStorage,
   scriptedRelay,
   threadRow,
@@ -428,6 +429,48 @@ test.each(["markAllChannelsRead", "markChannelRead"] as const)(
     expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
       { channelId: CHANNEL },
       { channelId: CHANNEL, rootId: ROOT_A },
+    ]);
+  },
+);
+
+test.each(["pending", "applied without an echo"])(
+  "Mark all follows a muted message rewind (%s)",
+  async (state) => {
+    const post = message(peer, CHANNEL, "mention", 12, [["p", me.pubkey]]);
+    const muted = conversationRow(CHANNEL, {
+      unread: false,
+      muted: true,
+      preview: post.id,
+    });
+    // The later message we read through has been deleted.
+    const rows = [{ ...muted, read_through: { id: hex("7"), at: 1796742806 } }];
+    const h = await setup([post], rows, [], undefined, true, 1);
+    await h.loaded();
+    const request = h.relay.host.request;
+    const gate = state === "pending" ? holdWrites(h.relay) : undefined;
+    await h.unread.markUnreadLocal({
+      kind: "message",
+      channelId: CHANNEL,
+      messageId: post.id,
+    });
+    if (gate) {
+      await gate.arrived();
+      h.relay.host.request = request;
+    } else await h.store.whenFlushed();
+    await h.unread.markAllChannelsRead(new Set([CHANNEL]));
+    gate?.release();
+    await h.store.whenFlushed();
+    expect(h.sent.flat()).toEqual([
+      {
+        type: "mark_unread",
+        target: { channelId: CHANNEL },
+        messageId: post.id,
+      },
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: post.id,
+      },
     ]);
   },
 );

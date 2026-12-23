@@ -281,7 +281,13 @@ function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
     }
     case "mark_unread":
       // A muted row is never unread; the flag shows once it is unmuted.
-      return { ...row, unread: !row.muted };
+      // A message rewind can move the position back. Until the relay
+      // supplies the new time, the previous one cannot cover the preview.
+      return {
+        ...row,
+        unread: !row.muted,
+        readThroughAt: intent.messageId ? undefined : row.readThroughAt,
+      };
     case "set_state":
       return intent.state === "muted"
         ? { ...row, muted: true, unread: false }
