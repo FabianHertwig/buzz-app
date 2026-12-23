@@ -400,8 +400,6 @@ export function bindRelayActivity({
     interrupted() {
       routesSettled = false;
       interrupted = true;
-      clearTimeout(reconnectTimer);
-      reconnectTimer = undefined;
     },
     reconnect() {
       routesSettled = true;
