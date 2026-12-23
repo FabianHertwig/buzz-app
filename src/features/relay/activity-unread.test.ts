@@ -1367,3 +1367,89 @@ test("messages that tag you read together while the row lists unread are not res
   await vi.waitFor(() => expect(h.store.heldCount).toBe(0));
   expect(h.sent.slice(before)).toEqual([]);
 });
+
+test("empty relay conversations disallow Mark as unread until a message or read anchor exists", async () => {
+  const SOLO = "11111111-2222-3333-4444-555555555555";
+  const emptyChannel = {
+    ...conversationRow(CHANNEL, { unread: false }),
+    preview: null,
+    read_through: { id: null, at: 1796742805 },
+  };
+  const emptyDm = {
+    ...conversationRow(DM, { kind: "dm", unread: false }),
+    preview: null,
+    read_through: { id: null, at: 1796742805 },
+  };
+  const deletedAfterReadSolo = {
+    ...conversationRow(SOLO, { kind: "solo", unread: false }),
+    preview: null,
+    read_through: { id: hex("e"), at: 1796742805 },
+  };
+  const h = await setup([], [emptyChannel, emptyDm, deletedAfterReadSolo]);
+  await h.loaded();
+
+  // Empty channel and DM have neither preview nor read_through.id: disallow
+  // Mark as unread and reject direct calls so no unclearable mark reaches relay.
+  expect(
+    h.unread.snapshot({ kind: "channel", channelId: CHANNEL }).canMarkUnread,
+  ).toBe(false);
+  expect(
+    h.unread.snapshot({ kind: "channel", channelId: DM }).canMarkUnread,
+  ).toBe(false);
+  await expect(
+    h.unread.markUnreadLocal({ kind: "channel", channelId: CHANNEL }),
+  ).rejects.toThrow(/empty conversation/i);
+  expect(h.base.markUnreadLocal).not.toHaveBeenCalled();
+  expect(h.sent).toEqual([]);
+
+  // A chat whose messages were deleted after reading keeps readThrough and
+  // remains markable.
+  expect(
+    h.unread.snapshot({ kind: "channel", channelId: SOLO }).canMarkUnread,
+  ).toBeUndefined();
+  await h.unread.markUnreadLocal({ kind: "channel", channelId: SOLO });
+  await h.written(1);
+  expect(h.sent).toEqual([
+    [{ type: "mark_unread", target: { channelId: SOLO } }],
+  ]);
+
+  // Once a live message arrives in the empty channel, it becomes markable.
+  const first = message(me, CHANNEL, "hello", 1796742810);
+  h.store.observe({
+    channelId: CHANNEL,
+    id: first.id,
+    pubkey: me.pubkey,
+    createdAt: first.created_at,
+    broadcast: false,
+    agents: false,
+    own: true,
+    sentHere: true,
+  });
+  expect(
+    h.unread.snapshot({ kind: "channel", channelId: CHANNEL }).canMarkUnread,
+  ).toBeUndefined();
+  await h.unread.markUnreadLocal({ kind: "channel", channelId: CHANNEL });
+  await h.written(2);
+  expect(h.sent).toEqual([
+    [{ type: "mark_unread", target: { channelId: SOLO } }],
+    [{ type: "mark_unread", target: { channelId: CHANNEL } }],
+  ]);
+
+  // Shadow mode (`display: "local"`) keeps local NIP-RS marks working on an
+  // empty chat without forwarding an unclearable mark_unread to the relay.
+  const shadow = createActivityUnread({
+    base: h.base,
+    store: h.store,
+    viewer: me.pubkey,
+    event: () => undefined,
+    display: "local",
+    markChannelsReadThrough: async () => ({ stale: new Set() }),
+  });
+  const sentBefore = h.sent.length;
+  await shadow.markUnreadLocal({ kind: "channel", channelId: DM });
+  expect(h.base.markUnreadLocal).toHaveBeenCalledWith({
+    kind: "channel",
+    channelId: DM,
+  });
+  expect(h.sent.slice(sentBefore)).toEqual([]);
+});

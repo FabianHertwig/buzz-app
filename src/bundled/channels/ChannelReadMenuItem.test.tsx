@@ -139,3 +139,21 @@ it("updates an open menu from the domain snapshot, disables pending work and rel
   await waitFor(() => expect(h.listeners.get("other")?.size).toBe(0));
   view.unmount();
 });
+
+it("omits Mark as unread when the snapshot disallows it, keeps Mark as read, and updates live", async () => {
+  const h = setup();
+  h.set("room", { canMarkUnread: false });
+  render(h.menu());
+  await waitFor(() => expect(screen.getByRole("menu")).toBeVisible());
+  expect(screen.queryByRole("menuitem")).toBeNull();
+
+  // An already-unread row still offers Mark as read even with canMarkUnread: false.
+  act(() => h.set("room", { observedCount: 1, canMarkUnread: false }));
+  expect(screen.getByRole("menuitem", { name: "Mark as read" })).toBeVisible();
+
+  // Once a message makes the channel markable again, Mark as unread returns.
+  act(() => h.set("room", { observedCount: 0 }));
+  expect(
+    screen.getByRole("menuitem", { name: "Mark as unread" }),
+  ).toBeVisible();
+});

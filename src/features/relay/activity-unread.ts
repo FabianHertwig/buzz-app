@@ -122,6 +122,27 @@ export function indexRows(rows: ReadonlyMap<string, ActivityRow>): RowIndex {
   return index;
 }
 
+/** Whether a conversation row on the relay has a message that `mark_through`
+ * can later clear: either a live preview or an earlier read anchor. Without
+ * either, a `mark_unread` on the relay cannot be cleared until a message
+ * arrives. */
+const hasRelayAnchor = (row: ActivityRow) => !!row.preview || !!row.readThrough;
+
+/** Whether a channel target has no clearable message on the relay: its listed
+ * row has neither preview nor read anchor, or it is not listed yet and local
+ * evidence already observed it empty. */
+function emptyChannelOnRelay(
+  rows: RelayRows,
+  base: UnreadCapability,
+  target: ReadTarget,
+) {
+  if (target.kind !== "channel" || !rows.hasList()) return false;
+  const row = rows.row(target);
+  if (row) return !hasRelayAnchor(row);
+  const local = base.snapshot(target);
+  return local.coverage === "observed" && !local.latestMessage;
+}
+
 /** A channel's unread from its relay row, in its top-level fields and its
  * sidebar row alike, so every caller (the row, Mark as read or unread,
  * Escape, archived DMs) agrees. Message counts stay local; the relay decides
@@ -145,6 +166,7 @@ function channelSnapshot(
     observedCount: observed,
     attentionCount: attention,
     manual: kept ? base.manual : "none",
+    ...(hasRelayAnchor(row) ? {} : { canMarkUnread: false as const }),
     row: Object.freeze({
       observedCount: observed,
       attentionCount: attention,
@@ -624,6 +646,9 @@ function rowViews(
   const channelView = memo((snapshot: UnreadSnapshot, row: ActivityRow) =>
     channelSnapshot(snapshot, row),
   );
+  const emptyUnlistedView = memo((snapshot: UnreadSnapshot) =>
+    Object.freeze({ ...snapshot, canMarkUnread: false as const }),
+  );
   const threadView = memo((snapshot: UnreadSnapshot, row: ActivityRow) =>
     threadSnapshot(snapshot, row),
   );
@@ -665,7 +690,10 @@ function rowViews(
       if (!rows.loaded()) return snapshot;
       if (target.kind === "channel") {
         const row = rows.row(target);
-        return row ? channelView(target.channelId, snapshot, row) : snapshot;
+        if (row) return channelView(target.channelId, snapshot, row);
+        return snapshot.coverage === "observed" && !snapshot.latestMessage
+          ? emptyUnlistedView(target.channelId, snapshot)
+          : snapshot;
       }
       if (target.kind === "thread") {
         const row = rows.row(target);
@@ -1079,11 +1107,16 @@ function rowMarks(
       return added?.result ? [...result, added.result] : result;
     },
     async markUnreadLocal(target: ReadTarget) {
+      const emptyOnRelay = emptyChannelOnRelay(rows, base, target);
+      if (emptyOnRelay && display === "relay" && rows.loaded())
+        throw new Error("Can't mark an empty conversation as unread.");
       if (target.kind !== "message") touchScope(activityTarget(target));
       try {
         const result = await base.markUnreadLocal(target);
         // A message-level mark has no relay equivalent, so it stays here.
-        if (target.kind !== "message")
+        // In shadow mode (`display === "local"`), an empty chat still marks
+        // locally in NIP-RS without sending an unclearable relay mark.
+        if (target.kind !== "message" && !emptyOnRelay)
           send([{ type: "mark_unread", target: activityTarget(target) }]);
         return result;
       } catch (error) {
