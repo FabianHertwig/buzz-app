@@ -49,7 +49,7 @@ or a community's address. Later, use **Join a community** in the community
 picker, or open an invite link and choose **Accept invite in Buzz**. Coming from
 Buzz 0.X, Buzz also offers to import the communities you were in.
 
-**No invite?** Join the [Buzz community](https://buzz.communities.buzz.xyz/invite/v2.EeLHaUAe23P7qK0NuWnsdfnH-6L0wJLDnnzpFzrG7rQ),
+**No invite?** Join the [Buzz community](https://buzz.communities.buzz.xyz/invite/v2.Z7r3HbeD0W8W_wwzA8Y8wNCnLpUwoGnxATT40ZpY5vc),
 start your own with **Or create a community** (needs an account) or at
 [buzz.xyz](https://buzz.xyz), or
 [run your own relay](https://github.com/block/buzz#i-want-my-own-hosted-relay).
