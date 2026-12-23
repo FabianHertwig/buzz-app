@@ -4218,6 +4218,10 @@ function Composer({
     fromPill = false,
     suggested: readonly string[] = [],
     groups: readonly VerifiedGroupMention[] = [],
+    checkReferences?: (
+      references: readonly string[],
+      recipients: readonly string[],
+    ) => unknown,
   ) {
     const channel = await session.channelWrites.refreshMembership(channelId);
     // A suggestion that left the chat since it was shown is not added back.
@@ -4261,8 +4265,12 @@ function Composer({
     // joined in the meantime notifies too, so check the cap again here,
     // before anyone is added or the message queues.
     if (recipients.length > 32) throw new Error("Choose at most 32 recipients");
-    // The groups' members count too, before any agent joins for this send.
-    if (groups.length) checkRecipientLimit(recipients, groups);
+    // The groups' members count too, and so do the names the message only
+    // refers to, before any agent joins for this send.
+    if (groups.length) {
+      checkRecipientLimit(recipients, groups);
+      checkReferences?.(references, recipients);
+    }
     if (!recipients.length) {
       // An untagged send relies on a person being present; confirm it against
       // the fresh roster and agent inventory, not the rendered snapshot.
@@ -4859,6 +4867,7 @@ function Composer({
           fromPill,
           suggestedKeys,
           groups,
+          withQuiet,
         ));
       } else if (recipients.length || groups.length) {
         // A group chip alone still asks whether to add its missing people.

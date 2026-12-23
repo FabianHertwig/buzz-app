@@ -22070,6 +22070,54 @@ it("refuses more names than a message holds before adding a group's missing peop
   expect(g.h.messages.send).not.toHaveBeenCalled();
 });
 
+it("refuses more names than a message holds before an agent joins a Solo chat for a group draft", async () => {
+  const g = groupChips(async () => [designGroup([first.pubkey])]);
+  const list = {
+    status: "ready",
+    channels: [{ id: "channel", channelType: "solo", members: [] as string[] }],
+  };
+  const library = { status: "ready", definitions: [], identities: [first] };
+  const addAgents = vi.fn(async () => {});
+  g.h.retarget({
+    session: {
+      ...g.session,
+      channels: {
+        ...g.session.channels,
+        list: () => list,
+        subscribeList: () => () => {},
+      },
+      agentLibrary: {
+        snapshot: () => library,
+        subscribe: () => () => {},
+        refresh: async () => {},
+        retain: () => () => {},
+      },
+      channelWrites: {
+        addAgents,
+        refreshMembership: vi.fn(async () => list.channels[0]),
+      },
+    } as unknown as RelaySession,
+    soloConversation: true,
+  });
+  g.pick("Look @des");
+  g.h.input().focus();
+  for (let index = 0; index < 32; index++)
+    await g.choose("@Q", {
+      mention: {
+        pubkey: index.toString(16).padStart(64, "d"),
+        name: `Quiet${index}`,
+        quiet: true,
+      },
+    });
+  // The agent would join; the person outside the chat is a 33rd name.
+  await g.mention("Hon", first);
+  await g.mention("Oth", { pubkey: "7".repeat(64), name: "Otis" });
+  g.h.submit();
+  expect(await screen.findByText(QUIET_LIMIT)).toBeVisible();
+  expect(addAgents).not.toHaveBeenCalled();
+  expect(g.h.messages.send).not.toHaveBeenCalled();
+});
+
 it("says a quiet name may be notified through a group while the draft mentions one", async () => {
   const g = groupChips(async () => [designGroup([first.pubkey])]);
   g.h.input().focus();
