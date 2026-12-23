@@ -103,8 +103,179 @@ it("reads addressed history independently of the retained unread window, never a
     },
   ]);
   expect(h.query.mock.calls[0]?.[0]).toEqual([
-    { kinds: [40002, 9], "#p": [h.viewer.pubkey], limit: 50 },
+    { kinds: [40002, 9], "#p": [h.viewer.pubkey], limit: 500 },
   ]);
+});
+it("lists an older mention behind hundreds of newer replies that tag the viewer, with its edit", async () => {
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const old = addressed(h, "older mention", 20);
+  const edit = signed(h.alice, {
+    kind: 40003,
+    created_at: 21,
+    content: "older mention, edited",
+    tags: [
+      ["h", "room"],
+      ["e", old.id],
+    ],
+  });
+  const newer = Array.from({ length: 300 }, (_, i) =>
+    addressed(h, `reply ${i}`, 400 - i),
+  );
+  const targets: number[] = [];
+  h.query.mockImplementation(async ([filter]) => {
+    if (filter?.["#p"]) return [...newer, old].slice(0, filter.limit);
+    const ids = filter?.["#e"] ?? [];
+    targets.push(ids.length);
+    return filter?.kinds?.includes(40003) &&
+      ids.includes(old.id) &&
+      filter.until === undefined
+      ? [edit]
+      : [];
+  });
+  await h.session.inboxFeed.ensure();
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+  expect(rows(h)).toHaveLength(301);
+  expect(rows(h).at(-1)).toMatchObject({
+    messageId: old.id,
+    preview: "older mention, edited",
+    mentioned: true,
+  });
+  expect(Math.max(...targets)).toBeLessThanOrEqual(250);
+});
+it("shrinks an oversized mention page until it fits, and keeps that size", async () => {
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const mentions = Array.from({ length: 500 }, (_, i) =>
+    addressed(h, `${i} ${"x".repeat(20 * 1024)}`, 1000 - i),
+  );
+  const limits: (number | undefined)[] = [];
+  h.query.mockImplementation(async ([filter]) => {
+    if (!filter?.["#p"]) return [];
+    limits.push(filter.limit);
+    return mentions.slice(0, filter.limit);
+  });
+  await h.session.inboxFeed.ensure();
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+  expect(rows(h)).toHaveLength(250);
+  await h.session.inboxFeed.refresh();
+  expect(limits).toEqual([500, 250, 250]);
+});
+it("waits out slow mention and update reads instead of failing them", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const mention = addressed(h, "mention", 20);
+  const slow = (events: RelayEvent[]) =>
+    new Promise<RelayEvent[]>((resolve) =>
+      setTimeout(() => resolve(events), 20_000),
+    );
+  h.query.mockImplementation(([filter]) =>
+    slow(filter?.["#p"] ? [mention] : []),
+  );
+  const work = h.session.inboxFeed.ensure();
+  await vi.advanceTimersByTimeAsync(40_000);
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+  await work;
+});
+it.each([
+  ["many short edits", 4, 10],
+  ["one long edit each", 1, 20 * 1024],
+])("settles a full batch of mentions with %s", async (_, each, size) => {
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const mentions = Array.from({ length: 250 }, (_, i) =>
+    addressed(h, `mention ${i}`, 1000 - i),
+  );
+  const edits = mentions.flatMap((target, i) =>
+    Array.from({ length: each }, (_, n) =>
+      signed(h.alice, {
+        kind: 40003,
+        created_at: 9000 - i * each - n,
+        content: `edit ${n} ${"e".repeat(size)}`,
+        tags: [
+          ["h", "room"],
+          ["e", target.id],
+        ],
+      }),
+    ),
+  );
+  // The last mention's newest edit, so its preview falls back to the one before.
+  const last = edits.at(-each);
+  if (!last) throw Error("Missing fixture edit");
+  const deletion = signed(h.alice, {
+    kind: 5,
+    created_at: 9500,
+    content: "",
+    tags: [
+      ["h", "room"],
+      ["e", last.id],
+    ],
+  });
+  h.query.mockImplementation(async ([filter]) => {
+    if (filter?.["#p"]) return mentions;
+    const ids = new Set(filter?.["#e"]);
+    const { until = Number.POSITIVE_INFINITY, limit } = filter ?? {};
+    return [deletion, ...edits]
+      .filter(
+        (event) =>
+          filter?.kinds?.includes(event.kind) &&
+          event.created_at < until &&
+          event.tags.some(([name, id]) => name === "e" && id && ids.has(id)),
+      )
+      .slice(0, limit);
+  });
+  await h.session.inboxFeed.ensure();
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+  });
+  const previews = rows(h).map((item) => item.preview?.slice(0, 6));
+  expect(previews).toHaveLength(250);
+  expect(previews.filter((text) => text !== "edit 0")).toEqual([
+    each === 1 ? "mentio" : "edit 1",
+  ]);
+});
+it("keeps one mention's oversized edits from failing the other groups", async () => {
+  const h = setup();
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const mentions = Array.from({ length: 500 }, (_, i) =>
+    addressed(h, `mention ${i}`, 1000 - i),
+  );
+  const heavy = mentions[200];
+  if (!heavy) throw Error("Missing fixture mention");
+  // Four pages of long edits pass the update budget.
+  const edits = Array.from({ length: 45 }, (_, n) =>
+    signed(h.alice, {
+      kind: 40003,
+      created_at: 9000 - n,
+      content: "e".repeat(100 * 1024),
+      tags: [
+        ["h", "room"],
+        ["e", heavy.id],
+      ],
+    }),
+  );
+  h.query.mockImplementation(async ([filter]) => {
+    if (filter?.["#p"]) return mentions;
+    if (!filter?.["#e"]?.includes(heavy.id)) return [];
+    const { until = Number.POSITIVE_INFINITY } = filter;
+    return edits.filter((edit) => edit.created_at < until).slice(0, 12);
+  });
+  await h.session.inboxFeed.ensure();
+  const { status, incomplete } = h.session.inboxFeed.snapshot();
+  expect(status).toBe("error");
+  expect(incomplete).toContain(heavy.id);
+  expect(incomplete.length).toBeLessThanOrEqual(50);
 });
 it("reconciles live addressed updates and drops membership-revoked history before listeners", async () => {
   const h = setup();
@@ -632,7 +803,7 @@ it("settles a signed old addressed edit after 500 newer ordinary rows without op
   expect(filters.find((filter) => filter["#p"])).toEqual({
     kinds: [40002, 9],
     "#p": [h.viewer.pubkey],
-    limit: 50,
+    limit: 500,
   });
   expect(h.session.channels.window("room").rows).toEqual([]);
 });

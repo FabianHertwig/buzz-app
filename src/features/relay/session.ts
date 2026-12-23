@@ -62,6 +62,7 @@ import {
   workflowReference,
 } from "../workflows/protocol";
 import {
+  LARGE_READ_DEADLINE_MS,
   createRelayReader,
   type Priority,
   type ReadOptions,
@@ -2749,7 +2750,11 @@ export function createRelaySession(
     retainedEvent: unread.event,
     retainedEditIds: unread.retainedEditIds,
     addressedRead: (filter, signal, prepare, priority) => {
-      const settings: ReadOptions = { signal, ...(priority && { priority }) };
+      const settings: ReadOptions = {
+        signal,
+        deadlineMs: LARGE_READ_DEADLINE_MS,
+        ...(priority && { priority }),
+      };
       return finiteRead(
         [filter],
         settings,
