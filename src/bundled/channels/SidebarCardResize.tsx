@@ -187,6 +187,7 @@ export function SidebarCardResize({
   onSeeMore,
   away = false,
   windowable = false,
+  rowsNoun = "conversations",
   children,
 }: {
   label: string;
@@ -208,6 +209,8 @@ export function SidebarCardResize({
   away?: boolean;
   /** True for vertical row lists where offscreen clipped rows can be stubbed. */
   windowable?: boolean;
+  /** What the counts call the rows. */
+  rowsNoun?: string | undefined;
   children: ReactNode;
 }) {
   const list = useRef<HTMLDivElement>(null);
@@ -500,7 +503,7 @@ export function SidebarCardResize({
               <NavigationItem
                 key="see-all"
                 label="See all"
-                aria-label={`See all in ${label}, ${count} conversations`}
+                aria-label={`See all in ${label}, ${count} ${rowsNoun}`}
                 trailing={<CaretRightIcon size="1rem" aria-hidden="true" />}
                 {...focusRow}
                 onClick={(event) => {
@@ -535,7 +538,7 @@ export function SidebarCardResize({
             aria-valuemin={1}
             aria-valuemax={count}
             aria-valuenow={shown}
-            aria-valuetext={`${shown} of ${count} conversations`}
+            aria-valuetext={`${shown} of ${count} ${rowsNoun}`}
             // Rows past the edge keep the handle showing, so the card reads
             // as having more.
             data-more={shown < count ? "" : undefined}

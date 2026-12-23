@@ -522,6 +522,7 @@ function CardContents({
       headerNotice={notice}
       heightScope={entry.resizable ? sidebarScope : undefined}
       ordersRows={false}
+      rowsNoun="items"
     >
       {body}
     </DroppableSidebarSection>

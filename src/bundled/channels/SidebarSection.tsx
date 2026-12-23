@@ -98,6 +98,7 @@ export function SidebarSection({
   removalFocus,
   heightScope,
   ordersRows = true,
+  rowsNoun,
   iconView = false,
   unpadded = false,
   rename,
@@ -130,6 +131,8 @@ export function SidebarSection({
   heightScope?: string | undefined;
   /** False when the card's owner orders its rows, so no Unreads first. */
   ordersRows?: boolean;
+  /** What a resizable card's counts call its rows; "conversations" if omitted. */
+  rowsNoun?: string | undefined;
   /** Offer showing the card's rows as identity tiles instead of names. */
   iconView?: boolean;
   /** Let the card's body sit flush against the left, right and bottom edges. */
@@ -628,6 +631,7 @@ export function SidebarSection({
                   card={sectionKey}
                   label={title}
                   windowable={false}
+                  rowsNoun={rowsNoun}
                 >
                   {children}
                 </ResizableRows>
@@ -642,6 +646,7 @@ export function SidebarSection({
             card={sectionKey}
             label={title}
             windowable={sectionKey !== "solo"}
+            rowsNoun={rowsNoun}
           >
             {children}
           </ResizableRows>
@@ -677,12 +682,14 @@ function ResizableRows({
   card,
   label,
   windowable = false,
+  rowsNoun,
   children,
 }: {
   scope: string;
   card: string;
   label: string;
   windowable?: boolean;
+  rowsNoun?: string | undefined;
   children: ReactNode;
 }) {
   const [size, resize, toggle, tidy] = useSidebarCardSize(scope, card);
@@ -697,6 +704,7 @@ function ResizableRows({
       onSeeMore={subnav && ((opener) => subnav.show(card, opener))}
       away={subnav?.card === card}
       windowable={windowable}
+      rowsNoun={rowsNoun}
     >
       {children}
     </SidebarCardResize>
