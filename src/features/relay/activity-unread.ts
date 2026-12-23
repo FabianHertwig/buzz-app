@@ -632,8 +632,9 @@ type MessageMark = {
   /** The message the row was read through before the mark, unless the row was
    * already unread then: reading through it again reads nothing new. */
   readonly through: string | undefined;
-  /** Set once the relay gives this message as the row's `unreadFrom`. */
-  named?: boolean;
+  /** The row's read position, just before this message, while the relay gives
+   * the message as `unreadFrom`. */
+  namedAt?: number | undefined;
 };
 
 /** Messages marked unread. The visit that marked one never reads its scope on
@@ -669,6 +670,8 @@ class MessageMarks {
     const visits = [...this.visits].filter(([, id]) => id === scope.channelId);
     const row = this.rows.row(readTarget(scope));
     const [earlier] = this.unread(scope);
+    // Marks read since say nothing of who marks the row from now on.
+    if (!earlier) this.forget(scope);
     this.marks.set(this.key(scope, messageId), {
       messageId,
       scope,
@@ -694,13 +697,18 @@ class MessageMarks {
         intent: undefined,
         visits: new Set(),
         through: undefined,
-        named: true,
+        namedAt: row.readAt,
       });
     }
   }
 
   private saved({ scope, messageId }: MessageMark) {
     return !!this.base.attention(scope.channelId, messageId).marked;
+  }
+
+  private forget(target: ActivityTarget) {
+    for (const [key, { scope }] of this.marks)
+      if (scopeKeyOf(scope) === scopeKeyOf(target)) this.marks.delete(key);
   }
 
   /** The marks in `target` not read since. */
@@ -732,14 +740,13 @@ class MessageMarks {
       const scopes = new Map(
         cleared.map((mark) => [scopeKeyOf(mark.scope), mark]),
       );
-      const again = [...scopes].flatMap(
-        ([scopeKey, { scope, through }]): ReadIntent[] => {
+      const again = [...scopes.values()].flatMap(
+        ({ scope, through }): ReadIntent[] => {
           if (this.unread(scope).length) return [];
           const from = this.rows.row(readTarget(scope))?.unreadFrom;
           const ours = !from || this.marks.has(this.key(scope, from));
           // Kept until now, to know the row's `unreadFrom` as this device's.
-          for (const [key, mark] of this.marks)
-            if (scopeKeyOf(mark.scope) === scopeKey) this.marks.delete(key);
+          this.forget(scope);
           return through && ours
             ? [{ type: "mark_through", target: scope, messageId: through }]
             : [];
@@ -752,17 +759,22 @@ class MessageMarks {
 
   /** Clears each mark the relay shows was read, as on another device, in a list
    * read started after it took the mark: the row is read, or it no longer gives
-   * the message as `unreadFrom`, which only a read position that reached the
-   * message ends. Any other stays until it is read here. In shadow mode only its hold ends; what this device shows is
-   * not the relay's to change. */
+   * the message as `unreadFrom` and its position has not moved back, so it has
+   * reached the message. Any other stays until it is read here. In shadow mode
+   * only its hold ends; what this device shows is not the relay's to change. */
   settle() {
     for (const [key, mark] of this.marks) {
       const { messageId, scope, intent } = mark;
       const row = this.store.confirmedRow(scope);
       if (!row) continue;
-      if (row.unreadFrom) mark.named = row.unreadFrom === messageId;
+      if (row.unreadFrom)
+        mark.namedAt = row.unreadFrom === messageId ? row.readAt : undefined;
       if (!this.store.readSince(intent)) continue;
-      if (!readOnRelay(row) && !(mark.named && !row.unreadFrom)) continue;
+      const reached =
+        !row.unreadFrom &&
+        mark.namedAt !== undefined &&
+        (row.readAt ?? 0) >= mark.namedAt;
+      if (!readOnRelay(row) && !reached) continue;
       this.marks.delete(key);
       if (
         this.display === "relay" &&
