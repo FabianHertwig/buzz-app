@@ -2948,6 +2948,7 @@ export const test = base.extend({
     let server;
     // Each watched page's errors; additional pages join through app.watchPageErrors.
     const watchedPages = [];
+    let fixtureChecksPassed = false;
     try {
       server = await preview({
         ...compiledApp.config,
@@ -3761,6 +3762,7 @@ export const test = base.extend({
             !(expectedStartupFailure && error.includes(expectedStartupFailure)),
         ),
       ).toEqual([]);
+      fixtureChecksPassed = true;
     } finally {
       for (const timer of olderPageTimers) clearTimeout(timer);
       if (iconCongestion)
@@ -3770,6 +3772,7 @@ export const test = base.extend({
         .slice(1)
         .flatMap((watched) => watched.errors);
       const keepEvidence =
+        !fixtureChecksPassed ||
         testInfo.status !== testInfo.expectedStatus ||
         report.measurements.length > 0 ||
         process.env.BUZZ_BROWSER_EVIDENCE === "1";
