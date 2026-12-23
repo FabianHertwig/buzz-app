@@ -45,6 +45,7 @@ const nativeFixtureProjects = ["chromium", "webkit"].map((browserName) => ({
   use: { browserName, trace: ciFunctionalTrace },
   testMatch: nativeFixtureFiles,
   grepInvert: browserName === "webkit" ? webkitGrepInvert : chromiumGrepInvert,
+  dependencies: ["webkit-measurements"],
 }));
 
 export default defineConfig({

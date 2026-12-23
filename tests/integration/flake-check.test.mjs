@@ -440,15 +440,22 @@ test("measurement specs list no engine journeys, alone or beside functional spec
   const mixed = listBrowser([
     "tests/browser/scroll.spec.mjs",
     "tests/browser/voice-notes.spec.mjs",
+    "tests/browser/conversation.spec.mjs",
   ]);
   assert.deepEqual(mixed.get("tests/browser/scroll.spec.mjs"), []);
   const journeys = mixed.get("tests/browser/voice-notes.spec.mjs");
   assert.ok(journeys.length > 1, "functional spec must list its journeys");
+  assert.ok(journeys.every((spec) => !spec.native));
   assert.ok(
     journeys.some((spec) => spec.tags.includes("media-recorder")),
     "the listing keeps tagged journeys so they still own their line ranges",
   );
   assert.ok(repeatableLines(journeys).length < journeys.length);
+  const nativeJourneys = mixed.get("tests/browser/conversation.spec.mjs");
+  assert.ok(
+    nativeJourneys.length > 0 && nativeJourneys.every((spec) => spec.native),
+    "native-fixture specs must still list for flake check",
+  );
 });
 
 test("browser repetitions get one shard per ten journeys, at most sixteen", () => {

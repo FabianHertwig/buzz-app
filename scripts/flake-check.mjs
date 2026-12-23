@@ -252,7 +252,7 @@ function* reportSpecs(suites, groups) {
   }
 }
 
-// Specs per file as the CI engine project lists them. The engine projects
+// Specs per file as the CI engine projects list them. The engine projects
 // ignore measurement files, and Playwright reports a run selecting nothing as
 // an error, so a selection of only measurement files lists no specs.
 export function listBrowser(files) {
@@ -261,6 +261,8 @@ export function listBrowser(files) {
     "test:browser:ci",
     "--project",
     "chromium",
+    "--project",
+    "chromium-native-fixture",
     "--no-deps",
     "--list",
     "--reporter=json",
@@ -277,9 +279,14 @@ export function listBrowser(files) {
   const specs = new Map(files.map((file) => [file, []]));
   for (const { spec, title } of reportSpecs(empty ? [] : report.suites))
     if (spec.tests?.length)
-      specs
-        .get(`tests/browser/${spec.file}`)
-        ?.push({ line: spec.line, tags: spec.tags, title });
+      specs.get(`tests/browser/${spec.file}`)?.push({
+        line: spec.line,
+        tags: spec.tags,
+        title,
+        native: spec.tests.some(
+          ({ projectName }) => projectName === "chromium-native-fixture",
+        ),
+      });
   return specs;
 }
 
@@ -304,7 +311,9 @@ export function costTable({ playwright = [], vitest = [] }) {
   for (const report of playwright)
     for (const { spec, title } of reportSpecs(report.suites))
       for (const { projectName, results } of spec.tests ?? []) {
-        const engine = ENGINES.indexOf(projectName);
+        const engine = ENGINES.indexOf(
+          projectName.replace(/-native-fixture$/, ""),
+        );
         const passed = results.find(({ status }) => status === "passed");
         const file = `tests/browser/${spec.file}`;
         if (engine < 0 || !passed || classify(file) !== "browser") continue;
@@ -426,14 +435,17 @@ function writeCosts(runs) {
         id,
         `--dir=${dir}/${id}`,
         "--pattern=browser-journeys-*",
+        "--pattern=browser-native-*",
         "--pattern=vitest-timing-*",
       ]);
       if (result.status !== 0)
         throw new Error(`gh run download ${id}: ${result.stderr}`);
       for (const artifact of readdirSync(`${dir}/${id}`)) {
-        const [kind, report] = artifact.startsWith("browser-journeys-")
-          ? ["playwright", "ci-report.json"]
-          : ["vitest", "vitest.json"];
+        const [kind, report] =
+          artifact.startsWith("browser-journeys-") ||
+          artifact.startsWith("browser-native-")
+            ? ["playwright", "ci-report.json"]
+            : ["vitest", "vitest.json"];
         reports[kind].push(
           JSON.parse(
             readFileSync(`${dir}/${id}/${artifact}/${report}`, "utf8"),
@@ -1111,12 +1123,20 @@ async function select(budget, base = "HEAD^1", head = "HEAD") {
       ...totals,
     ].join("\n"),
   );
-  const outputs = Object.fromEntries(
-    Object.entries(merged).map(([runner, selections]) => [
-      runner,
-      [...selections.values()].flatMap(({ entries }) => entries),
-    ]),
+  const nativeFiles = new Set(
+    [...browserSpecs]
+      .filter(([, specs]) => specs.some(({ native }) => native))
+      .map(([file]) => file),
   );
+  const outputs = {
+    vitest: [...merged.vitest.values()].flatMap(({ entries }) => entries),
+    browser: [...merged.browser]
+      .filter(([file]) => !nativeFiles.has(file))
+      .flatMap(([, { entries }]) => entries),
+    browser_native: [...merged.browser]
+      .filter(([file]) => nativeFiles.has(file))
+      .flatMap(([, { entries }]) => entries),
+  };
   const shards = browserShards(outputs.browser.length);
   const text = [
     ...Object.entries(outputs).map(
