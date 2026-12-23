@@ -1179,12 +1179,13 @@ export class ActivityStore {
     else if (definite?.state === "read") unread &&= !!pageRow.unreadFrom;
     else if (definite?.state === "unread" && pageId !== definite.messageId)
       unread = true;
-    const { unreadFrom, readThrough, readAt } = marked ?? pageRow;
+    const { unreadFrom, readThrough, readAt, readPreview } = marked ?? pageRow;
     const merged = {
       ...pageRow,
       unreadFrom,
       readThrough,
       readAt,
+      readPreview,
       unread: unread && !pageRow.muted,
     };
     if (!preview) return merged;

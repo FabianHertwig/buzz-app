@@ -523,6 +523,7 @@ class ActivityIntents {
       row.muted &&
       row.preview &&
       row.readThrough !== row.preview.id &&
+      row.readPreview !== row.preview.id &&
       this.rows.hasMentions()
     )
       return true;

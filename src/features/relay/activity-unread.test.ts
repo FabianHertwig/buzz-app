@@ -409,6 +409,13 @@ test.each(["markAllChannelsRead", "markChannelRead"] as const)(
         state: "muted",
         preview: null,
       },
+      // Muted, with a newest reply from before your account: the relay names
+      // no message you read it through, however often it is marked.
+      {
+        ...threadRow(hex("5"), CHANNEL, { unread: false }),
+        state: "muted",
+        read_through: { id: null, at: unknown.at + 1 },
+      },
       // Muted, and already read through its newest reply.
       {
         ...threadRow(hex("3"), CHANNEL, { unread: false, preview: hex("b") }),

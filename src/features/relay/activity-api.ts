@@ -90,6 +90,9 @@ export type ActivityRow = Readonly<{
   readThrough?: string | undefined;
   /** Your read position: the relay arrival time, in whole seconds. */
   readAt?: number | undefined;
+  /** The preview, when the relay lists the row as read past it. Kept by id: a
+   * live message's `at` is this device's time, not comparable to `readAt`. */
+  readPreview?: string | undefined;
 }>;
 /** Unread rows of each kind over the whole list; `mention` stops at 99. */
 export type ActivityTotals = Readonly<{
@@ -214,6 +217,12 @@ export function parseActivityRow(raw: unknown): ActivityRow | undefined {
       : {}),
     ...(record(raw.read_through) && Number.isSafeInteger(raw.read_through.at)
       ? { readAt: raw.read_through.at as number }
+      : {}),
+    ...(preview &&
+    record(raw.read_through) &&
+    whole(raw.read_through.at) &&
+    raw.read_through.at > raw.at
+      ? { readPreview: preview.id }
       : {}),
   });
 }
