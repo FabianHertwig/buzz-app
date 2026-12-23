@@ -2146,6 +2146,8 @@ it("makes the channel list ready when the viewer's own lookup finishes late afte
     (h) => h.owner.session.channels.resolve?.([OPEN]) ?? Promise.resolve(),
   );
   expect(status).toBe("ready");
+});
+
 it("revokes a preview a reconnect's read omits while that pass's group scan is still held", async () => {
   const h = harness(false, { groups: true });
   const summary = () => h.owner.session.channels.get?.(OPEN);
@@ -2234,7 +2236,7 @@ it("reads again a joined channel's metadata a drop left unconfirmed while a grou
 });
 
 it("reads again an ordinary preview's confirmation a late group loss cancels", async () => {
-  const h = harness({ groups: true });
+  const h = harness(false, { groups: true });
   const GROUP = "99999999-9999-4999-8999-999999999999";
   const groupRoster = signed(relay, {
     kind: 39002,

@@ -2817,7 +2817,8 @@ export function createChannelStore(
        * and error (`error`, `loading`, ...). Live events and the viewer's
        * lookups clear it, as before. */
       agentLookup?: boolean;
-      /** An exact lookup's read: it never recovers a failed list. */
+      /** A label or group listing's lookup, or a late group scan's: it never
+       * recovers a failed list. The viewer's lookup of one channel does. */
       exact?: boolean;
     } = {},
   ) {
@@ -2949,7 +2950,7 @@ export function createChannelStore(
       const rosterAsOf = complete && !completeScope ? asOf : list.rosterAsOf;
       // An agent's apply never changes the list's status or error: only the
       // viewer's own discovery, live events and lookups do.
-      // An exact lookup never decides the list's status: one that lands after
+      // Nor does an `exact` apply decide the list's status: one that lands after
       // the list failed keeps its error and retry, and one that lands while a
       // retry is loading leaves it loading. The pass, or the roster, settles it.
       const failed =
@@ -4245,7 +4246,8 @@ export function createChannelStore(
    *   rediscovering the roster". A member addition to a joined channel is
    *   confirmed by `refreshRoster` below, not by widening this filter.
    * - Events apply through `applyDiscovery`, which commits the list as `ready`
-   *   (unless `exact`, which keeps an error or loading list as it is). Only
+   *   (unless `exact`, as for a label or group listing, or an agent's lookup,
+   *   which keep an error or loading list as it is). Only
    *   resolve into a list discovery has already made ready; on an idle,
    *   loading or error list this would publish a ready list holding just
    *   these channels and hide a failed initial discovery. See "creates a channel
@@ -4477,7 +4479,8 @@ export function createChannelStore(
         follow: "retry",
         // An agent's lookup leaves a list in error as it is.
         ...(agentRead ? { agentLookup: true } : {}),
-        exact: true,
+        // So does a listing's, which reads channels the pass may not hold.
+        ...(unnamed ? { exact: true } : {}),
       },
     );
     // Successful verified lookup may restore the same public version after
