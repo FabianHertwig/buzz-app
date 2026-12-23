@@ -1951,7 +1951,11 @@ test("flushHeld does not retry an older unknown mark_through superseded by a lat
 
   await store.send([
     through(CHANNEL, hex("a")),
-    { type: "mark_unread", target: { channelId: CHANNEL } },
+    {
+      type: "mark_unread",
+      target: { channelId: CHANNEL },
+      messageId: hex("a"),
+    },
   ]);
   // Opposite-direction writes on the same scope serialize: batch 1 sends mark_through first,
   // retries if unknown, and only sends mark_unread once mark_through settles.

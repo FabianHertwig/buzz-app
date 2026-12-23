@@ -691,14 +691,16 @@ function markable() {
   const reply = message(peer, CHANNEL, "reply", 12, [
     ["e", top.id, "", "reply"],
   ]);
+  const dm = message(peer, DM, "hello", 13);
+  const plain = message(peer, CHANNEL, "plain", 14);
   const h = setup(
     memoryStorage(
       {
         v: 2,
         marker: "100.5",
         rows: [
-          conversationRow(CHANNEL, { unread: false, preview: hex("a") }),
-          conversationRow(DM, { kind: "dm", unread: false, preview: hex("b") }),
+          conversationRow(CHANNEL, { unread: false, preview: plain.id }),
+          conversationRow(DM, { kind: "dm", unread: false, preview: dm.id }),
           threadRow(top.id, CHANNEL, { unread: false }),
         ],
         totals: totals(),
@@ -713,8 +715,6 @@ function markable() {
     roster(h.relayKey, DM, [h.viewer.pubkey], 10),
     metadata(h.relayKey, DM, "DM", 10, [["t", "dm"]]),
   ]);
-  const dm = message(peer, DM, "hello", 13);
-  const plain = message(peer, CHANNEL, "plain", 14);
   h.receive([top, reply, dm, plain]);
   const { unread } = h.session;
   const mark = (channelId: string, messageId: string) =>
@@ -722,30 +722,53 @@ function markable() {
   return { ...h, top, reply, dm, plain, unread, mark };
 }
 
-it("a message marked unread on this device stays unread in a channel the relay lists read, and sends nothing", async () => {
+it("Mark as read clears the relay's unread mark only once nothing in that row is unread here", async () => {
   const h = markable();
+  await h.unread.ensure();
+  const earlier = message(h.peer, CHANNEL, "earlier", 13);
+  h.receive([earlier]);
   await h.unread.reading(CHANNEL).catchUp(h.plain.id);
-  expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+  await h.mark(CHANNEL, earlier.id);
   await h.mark(CHANNEL, h.plain.id);
-  expect(h.snapshot().row).toMatchObject({ markedCount: 1 });
-  expect(rowUnread(h.snapshot(), false, false)).toBe(true);
-  // Read here, it goes quiet again.
+  const row = () =>
+    h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`);
+  await h.unread.markMessageRead(CHANNEL, earlier.id);
+  expect(row()?.unread).toBe(true);
   await h.unread.markMessageRead(CHANNEL, h.plain.id);
+  expect(row()?.unread).toBe(false);
   expect(rowUnread(h.snapshot(), false, false)).toBe(false);
-  expect(
-    h.relay
-      .writes()
-      .filter((r) => JSON.stringify(r.body).includes("mark_unread")),
-  ).toEqual([]);
+});
+
+it("a message marked unread here shows read once its row is read on another device", async () => {
+  vi.useFakeTimers();
+  const h = markable();
+  for (let i = 0; i < 2; i++) h.relay.write(applied(1));
+  await h.unread.ensure();
+  await h.unread.reading(CHANNEL).catchUp(h.plain.id);
+  await h.mark(CHANNEL, h.plain.id);
+  expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(true);
+  expect(rowUnread(h.snapshot(), false, false)).toBe(true);
+  // Our own write is answered before the other device's read arrives.
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.relay.writes()).toHaveLength(2);
+  h.relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, preview: h.plain.id })],
+    totals: totals(),
+    marker: "200.1",
+  });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(false);
+  expect(rowUnread(h.snapshot(), false, false)).toBe(false);
 });
 
 it("a DM message marked unread on this device stays in Activity and lights its row, though the relay lists the DM read", async () => {
   const h = markable();
+  await h.unread.ensure();
   await h.unread.reading(DM).catchUp(h.dm.id);
   expect(h.unread.inbox().items.filter(hasUnread)).toEqual([]);
   await h.mark(DM, h.dm.id);
   expect(h.unread.inbox().items.filter(hasUnread)).toMatchObject([
-    { channelId: DM, unreadCount: 1, manual: true },
+    { channelId: DM, unreadCount: 1 },
   ]);
   const snapshot = h.unread.snapshot({ kind: "channel", channelId: DM });
   expect(snapshot.row).toMatchObject({ observedCount: 1, attentionCount: 1 });
@@ -753,11 +776,6 @@ it("a DM message marked unread on this device stays in Activity and lights its r
   // Reading it here ends the mark.
   await h.unread.markMessageRead(DM, h.dm.id);
   expect(h.unread.inbox().items.filter(hasUnread)).toEqual([]);
-  expect(
-    h.relay
-      .writes()
-      .filter((r) => JSON.stringify(r.body).includes("mark_unread")),
-  ).toEqual([]);
 });
 
 it("a device-marked DM thread reply opens the reply even with a newer NIP-RS-unread top-level message", async () => {
@@ -767,6 +785,7 @@ it("a device-marked DM thread reply opens the reply even with a newer NIP-RS-unr
     ["e", dmRoot.id, "", "reply"],
   ]);
   h.receive([dmRoot, dmReply]);
+  await h.unread.markMessageRead(DM, h.dm.id);
   await h.unread.reading(DM).catchUp(dmReply.id);
   // A newer top-level message still unread only in NIP-RS; the relay lists the DM read.
   const dmNewer = message(h.peer, DM, "newer top-level", 18);
@@ -792,7 +811,6 @@ it("a device-marked DM thread reply opens the reply even with a newer NIP-RS-unr
   expect(mixed).toMatchObject({
     channelId: DM,
     unreadCount: 2,
-    manual: true,
     messageId: dmReply.id,
     rootId: dmRoot.id,
     preview: "newer top-level",
@@ -860,6 +878,7 @@ it("a device-marked DM preview reuses folded edits and image attachment labels, 
     ],
   });
   const imageMsg = message(h.peer, DM, "", 18, [
+    ["e", dmRoot.id, "", "reply"],
     ["imeta", "url https://example.org/photo.png", "m image/png"],
   ]);
   const reaction = signed(h.peer, {
@@ -943,6 +962,7 @@ const settle = (h: ReturnType<typeof markable>) =>
 
 it("a DM marked unread here, with no read and no relay refresh, reaches a subscribed Inbox", async () => {
   const h = markable();
+  await h.unread.ensure();
   // The relay lists the DM read, but NIP-RS still counts the message.
   await settle(h);
   expect(h.unread.inbox().items.filter(hasUnread)).toEqual([]);
@@ -956,10 +976,9 @@ it("a DM marked unread here, with no read and no relay refresh, reaches a subscr
   expect(listener).toHaveBeenCalled();
   expect(row).toHaveBeenCalled();
   expect(h.unread.inbox().items.filter(hasUnread)).toMatchObject([
-    { channelId: DM, unreadCount: 1, manual: true },
+    { channelId: DM, unreadCount: 1 },
   ]);
   expect(h.relay.reads()).toHaveLength(reads);
-  expect(h.relay.writes()).toEqual([]);
   // Read here, the subscribed Inbox hears that too.
   listener.mockClear();
   await h.unread.markMessageRead(DM, h.dm.id);

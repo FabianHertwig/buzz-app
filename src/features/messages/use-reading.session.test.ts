@@ -456,6 +456,48 @@ it("a thread marked unread after its tall reply is read stays so on the relay un
   );
 });
 
+it.each([{ place: "a channel" }, { place: "a thread" }])(
+  "a message marked unread in $place stays so on the relay for that visit, through a new message too",
+  async ({ place }) => {
+    const inThread = place === "a thread";
+    const h = await setup((post) => [post("root", 11)], { activity: true });
+    const [root] = h.events as [RelayEvent];
+    const tags = inThread ? [["e", root.id, "", "reply"]] : [];
+    const props = inThread ? { rootId: root.id } : {};
+    const first = h.arrive("first", 12, tags);
+    for (let i = 0; i < 4; i++) h.relay.write(applied(1));
+    h.show([[first, 400, 100]], true);
+    const visit = h.read(first, props);
+    await h.dwell();
+    await vi.waitFor(() => expect(h.sent()).toEqual(["mark_through"]));
+    await h.session.unread.markUnreadLocal(
+      { kind: "message", channelId: "room", messageId: first.id },
+      props.rootId,
+    );
+    const next = h.arrive("next", 13, tags);
+    visit.setLatest(next);
+    h.show(
+      [
+        [first, 300, 100],
+        [next, 400, 100],
+      ],
+      true,
+    );
+    await h.dwell();
+    // Read here, but the relay is not told.
+    expect(h.unread(next)).toBe(false);
+    expect(h.unread(first)).toBe(true);
+    expect(h.sent()).toEqual(["mark_through", "mark_unread"]);
+    visit.unmount();
+    h.read(next, props);
+    await h.dwell();
+    await vi.waitFor(() =>
+      expect(h.sent()).toEqual(["mark_through", "mark_unread", "mark_through"]),
+    );
+    expect(h.unread(first)).toBe(false);
+  },
+);
+
 it("a tall copied reply whose end showed too little of it is read once more of it does", async () => {
   const h = await setup((post) => {
     const root = post("root", 11);

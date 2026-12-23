@@ -1904,11 +1904,10 @@ async function heldUnreadAction(action: "read" | "unread") {
   if (action === "read")
     expect(mutation).toHaveBeenCalledExactlyOnceWith("room", row.id);
   else
-    expect(mutation).toHaveBeenCalledExactlyOnceWith({
-      kind: "message",
-      channelId: "room",
-      messageId: row.id,
-    });
+    expect(mutation).toHaveBeenCalledExactlyOnceWith(
+      { kind: "message", channelId: "room", messageId: row.id },
+      undefined,
+    );
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   return { result, mutation, mounted, surface, session };
 }

@@ -5,8 +5,9 @@
  * messages are unread) still comes from local evidence, since the relay's rows
  * carry no per-message read position. Every mark is saved locally as before
  * and also sent to the relay as an intent once the NIP-RS carryover has
- * settled (the store holds it until then), except Mark as unread on one
- * message, which stays on this device.
+ * settled (the store holds it until then). Mark as unread on one message is
+ * the relay's "unread from here": it and everything after it, in the channel
+ * or thread it was marked in, until that is read on any device.
  *
  * Opening a channel is not reading it: entering a channel sends no intent,
  * and a channel's row shows the relay's `unread`, never the local `seen:` cut.
@@ -132,14 +133,12 @@ function channelSnapshot(
   row: ActivityRow,
 ): UnreadSnapshot {
   const counted = relayCounts(base, row);
-  // A message marked unread on this device stays unread here, whatever the
-  // relay row says: the mark is device-only and sent nowhere.
-  const marks = base.marked ?? { count: 0, attention: 0 };
-  const observed = Math.max(counted.observed, marks.count);
-  const attention = Math.max(counted.attention, marks.attention);
   // The relay never lists a muted row as unread, so a mark on it is local
   // alone: keep it, or Mark as unread would do nothing.
   const kept = row.muted;
+  const marks = (kept && base.marked) || { count: 0, attention: 0 };
+  const observed = Math.max(counted.observed, marks.count);
+  const attention = Math.max(counted.attention, marks.attention);
   return Object.freeze({
     ...base,
     observedCount: observed,
@@ -149,7 +148,7 @@ function channelSnapshot(
       observedCount: observed,
       attentionCount: attention,
       threadCount: base.row?.threadCount ?? 0,
-      markedCount: base.row?.markedCount ?? 0,
+      markedCount: readOnRelay(row) ? 0 : (base.row?.markedCount ?? 0),
     }),
   });
 }
@@ -157,14 +156,16 @@ function channelSnapshot(
 /** A thread's row state from its relay row: `row` carries the relay's unread
  * decision for sidebar rows, badges and menus, while top-level `observedCount`
  * drops on a relay read without inventing local counts on a relay unread so
- * `ThreadPanel` never pages endlessly for replies absent from local evidence.
- * Device-local reply marks (`base.marked`) survive a relay read. */
+ * `ThreadPanel` never pages endlessly for replies absent from local evidence. */
 function threadSnapshot(
   base: UnreadSnapshot,
   row: ActivityRow,
 ): UnreadSnapshot {
   const counted = relayCounts(base, row);
-  const marks = base.marked ?? { count: 0, attention: 0 };
+  const marks = (!readOnRelay(row) && base.marked) || {
+    count: 0,
+    attention: 0,
+  };
   const observed = Math.max(counted.observed, marks.count);
   const attention = Math.max(counted.attention, marks.attention);
   const markedCount = Math.max(0, marks.count - marks.attention);
@@ -189,27 +190,17 @@ function threadSnapshot(
   });
 }
 
-/** A single message whose enclosing relay row is read drops its local counts
- * unless this device explicitly marked that message unread. Never promotes an
+/** A single message whose enclosing relay row is read. Never promotes an
  * unread message from a channel row, since the relay tracks rows rather than
  * individual messages. */
 function messageSnapshot(base: UnreadSnapshot): UnreadSnapshot {
-  if (base.manual === "local-only") return base;
   if (base.coverage === "unknown" && base.manual === "none") return base;
-  const marks = base.marked ?? { count: 0, attention: 0 };
-  const observed = marks.count;
-  const attention = marks.attention;
-  if (
-    base.observedCount === observed &&
-    base.attentionCount === attention &&
-    base.manual === "none"
-  ) {
+  if (!base.observedCount && !base.attentionCount && base.manual === "none")
     return base;
-  }
   return Object.freeze({
     ...base,
-    observedCount: observed,
-    attentionCount: attention,
+    observedCount: 0,
+    attentionCount: 0,
     manual: "none",
   });
 }
@@ -279,7 +270,7 @@ function relayRead(
       ? item
       : Object.freeze({ ...item, mention });
   const { moreUnread: _, ...rest } = item;
-  // Messages marked unread on this device stay unread: the mark is device-only.
+  // A message marked unread stays so until the row it was marked in is read.
   const marked = item.messages.filter(({ id }) => isMarked(item.channelId, id));
   if (marked.length) {
     const representative = marked[0] as (typeof marked)[number];
@@ -537,6 +528,84 @@ class ActivityIntents {
     return rootId ? { channelId, rootId } : { channelId };
   }
 
+  /** Where Mark as unread on a message applies: the thread it was marked in
+   * (`viewRoot`), otherwise the channel when its timeline shows the message,
+   * otherwise the message's thread. */
+  unreadScope(
+    channelId: string,
+    messageId: string,
+    viewRoot?: string,
+  ): ActivityTarget {
+    const found = this.event(messageId);
+    if (!found) return { channelId };
+    const root = threadReference(found)?.rootId;
+    if (viewRoot && viewRoot === (root ?? messageId))
+      return { channelId, rootId: viewRoot };
+    return !root || this.counts({ kind: "channel", channelId }, found)
+      ? { channelId }
+      : { channelId, rootId: root };
+  }
+
+  /** The listed rows a message can be marked unread in. */
+  rowsOf(channelId: string, messageId: string): ActivityRow[] {
+    const found = this.event(messageId);
+    if (!found) return [];
+    const root = threadReference(found)?.rootId;
+    const channel: ReadTarget = { kind: "channel", channelId };
+    const thread = this.rows.index().thread.get(root ?? messageId);
+    const conversation =
+      !root || this.counts(channel, found) ? this.rows.row(channel) : undefined;
+    return [conversation, thread].filter((row) => row !== undefined);
+  }
+
+  /** Messages the person marked read. `mark_read` leaves a row marked unread
+   * from one of them (or from another marked here) unread, so once nothing in
+   * that row is unread here, it is read through its preview. A row with
+   * messages this device has not loaded stays unread: only reaching its
+   * bottom reads those. */
+  messagesRead(
+    ids: readonly string[],
+    markedHere: (id: string, target?: ActivityTarget) => boolean,
+  ): ReadIntent[] {
+    const rows = new Set(
+      ids.flatMap((id) => {
+        const found = this.event(id);
+        const channelId = found && channelOf(found);
+        return channelId ? this.rowsOf(channelId, id) : [];
+      }),
+    );
+    const through = [...rows].flatMap((row): ReadIntent[] => {
+      const { unreadFrom, preview } = row;
+      if (!row.unread || !preview || !this.event(preview.id)) return [];
+      const target = rowTarget(row);
+      // The relay names no message when the mark moved no position.
+      const from =
+        !!unreadFrom && (ids.includes(unreadFrom) || markedHere(unreadFrom));
+      if (!from && !ids.some((id) => markedHere(id, activityTarget(target))))
+        return [];
+      const unread = this.base.messages?.(row.channelId, 500);
+      if (!unread?.items || unread.truncated || unread.incomplete) return [];
+      const left = unread.items.some(({ id }) => {
+        const found = this.event(id);
+        return (
+          !found ||
+          this.counts(target, found) ||
+          (row.kind === "thread" && id === row.id)
+        );
+      });
+      return left
+        ? []
+        : [
+            {
+              type: "mark_through",
+              target: activityTarget(target),
+              messageId: preview.id,
+            },
+          ];
+    });
+    return [...through, ...this.messages(ids)];
+  }
+
   /** Messages read on their own, each in its scope. */
   messages(
     ids: readonly string[],
@@ -596,11 +665,70 @@ class ActivityIntents {
     const found = this.event(messageId);
     return !!found && agentAudience(found);
   }
+}
 
-  through(target: ReadTarget, messageId: string): ReadIntent[] {
-    return target.kind === "message"
-      ? this.messages([target.messageId])
-      : [{ type: "mark_through", target: activityTarget(target), messageId }];
+/** Messages marked unread this session: the scope each was marked in, and the
+ * visits to its channel then open. The visit that marked one never reads that
+ * scope on the relay, so staying at the bottom, or a new message arriving,
+ * does not undo the mark on every device. */
+class MessageMarks {
+  private readonly visits = new Map<object, string>();
+  private readonly marks = new Map<
+    string,
+    { scope: ActivityTarget; visits: Set<object> }
+  >();
+  constructor(
+    private readonly base: UnreadCapability,
+    private readonly rows: RelayRows,
+    private readonly intents: ActivityIntents,
+  ) {}
+
+  visit(visit: object, channelId: string) {
+    this.visits.set(visit, channelId);
+  }
+
+  leave(visit: object) {
+    this.visits.delete(visit);
+    for (const { visits } of this.marks.values()) visits.delete(visit);
+  }
+
+  add(messageId: string, scope: ActivityTarget) {
+    const visits = [...this.visits].filter(([, id]) => id === scope.channelId);
+    this.marks.set(messageId, {
+      scope,
+      visits: new Set(visits.map(([visit]) => visit)),
+    });
+  }
+
+  /** Marked this session, in `target` when given. */
+  has = (messageId: string, target?: ActivityTarget) => {
+    const scope = this.marks.get(messageId)?.scope;
+    return !!scope && (!target || scopeKeyOf(scope) === scopeKeyOf(target));
+  };
+
+  saved(channelId: string, messageId: string) {
+    return !!this.base.attention(channelId, messageId).marked;
+  }
+
+  /** Whether `visit` must not read `target`: a message was marked unread in
+   * it during the visit and has not been marked read since. */
+  holds(target: ActivityTarget, visit: object) {
+    return [...this.marks].some(
+      ([id, { scope, visits }]) =>
+        visits.has(visit) &&
+        scopeKeyOf(scope) === scopeKeyOf(target) &&
+        this.saved(scope.channelId, id),
+    );
+  }
+
+  /** Whether the relay lists the row a message was marked in as read, as
+   * after a read on another device. After a restart that row is unknown, so
+   * every listed row showing the message must be read. */
+  ended(channelId: string, messageId: string) {
+    const scope = this.marks.get(messageId)?.scope;
+    if (scope) return readOnRelay(this.rows.row(readTarget(scope)));
+    const rows = this.intents.rowsOf(channelId, messageId);
+    return rows.length > 0 && rows.every(readOnRelay);
   }
 }
 
@@ -617,10 +745,11 @@ function rowViews(
   rows: RelayRows,
   store: ActivityStore,
   event: EventLookup,
+  marks: MessageMarks,
   projection?: MessageProjectionLookup,
 ) {
   const isMarked = (channelId: string, messageId: string) =>
-    !!base.attention(channelId, messageId).marked;
+    marks.saved(channelId, messageId) && !marks.ended(channelId, messageId);
   const channelView = memo((snapshot: UnreadSnapshot, row: ActivityRow) =>
     channelSnapshot(snapshot, row),
   );
@@ -645,7 +774,8 @@ function rowViews(
         items:
           activity.items?.filter(
             (item) =>
-              !readOnRelay(index.thread.get(item.rootId)) || !!item.marked,
+              !readOnRelay(index.thread.get(item.rootId)) ||
+              (!!item.marked && !marks.ended(item.channelId, item.rootId)),
           ) ?? activity.items,
       });
     },
@@ -680,9 +810,16 @@ function rowViews(
         ? readOnRelay(index.thread.get(replyRoot))
         : readOnRelay(index.conversation.get(target.channelId)) ||
           readOnRelay(index.thread.get(target.messageId));
-      return read
+      return read && !isMarked(target.channelId, target.messageId)
         ? messageView(`${target.channelId}/${target.messageId}`, snapshot)
         : snapshot;
+    },
+    attention(...args: Parameters<UnreadCapability["attention"]>) {
+      const attention = base.attention(...args);
+      if (!attention.marked || !rows.loaded() || !marks.ended(args[0], args[1]))
+        return attention;
+      const { marked: _, ...rest } = attention;
+      return Object.freeze({ ...rest, unread: false });
     },
     subscribe: (target: ReadTarget, listener: () => void) =>
       both(base.subscribe(target, listener), listener),
@@ -725,6 +862,7 @@ function relayReading(
   send: Send,
   tagsYou: (id: string) => boolean,
   connection: () => unknown,
+  marks: MessageMarks,
 ) {
   type Mark = Extract<ReadIntent, { type: "mark_read" | "mark_through" }>;
   // Retain the exact intent so a partial response only covers the mark it applied.
@@ -806,6 +944,8 @@ function relayReading(
     visit?: object,
   ): ReadingHandle => {
     const handle = base.reading(channelId, rootId, visit);
+    const stay = visit ?? handle;
+    marks.visit(stay, channelId);
     // Every message this lease was shown.
     const shown = new Set<string>();
     return Object.freeze({
@@ -813,7 +953,10 @@ function relayReading(
         for (const id of ids) shown.add(id);
         handle.view(ids, viewing);
       },
-      dispose: handle.dispose,
+      dispose() {
+        if (!visit) marks.leave(stay);
+        handle.dispose();
+      },
       // Only what the lease read goes to the relay: a dwell a newer Mark as
       // unread invalidated must not clear it on every device.
       async observe(messageIds: readonly string[]) {
@@ -824,8 +967,10 @@ function relayReading(
           { target: ActivityTarget; ids: string[] }
         >();
         for (const { target, messageId } of intents.messages(
-          read.filter(tagsYou),
+          // One this visit marked unread is shown, not read.
+          read.filter((id) => tagsYou(id) && !marks.saved(channelId, id)),
         )) {
+          if (marks.holds(target, stay)) continue;
           const scope = scopes.get(scopeKeyOf(target)) ?? { target, ids: [] };
           scope.ids.push(messageId);
           scopes.set(scopeKeyOf(target), scope);
@@ -844,6 +989,7 @@ function relayReading(
         const target: ReadTarget = root
           ? { kind: "thread", channelId, rootId: root }
           : { kind: "channel", channelId };
+        if (marks.holds(activityTarget(target), stay)) return true;
         send(
           unsent(
             "mark_through",
@@ -863,12 +1009,17 @@ function readMarks(
   base: UnreadCapability,
   intents: ActivityIntents,
   send: Send,
+  marks: MessageMarks,
 ) {
   const captured = base.markCapturedMessagesRead?.bind(base);
+  const through = (target: ReadTarget, messageId: string): ReadIntent[] =>
+    target.kind === "message"
+      ? intents.messagesRead([target.messageId], marks.has)
+      : [{ type: "mark_through", target: activityTarget(target), messageId }];
   return {
     async markThrough(target: ReadTarget, messageId: string) {
       const result = await base.markThrough(target, messageId);
-      send(intents.through(target, messageId));
+      send(through(target, messageId));
       return result;
     },
     async markReadThrough(
@@ -876,9 +1027,7 @@ function readMarks(
     ) {
       const results = await base.markReadThrough(steps);
       const done = steps.slice(0, results.length);
-      send(
-        done.flatMap((step) => intents.through(step.target, step.messageId)),
-      );
+      send(done.flatMap((step) => through(step.target, step.messageId)));
       return results;
     },
     prepareReadThrough(
@@ -887,7 +1036,7 @@ function readMarks(
       const runs = base.prepareReadThrough(steps);
       return steps.slice(0, runs.length).map((step, at) => async () => {
         const result = await (runs[at] as (typeof runs)[number])();
-        send(intents.through(step.target, step.messageId));
+        send(through(step.target, step.messageId));
         return result;
       });
     },
@@ -898,13 +1047,13 @@ function readMarks(
     },
     async markMessageRead(channelId: string, messageId: string) {
       const result = await base.markMessageRead(channelId, messageId);
-      send(intents.messages([messageId]));
+      send(intents.messagesRead([messageId], marks.has));
       return result;
     },
     ...(captured && {
       async markCapturedMessagesRead(messageIds: readonly string[]) {
         const result = await captured(messageIds);
-        send(intents.messages(messageIds));
+        send(intents.messagesRead(messageIds, marks.has));
         return result;
       },
     }),
@@ -946,6 +1095,7 @@ function rowMarks(
   intents: ActivityIntents,
   send: Send,
   markChannelsReadThrough: MarkChannelsReadThrough,
+  marks: MessageMarks,
 ) {
   const versions = new Map<string, number>();
   const touchScope = (target: ActivityTarget) => {
@@ -1078,13 +1228,22 @@ function rowMarks(
         })().catch(() => {});
       return added?.result ? [...result, added.result] : result;
     },
-    async markUnreadLocal(target: ReadTarget) {
-      if (target.kind !== "message") touchScope(activityTarget(target));
+    async markUnreadLocal(target: ReadTarget, viewRoot?: string) {
+      const { messageId } = target.kind === "message" ? target : {};
+      const scope = messageId
+        ? intents.unreadScope(target.channelId, messageId, viewRoot)
+        : activityTarget(target);
+      touchScope(scope);
+      if (messageId) marks.add(messageId, scope);
       try {
         const result = await base.markUnreadLocal(target);
-        // A message-level mark has no relay equivalent, so it stays here.
-        if (target.kind !== "message")
-          send([{ type: "mark_unread", target: activityTarget(target) }]);
+        send([
+          {
+            type: "mark_unread",
+            target: scope,
+            ...(messageId && { messageId }),
+          },
+        ]);
         return result;
       } catch (error) {
         if (
@@ -1131,6 +1290,7 @@ export function createActivityUnread({
   const send: Send = (sent, captured) => {
     if (sent.length) void store.send(sent, captured).catch(() => {});
   };
+  const marks = new MessageMarks(base, rows, intents);
   const tagsYou = (id: string) => {
     const found = event(id);
     return !!found && tagsViewer(found, viewer);
@@ -1138,7 +1298,7 @@ export function createActivityUnread({
   return Object.freeze<UnreadCapability>({
     ...base,
     ...(display === "relay"
-      ? rowViews(base, rows, store, event, projection)
+      ? rowViews(base, rows, store, event, marks, projection)
       : {}),
     reading: relayReading(
       store,
@@ -1148,8 +1308,17 @@ export function createActivityUnread({
       send,
       tagsYou,
       connection,
+      marks,
     ),
-    ...readMarks(base, intents, send),
+    present(channelId, rootId, visit) {
+      base.present(channelId, rootId, visit);
+      marks.visit(visit, channelId);
+    },
+    leave(visit) {
+      marks.leave(visit);
+      base.leave(visit);
+    },
+    ...readMarks(base, intents, send, marks),
     ...rowMarks(
       base,
       rows,
@@ -1159,6 +1328,7 @@ export function createActivityUnread({
       intents,
       send,
       markChannelsReadThrough,
+      marks,
     ),
   });
 }

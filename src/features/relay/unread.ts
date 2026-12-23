@@ -129,8 +129,8 @@ export type UnreadSnapshot = Readonly<{
   coverage: "unknown" | "observed";
   freshness: "unknown" | "observed" | "stale";
   manual: "none" | "local-only" | "remote";
-  /** Messages in this target that this device marked unread (device-only, never
-   * sent anywhere), and how many of them count as attention. Part of the
+  /** Messages in this target that this device marked unread (this saved mark
+   * is device-only), and how many of them count as attention. Part of the
    * snapshot's equality, so a mark alone notifies. Absent when none. */
   marked?: Readonly<{ count: number; attention: number }>;
   error?: string | undefined;
@@ -423,7 +423,13 @@ export interface UnreadCapability {
   markAllChannelsRead(
     channelIds?: ReadonlySet<string>,
   ): Promise<readonly ReadMutationResult[]>;
-  markUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
+  /** `viewRoot` names the thread a message was marked in. A thread's first
+   * message, or a reply also sent to the channel, can be marked from either
+   * place, and only that place becomes unread on other devices. */
+  markUnreadLocal(
+    target: ReadTarget,
+    viewRoot?: string,
+  ): Promise<ReadMutationResult>;
   clearUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
   readonly syncedManualUnread: false;
 }

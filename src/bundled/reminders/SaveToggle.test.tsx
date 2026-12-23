@@ -160,11 +160,10 @@ it("saves and marks unread, keeping a message saved already", async () => {
   );
   await waitFor(() => expect(close).toHaveBeenCalledOnce());
   expect(onSaved).toHaveBeenCalledExactlyOnceWith("r2");
-  expect(markUnreadLocal).toHaveBeenCalledExactlyOnceWith({
-    kind: "message",
-    channelId: "c",
-    messageId: "m",
-  });
+  expect(markUnreadLocal).toHaveBeenCalledExactlyOnceWith(
+    { kind: "message", channelId: "c", messageId: "m" },
+    undefined,
+  );
   cleanup();
   const cancel = vi.fn();
   render(

@@ -273,11 +273,17 @@ type HeldIntent = {
 /** The row an intent leaves until the relay answers. */
 function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
   switch (intent.type) {
-    case "mark_through":
-      return { ...row, unread: false };
+    case "mark_through": {
+      const { unreadFrom: _, ...rest } = row;
+      return { ...rest, unread: false };
+    }
     case "mark_unread":
       // A muted row is never unread; the flag shows once it is unmuted.
-      return { ...row, unread: !row.muted };
+      return {
+        ...row,
+        unread: !row.muted,
+        ...(intent.messageId ? { unreadFrom: intent.messageId } : {}),
+      };
     case "set_state":
       return intent.state === "muted"
         ? { ...row, muted: true, unread: false }

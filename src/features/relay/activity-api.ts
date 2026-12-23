@@ -83,6 +83,8 @@ export type ActivityRow = Readonly<{
   preview: Readonly<{ id: string; pubkey: string; createdAt: number }> | null;
   unread: boolean;
   muted: boolean;
+  /** The message the row was marked unread from, until it is next read. */
+  unreadFrom?: string;
 }>;
 /** Unread rows of each kind over the whole list; `mention` stops at 99. */
 export type ActivityTotals = Readonly<{
@@ -196,7 +198,13 @@ export function parseActivityRow(raw: unknown): ActivityRow | undefined {
   const preview = parsePreview(raw.preview);
   if (!identity || !status) return;
   if (preview === undefined) return;
-  return Object.freeze({ ...identity, at: raw.at, preview, ...status });
+  return Object.freeze({
+    ...identity,
+    at: raw.at,
+    preview,
+    ...status,
+    ...(matches(raw.unread_from, HEX) ? { unreadFrom: raw.unread_from } : {}),
+  });
 }
 
 /** A row back in its wire shape, so a list kept across restarts is parsed
@@ -215,6 +223,7 @@ export function activityRowWire(row: ActivityRow) {
     },
     unread: row.unread,
     state: row.muted ? "muted" : "default",
+    ...(row.unreadFrom ? { unread_from: row.unreadFrom } : {}),
   };
 }
 
