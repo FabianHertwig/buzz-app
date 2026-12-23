@@ -1370,6 +1370,8 @@ test("messages that tag you read together while the row lists unread are not res
 
 test("empty relay conversations disallow Mark as unread until a message or read anchor exists", async () => {
   const SOLO = "11111111-2222-3333-4444-555555555555";
+  const AGENTS_ONLY = "22222222-3333-4444-5555-666666666666";
+  const agentMsgId = hex("9");
   const emptyChannel = {
     ...conversationRow(CHANNEL, { unread: false }),
     preview: null,
@@ -1385,11 +1387,37 @@ test("empty relay conversations disallow Mark as unread until a message or read 
     preview: null,
     read_through: { id: hex("e"), at: 1796742805 },
   };
-  const h = await setup([], [emptyChannel, emptyDm, deletedAfterReadSolo]);
+  const agentsOnlyChannel = {
+    ...conversationRow(AGENTS_ONLY, { unread: false }),
+    preview: null,
+    read_through: { id: null, at: 1796742805 },
+  };
+  const h = await setup(
+    [],
+    [emptyChannel, emptyDm, deletedAfterReadSolo, agentsOnlyChannel],
+  );
+  const baseSnapshot = h.base.snapshot;
+  const localSnapshots = new Map<string, ReturnType<typeof baseSnapshot>>();
+  vi.spyOn(h.base, "snapshot").mockImplementation((target) => {
+    const key = `${target.kind}:${target.channelId}`;
+    const cached = localSnapshots.get(key);
+    if (cached) return cached;
+    const { latestMessage: _, ...withoutLatest } = baseSnapshot(target);
+    const snap =
+      target.kind === "channel" && target.channelId === AGENTS_ONLY
+        ? {
+            ...withoutLatest,
+            latestMessage: { id: agentMsgId, createdAt: 1796742805 },
+          }
+        : withoutLatest;
+    localSnapshots.set(key, snap);
+    return snap;
+  });
   await h.loaded();
 
-  // Empty channel and DM have neither preview nor read_through.id: disallow
-  // Mark as unread and reject direct calls so no unclearable mark reaches relay.
+  // Empty channel and DM have no preview, read_through.id, or local message:
+  // disallow Mark as unread and reject direct calls so no unclearable mark
+  // reaches the relay.
   expect(
     h.unread.snapshot({ kind: "channel", channelId: CHANNEL }).canMarkUnread,
   ).toBe(false);
@@ -1403,7 +1431,7 @@ test("empty relay conversations disallow Mark as unread until a message or read 
   expect(h.sent).toEqual([]);
 
   // A chat whose messages were deleted after reading keeps readThrough and
-  // remains markable.
+  // remains markable even with no local message.
   expect(
     h.unread.snapshot({ kind: "channel", channelId: SOLO }).canMarkUnread,
   ).toBeUndefined();
@@ -1411,6 +1439,26 @@ test("empty relay conversations disallow Mark as unread until a message or read 
   await h.written(1);
   expect(h.sent).toEqual([
     [{ type: "mark_unread", target: { channelId: SOLO } }],
+  ]);
+
+  // A chat with only agents-only messages has preview: null on the relay, but
+  // a loaded local message still lets mark_through clear it, so it stays markable.
+  expect(
+    h.unread.snapshot({ kind: "channel", channelId: AGENTS_ONLY })
+      .canMarkUnread,
+  ).toBeUndefined();
+  await h.unread.markUnreadLocal({ kind: "channel", channelId: AGENTS_ONLY });
+  await h.unread.markChannelRead(AGENTS_ONLY);
+  await h.written(3);
+  expect(h.sent.slice(1)).toEqual([
+    [{ type: "mark_unread", target: { channelId: AGENTS_ONLY } }],
+    [
+      {
+        type: "mark_through",
+        target: { channelId: AGENTS_ONLY },
+        messageId: agentMsgId,
+      },
+    ],
   ]);
 
   // Once a live message arrives in the empty channel, it becomes markable.
@@ -1429,10 +1477,9 @@ test("empty relay conversations disallow Mark as unread until a message or read 
     h.unread.snapshot({ kind: "channel", channelId: CHANNEL }).canMarkUnread,
   ).toBeUndefined();
   await h.unread.markUnreadLocal({ kind: "channel", channelId: CHANNEL });
-  await h.written(2);
-  expect(h.sent).toEqual([
-    [{ type: "mark_unread", target: { channelId: SOLO } }],
-    [{ type: "mark_unread", target: { channelId: CHANNEL } }],
+  await h.written(4);
+  expect(h.sent[3]).toEqual([
+    { type: "mark_unread", target: { channelId: CHANNEL } },
   ]);
 
   // Shadow mode (`display: "local"`) keeps local NIP-RS marks working on an

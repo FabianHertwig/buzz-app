@@ -134,8 +134,8 @@ export type UnreadSnapshot = Readonly<{
    * snapshot's equality, so a mark alone notifies. Absent when none. */
   marked?: Readonly<{ count: number; attention: number }>;
   /** Channel targets: `false` when the relay lists the channel with no
-   * clearable anchor (no preview and nothing read in it), so marking it unread
-   * cannot be cleared until a message arrives. */
+   * clearable anchor (no preview, read anchor, or local message), so marking
+   * it unread cannot be cleared until a message arrives. */
   canMarkUnread?: false;
   error?: string | undefined;
   /** Channel targets with observed evidence: what the channel's sidebar row
@@ -2174,7 +2174,6 @@ export function createUnread({
     a.manual === b.manual &&
     a.marked?.count === b.marked?.count &&
     a.marked?.attention === b.marked?.attention &&
-    a.canMarkUnread === b.canMarkUnread &&
     a.error === b.error;
   // Folds read profiles only through agent owners. Keep the answers they got:
   // a profile change that leaves them all alone cannot change a projection.
