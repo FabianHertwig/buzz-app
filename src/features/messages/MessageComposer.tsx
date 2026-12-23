@@ -1685,6 +1685,11 @@ function Composer({
   });
   const notice = useComposerToast({ presented: active && !submission });
   const keepAgents = useKeepAgentsPreference();
+  const currentAgentKeys = () =>
+    knownAgentPubkeys(
+      session.profiles.snapshot(),
+      session.agentChoices.snapshot(),
+    );
   // Clears that kept agents: each lets the card that explains it ask for its
   // turn.
   const [keptClears, setKeptClears] = useState(0);
@@ -4157,8 +4162,16 @@ function Composer({
         // Never add the old picks alongside a suggestion we couldn't remove.
         return !input.current?.replaceRecipients([]);
       }
-      if (!wasPrefill || !untouchedDraft(current) || attachments.items.length)
-        return false;
+      if (!wasPrefill) return false;
+      // Typing settles a suggestion. Never add an older suggestion to a
+      // message already addressed to an agent.
+      if (current.recipients.length) {
+        const agents = currentAgentKeys();
+        return current.recipients.some(
+          (person) => person.agent || agents.has(person.pubkey),
+        );
+      }
+      if (!untouchedDraft(current) || attachments.items.length) return false;
       // Release the manual clear before the seed effects read storage.
       // Let the current default or remembered message fill the empty editor
       // again, even if it was already applied before the clear.
@@ -6235,11 +6248,7 @@ function Composer({
                 keepsAgent={
                   !keepAgents || editing.target || replacing
                     ? undefined
-                    : (pubkey) =>
-                        knownAgentPubkeys(
-                          session.profiles.snapshot(),
-                          session.agentChoices.snapshot(),
-                        ).has(pubkey)
+                    : (pubkey) => currentAgentKeys().has(pubkey)
                 }
                 onDraftChange={(next, keptAgents) => {
                   // Remounting the editor can replay our own prefill as a change.

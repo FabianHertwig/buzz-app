@@ -25933,7 +25933,7 @@ describe("the card about clearing keeping agents", () => {
     expect(h.input().value).toMatch(/next!$/);
   });
 
-  it.each(["automatic", "picked"] as const)(
+  it.each(["automatic", "automatic then typed", "picked"] as const)(
     "Undo after a newer reply keeps only the right recipient (%s)",
     async (source) => {
       const picked = source === "picked";
@@ -25953,6 +25953,8 @@ describe("the card about clearing keeping agents", () => {
       if (picked) h.retarget({ shown: false });
       h.retarget({ shown: true, threadSeed: bea });
       expect(h.input()).toHaveValue("@Bea ");
+      const typed = source === "automatic then typed";
+      if (typed) act(() => h.commands().insertText("hi"));
       await undo();
       expect(h.commands().recipients?.map((person) => person.pubkey)).toEqual([
         picked ? first.pubkey : second.pubkey,
@@ -25967,6 +25969,7 @@ describe("the card about clearing keeping agents", () => {
         expect(saved?.recipients).toMatchObject([
           { pubkey: first.pubkey, explicit: true },
         ]);
+      else if (typed) expect(saved?.text).toBe("@Bea hi");
       else expect(saved).toEqual(emptied);
     },
   );
