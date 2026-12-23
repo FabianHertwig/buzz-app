@@ -706,3 +706,179 @@ it("matches a rebuild when another owner unfollows an automatic follow", async (
   await h.rebuilt.capability.follow("room", root.id, false);
   expect(rows()).toBe(0);
 });
+
+it("keeps Inbox deferral and unaffected channels intact during steady-state 4096-event eviction", async () => {
+  vi.useFakeTimers();
+  const h = await setup();
+  const sideMessage = event(peer, "side", BASE + 1, mention);
+  h.accept(sideMessage);
+
+  const initialInbox = h.same();
+  const initialSideItem = initialInbox.items.find(
+    (item) => item.channelId === "side",
+  );
+  expect(initialSideItem).toBeDefined();
+
+  let inboxNotifications = 0;
+  const stopInbox = h.incremental.capability.subscribeInbox(() => {
+    inboxNotifications++;
+  });
+
+  const filler: RelayEvent[] = [];
+  for (let index = 0; index < 4095; index++) {
+    filler.push(event(peer, "room", BASE + 10 + index));
+  }
+  h.accept(...filler);
+  h.incremental.capability.inbox();
+  inboxNotifications = 0;
+
+  const evictionTrigger = event(peer, "room", BASE + 5000, mention);
+  h.accept(evictionTrigger);
+  expect(inboxNotifications).toBe(0);
+
+  vi.advanceTimersByTime(250);
+  expect(inboxNotifications).toBe(1);
+
+  const afterEviction = h.same();
+  const afterSideItem = afterEviction.items.find(
+    (item) => item.channelId === "side",
+  );
+  expect(afterSideItem).toBe(initialSideItem);
+  stopInbox();
+});
+
+it("preserves unaffected channels when another channel receives an edit or deletion", async () => {
+  const h = await setup();
+  const roomMessage = event(peer, "room", BASE + 1, mention);
+  const sideMessage = event(peer, "side", BASE + 2, mention);
+  h.accept(roomMessage, sideMessage);
+
+  const before = h.same();
+  const sideBefore = before.items.find((item) => item.channelId === "side");
+  expect(sideBefore).toBeDefined();
+
+  const edited = event(
+    peer,
+    "room",
+    BASE + 3,
+    [["e", roomMessage.id], ...mention],
+    40003,
+  );
+  h.accept(edited);
+  const afterEdit = h.same();
+  expect(afterEdit.items.find((item) => item.channelId === "side")).toBe(
+    sideBefore,
+  );
+
+  const removed = event(peer, "room", BASE + 4, [["e", roomMessage.id]], 5);
+  h.accept(removed);
+  const afterDelete = h.same();
+  expect(afterDelete.items.find((item) => item.channelId === "side")).toBe(
+    sideBefore,
+  );
+  expect(
+    afterDelete.items.find((item) => item.channelId === "room"),
+  ).toBeUndefined();
+});
+
+it("applies an owner's edit to an agent message once the agent's profile loads", async () => {
+  const loadedOwners = new Map<string, string>();
+  const profileListeners = new Set<() => void>();
+  const channels: ChannelQueries = {
+    list: () => ({ status: "ready" as const, channels: initial }),
+    subscribeList: () => () => {},
+    window() {
+      throw new Error("Unread must not inspect windows");
+    },
+    subscribeWindow() {
+      throw new Error("Unread must not subscribe to windows");
+    },
+    ensureList() {},
+    ensure() {},
+    loadOlder() {},
+  };
+  const reads = createReadState({
+    floor: () => 0,
+    viewer,
+    reader: { read: async () => [] },
+    host: undefined,
+    storage: {
+      capture: async () => undefined,
+      update: async (change) => readJournal(change(undefined), viewer),
+      close() {},
+    },
+  });
+  await reads.ready;
+  const unread = createUnread({
+    channels,
+    reads,
+    reader: { read: async () => [] },
+    viewer,
+    profiles: {
+      snapshot: () => new Map(),
+      subscribe(listener) {
+        profileListeners.add(listener);
+        return () => profileListeners.delete(listener);
+      },
+      ensure: async (pubkeys) => {
+        if (pubkeys.includes(other)) loadedOwners.set(other, peer);
+        for (const listener of profileListeners) listener();
+      },
+      owner: (pubkey) => loadedOwners.get(pubkey),
+    },
+  });
+  owners.push(unread);
+
+  const root = event(viewer, "room", BASE);
+  const original = replyTo(other, "room", BASE + 1, root, mention);
+  unread.accept([root, original]);
+  const preview = () => unread.capability.activity("room").items?.[0]?.preview;
+  expect(preview()).toBe(original.content);
+
+  const editByOwner = {
+    ...event(peer, "room", BASE + 2, [["e", original.id]], 40003),
+    content: "edited by owner",
+  };
+  unread.accept([editByOwner]);
+  await vi.waitFor(() => expect(preview()).toBe("edited by owner"));
+});
+
+it("invalidates cached Inbox channels when lookup or witness cap eviction drops another channel's lookup", async () => {
+  const h = await setup();
+  const sideRoot = event(viewer, "side", BASE + 1);
+  h.stored.set(sideRoot.id, sideRoot);
+  const sideReply = replyTo(peer, "side", BASE + 2, sideRoot);
+  h.accept(sideReply);
+
+  const flushLookups = async () => {
+    for (let step = 0; step < 300; step++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  };
+
+  h.incremental.capability.inbox();
+  h.rebuilt.capability.inbox();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  const before = h.same();
+  expect(before.items.some((item) => item.channelId === "side")).toBe(true);
+
+  const batch: RelayEvent[] = [];
+  for (let index = 0; index < 4096; index++) {
+    const roomRoot = event(peer, "room", BASE + 100 + index);
+    h.stored.set(roomRoot.id, roomRoot);
+    batch.push(replyTo(peer, "room", BASE + 5000 + index, roomRoot));
+  }
+  for (let offset = 0; offset < batch.length; offset += 256) {
+    h.accept(...batch.slice(offset, offset + 256));
+    h.incremental.capability.inbox();
+    h.rebuilt.capability.inbox();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  await flushLookups();
+
+  const after = h.same();
+  expect(after.items.some((item) => item.channelId === "side")).toBe(false);
+});

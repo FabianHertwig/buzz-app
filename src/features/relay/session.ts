@@ -531,8 +531,11 @@ export function createRelaySession(
   const requestedAdditions = new Set<string>();
   const refreshers = new Set<() => Promise<void>>();
   const views = new Map<() => void, (clear?: boolean) => void>();
+  const acceptedResets = new Set<(clear?: boolean) => void>();
   const observedRechecks = new Set<() => void>();
   const threads = new Set<ReturnType<typeof createThreadView>>();
+  let recentDeletions = 0;
+  let threadRemovals = 0;
   // Closing the last view cannot make a replica safe. Track only IDs whose
   // discovery raced a deletion. On overflow, undefined means every ordinary
   // open needs a writer check until cache clear or session end.
@@ -672,8 +675,11 @@ export function createRelaySession(
   let retainedChannelEvent: (id: string) => RelayEvent | undefined = () =>
     undefined;
   let retainedChannelRevision: () => number = () => 0;
+  let retainedChannelRemovals: () => number = () => 0;
   let ownMessages: ReturnType<typeof createOwnMessages> | undefined;
+  let ownMessagesChanges = 0;
   let unreadRevision: () => number = () => 0;
+  let unreadRemovals: () => number = () => 0;
   let localWritesSeen: readonly OutgoingEvent[] | undefined;
   let localWritesCount = 0;
   const localWritesRevision = () => {
@@ -692,6 +698,12 @@ export function createRelaySession(
     ]
       .map((thread) => thread.revision())
       .join(".")}`;
+  const targetRemovals = () =>
+    `${recent.evictions}:${recentDeletions}:${retainedChannelRemovals()}:${unreadRemovals()}:${threadRemovals}:${ownMessagesChanges}:${[
+      ...threads,
+    ]
+      .map((thread) => thread.revision())
+      .join(".")}:${localWritesRevision()}:${accessVersion() ?? 0}`;
   function retainedThreadEvent(id: string) {
     for (const thread of threads) {
       if (!canAccess(thread.channelId)) continue;
@@ -903,6 +915,7 @@ export function createRelaySession(
       .entries()
       .flatMap(([id, { event }]) => (!visible(event) ? [id] : []));
     for (const id of revoked) recent.delete(id);
+    if (revoked.length) recentDeletions++;
     localEpoch++;
   }
   function revokeAccess(commit: () => void, ids?: readonly string[]) {
@@ -957,6 +970,7 @@ export function createRelaySession(
       unread.purge();
       localEpoch++;
       inboxFeed.purge();
+      for (const reset of [...acceptedResets]) reset(false);
     });
   }
   function abandonAccess(commit: () => void) {
@@ -1911,6 +1925,7 @@ export function createRelaySession(
   );
   retainedChannelEvent = channels.retainedEvent;
   retainedChannelRevision = channels.retainedRevision;
+  retainedChannelRemovals = channels.retainedRemovals;
   retainedChannelEvents = channels.retainedEvents;
   const repositories = repoDestinations(async (filters, signal) => {
     const bound = AbortSignal.any([signal, lifetime.signal]);
@@ -2075,6 +2090,7 @@ export function createRelaySession(
       notify,
       changed: () => {
         localEpoch++;
+        ownMessagesChanges++;
       },
     });
   if (ownMessages) observations.add(ownMessages.receive);
@@ -2460,6 +2476,7 @@ export function createRelaySession(
       ),
     );
   unreadRevision = unread.eventsRevision;
+  unreadRemovals = unread.eventsRemovals;
   // The relay's read state, when this build enables it (`activityV1Mode`) and
   // the relay serves `/buzz/v1`. Marks stay held until the NIP-RS carryover
   // settles. Otherwise unchanged.
@@ -5225,6 +5242,7 @@ export function createRelaySession(
         unsubscribeOwner();
         observations.delete(receive);
         threads.delete(thread);
+        threadRemovals++;
         const open = (threadChannels.get(channelId) ?? 1) - 1;
         if (open) threadChannels.set(channelId, open);
         else threadChannels.delete(channelId);
@@ -5504,10 +5522,28 @@ export function createRelaySession(
             : [];
         }),
       );
-      remote = remote.filter(visibility(remote));
+      let externalTargets = new Set<string>();
+      const filterRemote = (events: readonly RelayEvent[]) => {
+        const nextExternal = new Set<string>();
+        const batch = new Map(events.map((event) => [event.id, event]));
+        const own = localEvidence();
+        const visible = eventVisibility(canAccess, (id) => {
+          const inBatch = batch.get(id);
+          if (inBatch) return inBatch;
+          const found = findEvidence(id, own);
+          if (found) nextExternal.add(id);
+          return found;
+        });
+        const kept = events.filter(visible);
+        externalTargets = nextExternal;
+        return kept;
+      };
+      remote = filterRemote(remote);
       let remoteUsesTargets = remote.some(({ kind }) =>
         usesTargetVisibility(kind),
       );
+      let seenTargetRemovals = targetRemovals();
+      let seenAccessVersion = accessVersion();
       /** The local writes the snapshot was projected from. */
       let projected = local();
       let projectedRemote = remote;
@@ -5527,7 +5563,9 @@ export function createRelaySession(
         const refilter = runtimePerformance.begin("view.refilter");
         let next: EventViewSnapshot;
         try {
-          const kept = remote.filter(visibility(remote));
+          const kept = filterRemote(remote);
+          seenTargetRemovals = targetRemovals();
+          seenAccessVersion = accessVersion();
           // Visibility only removes rows. Keep the input when every event passed.
           if (kept.length !== remote.length) remote = kept;
           const remoteChanged = remote !== projectedRemote;
@@ -5579,9 +5617,27 @@ export function createRelaySession(
           batchLocal ??= local();
           const nextLocal = batchLocal;
           if (!matching.length) {
-            // An unmatched batch can change local eligibility or evict a target
-            // that a retained reaction or edit needs. Revocation purges all views.
-            const refilter = remoteUsesTargets || nextLocal !== projected;
+            let targetChanged = false;
+            if (remoteUsesTargets) {
+              const currentRemovals = targetRemovals();
+              if (currentRemovals !== seenTargetRemovals) {
+                seenTargetRemovals = currentRemovals;
+                const currentAccess = accessVersion();
+                if (currentAccess !== seenAccessVersion) {
+                  seenAccessVersion = currentAccess;
+                  targetChanged = true;
+                } else if (externalTargets.size > 0) {
+                  const own = localEvidence();
+                  for (const id of externalTargets) {
+                    if (!findEvidence(id, own)) {
+                      targetChanged = true;
+                      break;
+                    }
+                  }
+                }
+              }
+            }
+            const refilter = targetChanged || nextLocal !== projected;
             noteObservedBatch(incoming.length, 0, refilter);
             if (refilter) update({}, nextLocal);
             return;
@@ -5660,6 +5716,82 @@ export function createRelaySession(
       };
       if (!options?.passive) refreshers.add(view.refresh);
       return view;
+    },
+    observeAccepted(
+      kinds: readonly number[],
+      listener: (events: readonly EventData[]) => void,
+      options?: Readonly<{ onReset?: (clear: boolean) => void }>,
+    ) {
+      if (closed)
+        return {
+          snapshot: (): readonly EventData[] => [],
+          dispose() {},
+        };
+      const kindSet = new Set(kinds);
+      let disposed = false;
+      const snapshot = (): readonly EventData[] => {
+        const retained = recent
+          .entries()
+          .flatMap(([, { event }]) => (kindSet.has(event.kind) ? [event] : []));
+        const visible = retained.filter(visibility(retained));
+        const seen = new Set(visible.map((event) => event.id));
+        const result: EventData[] = [...visible];
+        for (const { event } of local()) {
+          if (kindSet.has(event.kind) && !seen.has(event.id)) {
+            seen.add(event.id);
+            result.push(event);
+          }
+        }
+        return result;
+      };
+      let lastLocal = local();
+      let seenLocalIds = new Set(
+        lastLocal
+          .filter(({ event }) => kindSet.has(event.kind))
+          .map(({ event }) => event.id),
+      );
+      const checkLocal = (nextLocal = local()) => {
+        if (disposed || nextLocal === lastLocal) return;
+        lastLocal = nextLocal;
+        const added: EventData[] = [];
+        const nextIds = new Set<string>();
+        for (const { event } of nextLocal) {
+          if (!kindSet.has(event.kind)) continue;
+          nextIds.add(event.id);
+          if (!seenLocalIds.has(event.id)) added.push(event);
+        }
+        seenLocalIds = nextIds;
+        if (added.length)
+          notifyNow(() => {
+            if (!disposed) listener(added);
+          });
+      };
+      const receive = (incoming: readonly RelayEvent[]) => {
+        if (disposed) return;
+        const matching: RelayEvent[] = [];
+        for (const event of incoming)
+          if (kindSet.has(event.kind)) matching.push(event);
+        if (matching.length)
+          notifyNow(() => {
+            if (!disposed) listener(matching);
+          });
+        batchLocal ??= local();
+        checkLocal(batchLocal);
+      };
+      observations.add(receive);
+      const unsubscribe = writes?.local.subscribe(() => checkLocal());
+      const reset = (clear = false) => {
+        if (disposed) return;
+        options?.onReset?.(clear);
+      };
+      acceptedResets.add(reset);
+      const dispose = () => {
+        disposed = true;
+        unsubscribe?.();
+        observations.delete(receive);
+        acceptedResets.delete(reset);
+      };
+      return { snapshot, dispose };
     },
   });
   function revalidatePreviews(ids: readonly string[]) {
@@ -6852,6 +6984,7 @@ export function createRelaySession(
         for (const clear of views.values()) clear(true);
         ownMessages?.purge(true);
         for (const view of artifactSyncs) view.restart();
+        if (recent.stats().entries > 0) recentDeletions++;
         recent.clear();
         localEpoch++;
         resumes.clear();
@@ -6868,6 +7001,7 @@ export function createRelaySession(
         agentLibrary.clear();
         archives.clear();
         workflows.clear();
+        for (const reset of [...acceptedResets]) reset(true);
         const results = await Promise.allSettled([channels.clearCache()]);
         updateInterests();
         const failed = results.find((result) => result.status === "rejected");
@@ -6915,6 +7049,7 @@ export function createRelaySession(
       liveEventListeners.clear();
       replayListeners.clear();
       observations.clear();
+      acceptedResets.clear();
       for (const timer of timers) clearTimeout(timer);
       for (const dispose of [...views.keys()]) dispose();
       ownMessages?.dispose();

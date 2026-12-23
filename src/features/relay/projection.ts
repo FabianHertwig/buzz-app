@@ -1,5 +1,6 @@
 import { cachedByteSize } from "./budget";
 import type { EventData, ReadFilter, RelayEvent } from "./events";
+import { compareIds } from "./message-order";
 import type { Delivery, OutgoingEvent } from "./outbox";
 import { freezeArray } from "../../shared/freeze-array.ts";
 
@@ -41,7 +42,7 @@ export function matchesEvent(event: EventData, filter: ReadFilter): boolean {
 }
 
 function newestFirst(a: EventData, b: EventData): number {
-  return b.created_at - a.created_at || a.id.localeCompare(b.id);
+  return b.created_at - a.created_at || compareIds(a.id, b.id);
 }
 
 function isNewestFirst(values: readonly EventData[]): boolean {
@@ -109,7 +110,8 @@ export function retainEvents(
 ): readonly RelayEvent[] {
   const unique = [
     ...new Map(events.map((event) => [event.id, event])).values(),
-  ].sort(newestFirst);
+  ];
+  if (!isNewestFirst(unique)) unique.sort(newestFirst);
   const retained: RelayEvent[] = [];
   let bytes = 0;
   for (const event of unique) {

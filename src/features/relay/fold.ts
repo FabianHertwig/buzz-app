@@ -403,6 +403,37 @@ export function threadTitleDecision(
   };
 }
 
+function isChannelReply(event: EventData): boolean {
+  return event.tags.some((entry) => entry[0] === "e" && entry[3] === "reply");
+}
+
+function isBroadcastTag(event: EventData): boolean {
+  return event.tags.some(
+    ([name, value]) => name === "broadcast" && value === "1",
+  );
+}
+
+export function isChannelTimelineEvent(
+  event: EventData,
+  channelId: string,
+  includeReplies = false,
+): boolean {
+  if (!channelRowKind(event.kind)) return false;
+  if (channelRowChannel(event) !== channelId) return false;
+  if (includeReplies) return true;
+  return !isChannelReply(event) || isBroadcastTag(event);
+}
+
+export function isChannelPreviewCandidate(
+  event: EventData,
+  channelId: string,
+): boolean {
+  return (
+    (event.kind === 9 || event.kind === 40002 || event.kind === 40008) &&
+    isChannelTimelineEvent(event, channelId, false)
+  );
+}
+
 export function foldMessages(
   channelId: string,
   relayAuthor: string,
@@ -469,15 +500,9 @@ export function foldMessages(
       ?.some((item) => deletionApplies(item, event, signingAuthority)) ?? false;
   const rows: ChannelMessage[] = [];
   for (const event of events) {
-    if (!channelRowKind(event.kind)) continue;
-    if (channelRowChannel(event) !== channelId) continue;
-    const channelReply =
-      !includeReplies &&
-      event.tags.some((entry) => entry[0] === "e" && entry[3] === "reply");
+    if (!isChannelTimelineEvent(event, channelId, includeReplies)) continue;
     const broadcast =
-      channelReply &&
-      event.tags.some(([name, value]) => name === "broadcast" && value === "1");
-    if (channelReply && !broadcast) continue;
+      !includeReplies && isChannelReply(event) && isBroadcastTag(event);
     const aux = overlays.get(event.id) ?? [];
     if (deleted(event)) continue;
     if (event.kind === 48100 || event.kind === 48103) {

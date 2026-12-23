@@ -292,12 +292,15 @@ export function createOwnMessages({
   /** Drops the longest unused answers no message box is asking for. */
   function trim() {
     let idle = [...entries.values()].filter((e) => !e.listeners.size).length;
+    let dropped = false;
     for (const [id, entry] of entries) {
-      if (idle <= MAX_IDLE) return;
+      if (idle <= MAX_IDLE) break;
       if (entry.listeners.size) continue;
+      if (entry.events.length || entry.staged.length) dropped = true;
       entries.delete(id);
       idle--;
     }
+    if (dropped) changed();
   }
   return {
     snapshot,

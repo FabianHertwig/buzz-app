@@ -39,7 +39,11 @@ import {
   channelLabelTags,
   compareChannelAge,
 } from "./channel-labels";
-import { foldMessages } from "./fold";
+import {
+  deletionApplies,
+  foldMessages,
+  isChannelPreviewCandidate,
+} from "./fold";
 import {
   eventDto,
   hasEventProof,
@@ -77,7 +81,7 @@ import type {
 import { createMediaPreparation, saveData } from "./media";
 import { relayDebug } from "./debug";
 import { clientMetrics } from "../developer/client-metrics";
-import { compareIds, MessageClock } from "./message-order";
+import { compareIds, eventMs, MessageClock } from "./message-order";
 import { yieldToHost } from "./yield";
 import { locate, SEEK_PAGE, type SeekRead } from "./history-seek";
 import type { WindowPage } from "./window";
@@ -244,6 +248,7 @@ export type ChannelStoreOptions = {
   notifyListener?: (listener: () => void) => void;
 };
 const EMPTY_ROWS: readonly ChannelMessage[] = Object.freeze([]);
+const EMPTY_OWNERS: ReadonlyMap<string, string | undefined> = new Map();
 const noOpenDirectory: ReturnType<
   NonNullable<ChannelQueries["openDirectory"]>
 > = Object.freeze([]);
@@ -672,7 +677,35 @@ export function createChannelStore(
   );
   const windows = new Map<string, WindowState>();
   let retainedRevision = 0;
+  let retainedRemovals = 0;
   let retainedSeen = new Map<string, readonly RelayEvent[]>();
+  function hasRemovedEvent(
+    previous: readonly RelayEvent[],
+    next: readonly RelayEvent[],
+  ): boolean {
+    if (!previous.length || previous === next) return false;
+    if (!next.length) return true;
+    let prefixMatch = next.length >= previous.length;
+    if (prefixMatch) {
+      for (let index = 0; index < previous.length; index++) {
+        if (next[index] !== previous[index]) {
+          prefixMatch = false;
+          break;
+        }
+      }
+      if (prefixMatch) return false;
+    }
+    const nextIndex = eventIndex(next);
+    for (let index = 0; index < previous.length; index++) {
+      const event = previous[index];
+      if (event && !nextIndex.has(event.id)) return true;
+    }
+    return false;
+  }
+  function setWindowEvents(state: WindowState, next: readonly RelayEvent[]) {
+    if (hasRemovedEvent(state.events, next)) retainedRemovals++;
+    state.events = next;
+  }
   const tails = new ByteLru<{
     events: readonly RelayEvent[];
     preview?: string | undefined;
@@ -775,6 +808,140 @@ export function createChannelStore(
     if (!fold || fold.head !== markHead(head)) return false;
     return !ownersChanged(fold.owners);
   }
+  const compareTailOrder = (a: RelayEvent, b: RelayEvent) =>
+    b.created_at - a.created_at || compareIds(a.id, b.id);
+  function mergeTailEvents(
+    previous: readonly RelayEvent[],
+    incoming: readonly RelayEvent[],
+    limit = 256,
+  ): readonly RelayEvent[] {
+    if (!incoming.length) return previous;
+    if (incoming.length === 1 && previous.length > 0) {
+      const candidate = incoming[0];
+      const newest = previous[0];
+      if (candidate && newest && compareTailOrder(candidate, newest) < 0) {
+        return previous.length >= limit
+          ? [candidate, ...previous.slice(0, limit - 1)]
+          : [candidate, ...previous];
+      }
+      const oldest = previous[limit - 1];
+      if (
+        candidate &&
+        previous.length >= limit &&
+        oldest &&
+        compareTailOrder(candidate, oldest) > 0
+      )
+        return previous;
+    }
+    const merged = new Map(previous.map((event) => [event.id, event]));
+    for (const event of incoming) merged.set(event.id, event);
+    return [...merged.values()].sort(compareTailOrder).slice(0, limit);
+  }
+  function computeTailPreview(
+    channelId: string,
+    relayAuthor: string,
+    head: readonly RelayEvent[] | undefined,
+    tail: readonly RelayEvent[],
+  ): {
+    preview: string | undefined;
+    owners: ReadonlyMap<string, string | undefined> | undefined;
+  } {
+    let deletions: Map<string, RelayEvent[]> | undefined;
+    let hasEdits = false;
+    const scanAux = (events: readonly RelayEvent[]) => {
+      for (let index = 0; index < events.length; index++) {
+        const event = events[index];
+        if (!event) continue;
+        if (event.kind === 40003) {
+          hasEdits = true;
+        } else if (event.kind === 5 || event.kind === 9005) {
+          for (const [name, id] of event.tags) {
+            if (name !== "e" || !id) continue;
+            deletions ??= new Map();
+            const list = deletions.get(id);
+            if (list) list.push(event);
+            else deletions.set(id, [event]);
+          }
+        }
+      }
+    };
+    scanAux(tail);
+    if (head?.length) scanAux(head);
+    const signingAuthority = transport?.archiveAuthority;
+    const isDeleted = (event: RelayEvent) =>
+      deletions
+        ?.get(event.id)
+        ?.some((del) => deletionApplies(del, event, signingAuthority)) ?? false;
+    let winner: RelayEvent | undefined;
+    let winnerMs = -Infinity;
+    const pickWinner = (events: readonly RelayEvent[]) => {
+      for (let index = 0; index < events.length; index++) {
+        const event = events[index];
+        if (
+          !event ||
+          (event.kind !== 9 && event.kind !== 40002 && event.kind !== 40008)
+        )
+          continue;
+        const ms = eventMs(event);
+        if (
+          winner &&
+          (ms < winnerMs ||
+            (ms === winnerMs && compareIds(event.id, winner.id) <= 0))
+        )
+          continue;
+        if (!isChannelPreviewCandidate(event, channelId) || isDeleted(event))
+          continue;
+        winner = event;
+        winnerMs = ms;
+      }
+    };
+    pickWinner(tail);
+    if (head?.length) pickWinner(head);
+    if (!winner) return { preview: undefined, owners: EMPTY_OWNERS };
+    const inputs: RelayEvent[] = [winner];
+    if (hasEdits) {
+      const seenOverlayIds = new Set<string>();
+      const collectEdits = (events: readonly RelayEvent[]) => {
+        for (let index = 0; index < events.length; index++) {
+          const event = events[index];
+          if (
+            event?.kind !== 40003 ||
+            seenOverlayIds.has(event.id) ||
+            !event.tags.some(([name, id]) => name === "e" && id === winner?.id)
+          )
+            continue;
+          seenOverlayIds.add(event.id);
+          inputs.push(event);
+          const editDeletions = deletions?.get(event.id);
+          if (editDeletions) {
+            for (const deletion of editDeletions) {
+              if (!seenOverlayIds.has(deletion.id)) {
+                seenOverlayIds.add(deletion.id);
+                inputs.push(deletion);
+              }
+            }
+          }
+        }
+      };
+      collectEdits(tail);
+      if (head?.length) collectEdits(head);
+    }
+    const rows = foldChannelMessages(channelId, relayAuthor, inputs);
+    const preview = messagePreview(rows);
+    if (preview !== undefined) {
+      return { preview, owners: foldOwners.get(rows) };
+    }
+    const fallbackInputs = head?.length ? [...head, ...tail] : tail;
+    const fallbackRows = foldChannelMessages(
+      channelId,
+      relayAuthor,
+      fallbackInputs,
+    );
+    return {
+      preview: messagePreview(fallbackRows),
+      owners: foldOwners.get(fallbackRows),
+    };
+  }
   /** Refold a channel's live tail with its head, so the preview reflects
    * deletions and edits the tail holds for messages the head carries. */
   function refoldTail(id: string) {
@@ -782,14 +949,15 @@ export function createChannelStore(
     if (!tail || !transport) return;
     const head = heads.peek(id)?.events;
     if (foldCurrent(previewFolds.get(tail), head)) return;
-    const rows = foldChannelMessages(id, transport.relayAuthor, [
-      ...new Map(
-        [...(head ?? []), ...tail.events].map((event) => [event.id, event]),
-      ).values(),
-    ]);
-    const next = { ...tail, preview: messagePreview(rows) };
+    const computed = computeTailPreview(
+      id,
+      transport.relayAuthor,
+      head,
+      tail.events,
+    );
+    const next = { ...tail, preview: computed.preview };
     previewFolds.set(next, {
-      owners: foldOwners.get(rows),
+      owners: computed.owners,
       head: markHead(head),
     });
     tails.replace(id, next, tailBytes(next));
@@ -911,14 +1079,14 @@ export function createChannelStore(
     state.ceiling = undefined;
     state.floor = undefined;
     if (state.above?.size)
-      state.events = [
+      setWindowEvents(state, [
         ...new Map(
           [...state.events, ...state.above.values()].map((event) => [
             event.id,
             event,
           ]),
         ).values(),
-      ];
+      ]);
     state.above = undefined;
   }
   function moveCursor(state: WindowState, cursor: WindowCursor | null) {
@@ -1052,7 +1220,7 @@ export function createChannelStore(
     state.controller?.abort();
     state.noticeRead?.controller.abort();
     dropAux(state);
-    state.events = [];
+    setWindowEvents(state, []);
     state.notices.clear();
     state.floor = undefined;
     state.snapshot = idleWindow(state.channelId);
@@ -1181,7 +1349,7 @@ export function createChannelStore(
    * replaces the snapshot too (a cached head adopted on revisit is re-read).
    * `noticeHead` is false when its newest notices are already being read. */
   function adoptHead(state: WindowState, head: Head, noticeHead = true) {
-    state.events = head.events;
+    setWindowEvents(state, head.events);
     state.aheadFull = undefined;
     // A head read with its newest notices needs no second read of them.
     if (head.noticesRead && state.ceiling === undefined) {
@@ -1504,7 +1672,7 @@ export function createChannelStore(
             slide = true;
           }
         }
-        state.events = merged;
+        setWindowEvents(state, merged);
         if (slide) dropStrayTraffic(state);
         setWindow(state, { rows });
       }
@@ -1615,7 +1783,7 @@ export function createChannelStore(
     state.controller?.abort();
     state.noticeRead?.controller.abort();
     dropAux(state);
-    state.events = [];
+    setWindowEvents(state, []);
     state.notices.clear();
     state.noticeCursor = undefined;
     state.floor = undefined;
@@ -1939,7 +2107,7 @@ export function createChannelStore(
         });
         return;
       }
-      state.events = retained;
+      setWindowEvents(state, retained);
       if (!ahead) state.aheadFull = undefined;
       if (ceiling !== undefined) {
         state.ceiling = ceiling;
@@ -2075,7 +2243,7 @@ export function createChannelStore(
     dropAux(state);
     state.controller = undefined;
     state.generation++;
-    state.events = page.events;
+    setWindowEvents(state, page.events);
     state.atHead = ceiling === null;
     state.ceiling = ceiling ?? undefined;
     state.floor = undefined;
@@ -5751,7 +5919,7 @@ export function createChannelStore(
               merged.set(event.id, event);
           const trimmed = trimOldest(state, [...merged.values()]);
           const dropped = trimmed.length < merged.size;
-          state.events = trimmed;
+          setWindowEvents(state, trimmed);
           state.ceiling = head ? undefined : (located.ceiling ?? undefined);
           setWindow(state, {
             loadingNewer: undefined,
@@ -5941,15 +6109,15 @@ export function createChannelStore(
       event.tags.some((tag) => tag[0] === "h" && tag[1] === channelId);
     for (const channelId of changedChannels) {
       if (!authorized(channelId)) continue;
-      const merged = new Map(
-        (tails.peek(channelId)?.events ?? []).map((event) => [event.id, event]),
-      );
-      for (const event of events)
-        if (inChannel(event, channelId)) merged.set(event.id, event);
-      const retained = [...merged.values()]
-        .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id))
-        .slice(0, 256);
       const previous = tails.peek(channelId);
+      const channelEvents: RelayEvent[] = [];
+      for (const event of events)
+        if (inChannel(event, channelId)) channelEvents.push(event);
+      const retained = mergeTailEvents(
+        previous?.events ?? [],
+        channelEvents,
+        256,
+      );
       const head = heads.peek(channelId)?.events;
       const folded = previous && previewFolds.get(previous);
       // Events seen before leave the preview as their last fold found it.
@@ -5962,13 +6130,14 @@ export function createChannelStore(
           : undefined;
       let preview = previous?.preview;
       if (!windows.has(channelId) && !inputs) {
-        const rows = foldChannelMessages(channelId, transport.relayAuthor, [
-          ...new Map(
-            [...(head ?? []), ...retained].map((event) => [event.id, event]),
-          ).values(),
-        ]);
-        preview = messagePreview(rows);
-        inputs = { owners: foldOwners.get(rows), head: markHead(head) };
+        const computed = computeTailPreview(
+          channelId,
+          transport.relayAuthor,
+          head,
+          retained,
+        );
+        preview = computed.preview;
+        inputs = { owners: computed.owners, head: markHead(head) };
       }
       const tail = { events: retained, preview };
       if (inputs) previewFolds.set(tail, inputs);
@@ -6024,7 +6193,7 @@ export function createChannelStore(
       for (const event of incoming)
         if (!retainedIds || retainedIds.has(event.id))
           state.traffic.set(event.id, event);
-      state.events = retained;
+      setWindowEvents(state, retained);
       setWindow(
         state,
         trimmed
@@ -6047,12 +6216,12 @@ export function createChannelStore(
         // move its preview.
         if (state.ceiling !== undefined)
           state.preview =
-            messagePreview(
-              foldChannelMessages(channelId, transport.relayAuthor, [
-                ...(heads.peek(channelId)?.events ?? []),
-                ...tail.events,
-              ]),
-            ) ?? state.preview;
+            computeTailPreview(
+              channelId,
+              transport.relayAuthor,
+              heads.peek(channelId)?.events,
+              tail.events,
+            ).preview ?? state.preview;
         const next = { ...tail, preview: state.preview };
         tails.set(channelId, next, tailBytes(next));
       }
@@ -6104,22 +6273,23 @@ export function createChannelStore(
         continue;
       }
       const events = visible(tail.events);
-      tails.set(id, {
+      const head = heads.peek(id)?.events;
+      const computed = computeTailPreview(
+        id,
+        transport.relayAuthor,
+        head,
         events,
-        preview: messagePreview(
-          foldChannelMessages(id, transport.relayAuthor, [
-            ...(heads.peek(id)?.events ?? []),
-            ...events,
-          ]),
-        ),
-      });
+      );
+      const next = { events, preview: computed.preview };
+      previewFolds.set(next, { owners: computed.owners, head: markHead(head) });
+      tails.set(id, next, tailBytes(next));
     }
     for (const state of [...windows.values()]) {
       if (!authorized(state.channelId)) {
         state.generation++;
         state.controller?.abort();
         state.controller = undefined;
-        state.events = [];
+        setWindowEvents(state, []);
         state.notices.clear();
         state.noticeCursor = undefined;
         state.traffic.clear();
@@ -6133,7 +6303,10 @@ export function createChannelStore(
       state.generation++;
       state.controller?.abort();
       state.controller = undefined;
-      state.events = visible([...state.events, ...state.traffic.values()]);
+      setWindowEvents(
+        state,
+        visible([...state.events, ...state.traffic.values()]),
+      );
       state.notices = new Map(
         visible([...state.notices.values()]).map((event) => [event.id, event]),
       );
@@ -6173,6 +6346,7 @@ export function createChannelStore(
       state.generation++;
       state.controller?.abort();
       clearTimeout(state.auxRetry);
+      setWindowEvents(state, []);
     }
     windows.clear();
     heads.clear();
@@ -6392,9 +6566,8 @@ export function createChannelStore(
         // An older read in flight continues from the cursor this replaces;
         // its rows would merge below the hole and move the floor past it.
         if (retained.snapshot.loadingOlder) retained.controller?.abort();
-        retained.events = retained.events.filter(
-          (event) => !kept.has(event.id),
-        );
+        const next = retained.events.filter((event) => !kept.has(event.id));
+        setWindowEvents(retained, next);
         for (const id of kept) retained.traffic.delete(id);
         retained.kept = keptAfter();
         retained.floor = undefined;
@@ -6439,8 +6612,9 @@ export function createChannelStore(
             historyLimited: false,
             loadingOlder: false,
           });
-          retained.events = retained.events.filter((event) =>
-            delivered.has(event.id),
+          setWindowEvents(
+            retained,
+            retained.events.filter((event) => delivered.has(event.id)),
           );
         }
         retained.restored = false;
@@ -6623,6 +6797,7 @@ export function createChannelStore(
       }
       return retainedRevision;
     },
+    retainedRemovals: () => retainedRemovals,
     retainedEvent(id: string) {
       for (const state of windows.values()) {
         if (!authorized(state.channelId)) continue;
