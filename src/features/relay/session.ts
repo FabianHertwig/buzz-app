@@ -2513,14 +2513,15 @@ export function createRelaySession(
                 kind === "solo"
                   ? quietAgents.names(channelId)
                   : !!quietAgents.match(channelId, rootId);
+              if (named && (!preview || !unread.event(preview.id))) return true;
               // Your scheduled post can replace a quiet preview without
-              // reading the row. In any other conversation, a row your own
-              // message previews can be one you marked unread elsewhere.
+              // reading the row, which stays quiet while it holds a quiet
+              // post, even after the plugin stops listing it. Elsewhere, a
+              // row your own message previews can be one you marked unread on
+              // another device.
               return (
-                named &&
-                (!preview ||
-                  preview.pubkey === transport?.viewer ||
-                  !unread.event(preview.id))
+                preview?.pubkey === transport?.viewer &&
+                (named || unread.hasAgentQuiet(channelId, rootId))
               );
             },
             onChange(listener) {

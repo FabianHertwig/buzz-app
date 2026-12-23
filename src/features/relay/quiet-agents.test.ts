@@ -650,21 +650,32 @@ it("a quiet post cannot bring back a read thread or Solo chat in Activity", asyn
   expect(unread()).toEqual([]);
   list.remove();
   expect(unread()).toEqual([]);
-  h.lists.add(
+  const mentions = h.lists.add(
     "mentions",
     [{ channelId: "room" }, { channelId: "solo" }],
     "count",
   );
   // A scheduled post replaces the quiet preview without reading the row.
-  const post = message(h.viewer, "solo", "scheduled", 15);
-  h.emit([post], { phase: "live", channelId: "solo" });
-  expect(
-    h.session.relayActivity?.snapshot().rows.get("solo:solo"),
-  ).toMatchObject({
-    preview: { id: post.id },
-    unread: true,
-  });
+  const scheduled = (at: number) => {
+    for (const [key, channelId, extra] of [
+      ["solo:solo", "solo", []],
+      [`thread:${root.id}`, "room", tags],
+    ] as const) {
+      const post = message(h.viewer, channelId, "scheduled", at, [...extra]);
+      h.emit([post], { phase: "live", channelId });
+      expect(h.session.relayActivity?.snapshot().rows.get(key)).toMatchObject({
+        preview: { id: post.id },
+        unread: true,
+      });
+    }
+    expect(unread()).toEqual([]);
+  };
+  scheduled(15);
+  // Removal must not revive the rows, nor may a later scheduled post.
+  mentions.set([]);
   expect(unread()).toEqual([]);
+  scheduled(16);
+  mentions.set([{ channelId: "room" }]);
   h.emit([
     message(h.agent, "room", "please review", 17, [
       ...tags,
@@ -702,13 +713,30 @@ it("a thread and a Solo chat marked unread elsewhere show in Activity when your 
     ]),
   ]);
   await h.unread.ensure();
+  // Quiet posts a plugin no longer lists, in other threads.
+  await h.profiles();
+  const list = h.lists.add("example-ci", [
+    { channelId: "room" },
+    { channelId: "solo" },
+  ]);
+  const other = message(h.person, "room", "other", 5);
+  h.emit([
+    other,
+    message(h.agent, "room", "status", 6, [["e", other.id, "", "reply"]]),
+    message(h.agent, "solo", "status", 13, [["e", chat.id, "", "reply"]]),
+  ]);
   h.emit([root, reply, chat, thanks, done]);
+  list.remove();
   await h.unread.markMessageRead("room", reply.id);
   await h.unread.markMessageRead("solo", chat.id);
   await flush();
   const unread = () =>
     h.unread.inbox().items.filter((item) => item.unreadCount);
-  expect(unread()).toHaveLength(2);
+  expect(
+    unread()
+      .map((item) => item.channelId)
+      .sort(),
+  ).toEqual(["room", "solo"]);
 });
 
 it("a Solo chat's row never shows a quiet agent message", async () => {
