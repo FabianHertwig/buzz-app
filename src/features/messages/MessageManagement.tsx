@@ -1,5 +1,7 @@
 import { viewerMember } from "../relay/membership";
 import {
+  ArrowsDiagonalIcon,
+  ArrowsDiagonalMinimize2Icon,
   BellMinusIcon,
   BellPlusIcon,
   EnvelopeIcon,
@@ -44,6 +46,8 @@ import {
 import { useAfterMessageMenuClose } from "./MessageActionBar";
 import { lastEditableMessage, useCloseAfterPaint } from "./useMessageEdit";
 import { readingDocumentActive } from "./use-reading";
+import { isVerifiedRelay } from "./activity-groups";
+import { canClaimThreadTitle, isThreadTitleLine } from "./thread-title-line";
 import styles from "./Messages.module.css";
 
 // A channel tab and its thread can coexist, but unread state owns one visit.
@@ -757,6 +761,11 @@ function EditMessageItems({
     row.channelId,
     (channel) => !!channel && !channel.readOnly && !channel.cached,
   );
+  const channelType = useListedChannel(
+    session.channels,
+    row.channelId,
+    (channel) => channel?.channelType,
+  );
   const ownership = useAgentOwnerEvidence(
     session,
     management && !archived && row.authorId !== session.viewer
@@ -771,8 +780,22 @@ function EditMessageItems({
       item.event.tags.some(([name, id]) => name === "e" && id === row.id),
   );
   const own = row.authorId === session.viewer && !archived;
-  const canEdit =
-    writable && own && editor?.current && lastEditableMessage(session, [row]);
+  const canToggleTitle =
+    writable &&
+    own &&
+    !row.threadRootId &&
+    channelType !== "dm" &&
+    channelType !== "solo" &&
+    session.outbox?.supports(40003) &&
+    !isVerifiedRelay(row) &&
+    (row.threadTitle
+      ? !row.messageData && isThreadTitleLine(row)
+      : canClaimThreadTitle(row));
+  const TitleIcon = row.threadTitle
+    ? ArrowsDiagonalIcon
+    : ArrowsDiagonalMinimize2Icon;
+  const editable = writable && own && lastEditableMessage(session, [row]);
+  const canEdit = editable && editor?.current;
   const authorization =
     row.authorId !== session.viewer &&
     session.viewer &&
@@ -784,6 +807,16 @@ function EditMessageItems({
     ((writable && own) || !!authorization) && session.outbox?.supports(5);
   const act = (action: () => void) =>
     afterClose ? afterClose(action) : action();
+  const toggleTitle = async () => {
+    management.report(undefined);
+    try {
+      await session.messages.setThreadTitle(row, !row.threadTitle);
+    } catch (error) {
+      management.report(
+        error instanceof Error ? error.message : "Couldn’t update the message",
+      );
+    }
+  };
   return (
     <>
       {canEdit && (
@@ -804,6 +837,25 @@ function EditMessageItems({
             <PencilSimpleIcon size={14} />
           </MenuIcon>
           Edit message
+        </MenuItem>
+      )}
+      {canToggleTitle && (
+        <MenuItem
+          // A title edit copies the body, including edits awaiting recovery.
+          disabled={busy || !editable}
+          onClick={(event) => {
+            if (event.detail !== 0) return toggleTitle();
+            // The row and its menu trigger can disappear on either toggle.
+            act(() => {
+              editor?.focusTarget()?.focus({ preventScroll: true });
+              void toggleTitle();
+            });
+          }}
+        >
+          <MenuIcon>
+            <TitleIcon size={14} />
+          </MenuIcon>
+          {row.threadTitle ? "Show in full" : "Minimize"}
         </MenuItem>
       )}
       {canDelete && (

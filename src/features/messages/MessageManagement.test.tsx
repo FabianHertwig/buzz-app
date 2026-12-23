@@ -3,6 +3,7 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import "@testing-library/jest-dom/vitest";
+import userEvent from "@testing-library/user-event";
 import { composerDOMFixture } from "./composer-testing";
 import type { ComposerInputElement } from "./composer-dom";
 import { MessageComposer } from "./MessageComposer";
@@ -30,6 +31,8 @@ import {
   MessageReadStateItem,
   useMessageKeyActions,
 } from "./MessageManagement";
+import { MessageRow } from "./MessageRow";
+import type { ChannelMessage } from "../relay/contracts";
 import { ChannelTimeline } from "./ChannelTimeline";
 import { PaneShownScope } from "../panels/pane-shown";
 import { createRelaySession } from "../relay/session";
@@ -37,6 +40,7 @@ import { followUpRecovery } from "./follow-up-storage";
 import { readJournal, type ReadJournal } from "../relay/read-state-storage";
 import {
   OLD_EVENT_NOT_FOUND,
+  PublishNotSent,
   PublishRejected,
   type OutboxStorage,
   type OutgoingEvent,
@@ -243,6 +247,11 @@ async function fixture(
               ? [agentProfile]
               : []),
           ];
+        if (
+          filter.kinds?.includes(40003) &&
+          filter["#e"]?.includes(original.id)
+        )
+          return relayed;
         if (filter.kinds?.includes(9))
           return [
             original,
@@ -371,6 +380,19 @@ async function fixture(
         { kinds: [0], authors: [agent.pubkey], limit: 1 },
       ]);
     },
+    deleteOnRelay() {
+      relayed.push(
+        signed(viewer, {
+          kind: 5,
+          created_at: 1700000001,
+          content: "",
+          tags: [
+            ["e", original.id],
+            ["h", "room"],
+          ],
+        }),
+      );
+    },
     async relayHas(event: RelayEvent) {
       relayed.push(event);
       await owner.session.read([{ kinds: [9], "#h": ["room"], limit: 50 }]);
@@ -413,6 +435,192 @@ async function edit() {
   expect(editor()).toHaveFocus();
   expect(screen.queryByRole("dialog", { name: "Edit message" })).toBeNull();
 }
+
+it("keeps a failed edit out of a later title change", async () => {
+  const h = await fixture();
+  await edit();
+  fill("Unpublished correction");
+  submit();
+  await waitFor(() => expect(h.publications).toHaveLength(1));
+  await act(async () =>
+    h.publication(0).result.reject(new PublishNotSent("Rate limited")),
+  );
+  const discard = await screen.findByRole("button", {
+    name: "Discard failed update",
+  });
+  expect(screen.getByText("Original message")).toBeVisible();
+  const actions = screen.getByRole("button", { name: "Message actions" });
+  fireEvent.click(actions);
+  const minimize = () => screen.findByRole("menuitem", { name: "Minimize" });
+  expect(await minimize()).toHaveAttribute("aria-disabled", "true");
+  fireEvent.keyDown(await minimize(), { key: "Escape" });
+  fireEvent.click(discard);
+  await waitFor(() => expect(discard).not.toBeInTheDocument());
+  fireEvent.click(actions);
+  fireEvent.click(await minimize());
+  await waitFor(() => expect(h.publications).toHaveLength(2));
+  const { event } = h.publication(1);
+  expect(event.tags).toContainEqual(["thread-title", "1"]);
+  expect(event.content).toBe("Original message");
+});
+
+it("minimizes a message and restores it from the title menu", async () => {
+  const user = userEvent.setup();
+  const h = await fixture();
+  const { session } = h.owner;
+  cleanup();
+  function Surface() {
+    const { rows } = useSyncExternalStore(
+      (listener) => session.channels.subscribeWindow("room", listener),
+      () => session.channels.window("room"),
+    );
+    const row = rows[0];
+    assert.exists(row);
+    return (
+      <MessageManagement session={session} channelId="room">
+        <MessageRow
+          row={row}
+          session={session}
+          profile={{ name: "Alex" }}
+          media={() => undefined}
+          onOpenLink={() => false}
+          day={false}
+          retry={undefined}
+          onOpenThread={() => {}}
+        />
+        <MessageComposer
+          session={session}
+          scope="management-test"
+          channelId="room"
+          channelName="Room"
+        />
+      </MessageManagement>
+    );
+  }
+  render(<Surface />);
+  const open = async (name: string) => {
+    const trigger = screen.getByRole("button", {
+      name: "More message actions",
+    });
+    act(() => trigger.focus());
+    await user.keyboard("{Enter}");
+    return screen.findByRole("menuitem", { name });
+  };
+  const choose = async (name: string) => {
+    const item = await open(name);
+    act(() => item.focus());
+    await user.keyboard("{Enter}");
+  };
+  await choose("Minimize");
+  await waitFor(() => expect(h.publications).toHaveLength(1));
+  const claim = h.publication(0);
+  expect(claim.event.tags).toContainEqual(["thread-title", "1"]);
+  const title = await screen.findByRole("button", {
+    name: /^Thread by .*Original message/,
+  });
+  expect(title).toBeVisible();
+  expect(screen.getByRole("textbox")).toHaveFocus();
+  expect(await open("Show in full")).toHaveAttribute("aria-disabled", "true");
+  await user.keyboard("{Escape}");
+  await act(async () => {
+    claim.result.resolve();
+    await h.relayHas(claim.event);
+  });
+  await choose("Show in full");
+  await waitFor(() => expect(h.publications).toHaveLength(2));
+  expect(title).not.toBeInTheDocument();
+  expect(screen.getByRole("textbox")).toHaveFocus();
+  const restore = h.publication(1);
+  expect(restore.event.tags).toContainEqual(["thread-title", "0"]);
+  await act(async () => {
+    restore.result.resolve();
+    await h.relayHas(restore.event);
+  });
+  expect(session.channels.window("room").rows[0]?.threadTitle).toBeUndefined();
+});
+
+it("reports a refused title change after the menu closes", async () => {
+  const h = await fixture();
+  h.deleteOnRelay();
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Minimize" }));
+  expect(await screen.findByText(/message was deleted/)).toBeVisible();
+});
+
+it("omits title actions on ineligible messages and conversations", async () => {
+  const h = await fixture();
+  cleanup();
+  const { session } = h.owner;
+  const original = session.channels.window("room").rows[0];
+  assert.exists(original);
+  const live = session.channels.list();
+  const draw = (
+    change: Partial<ChannelMessage>,
+    channel: Partial<(typeof live.channels)[number]> = {},
+  ) => {
+    const list = {
+      ...live,
+      channels: live.channels.map((item) => ({ ...item, ...channel })),
+    };
+    const source = {
+      ...session,
+      channels: { ...session.channels, list: () => list },
+    };
+    return (
+      <MessageManagement session={source} channelId="room">
+        <MenuRoot>
+          <MenuTrigger>Message actions</MenuTrigger>
+          <MenuPopup>
+            <MessageManagementItems
+              row={{ ...original, ...change }}
+              session={source}
+              group="edit"
+            />
+          </MenuPopup>
+        </MenuRoot>
+      </MessageManagement>
+    );
+  };
+  const view = render(draw({}));
+  fireEvent.click(screen.getByRole("button", { name: "Message actions" }));
+  await screen.findByRole("menuitem", { name: "Minimize" });
+  for (const change of [
+    { threadRootId: "root" },
+    { relayedFrom: { agent: h.peer.pubkey, verified: true } },
+    { threadTitle: true, content: "Two\nlines" },
+    { audience: "details" },
+    { messageData: "{}" },
+    { messageData: "{}", threadTitle: true },
+    { sentFromThread: { rootId: "root" } },
+    {
+      forward: {
+        note: "",
+        snapshot: {
+          id: "source",
+          channelId: "topic",
+          authorId: h.peer.pubkey,
+          authorName: "Lee",
+          createdAt: 1,
+          content: "Hello",
+        },
+      },
+    },
+    { delivery: "sending" },
+  ] satisfies Partial<ChannelMessage>[]) {
+    view.rerender(draw(change));
+    expect(
+      screen.queryByRole("menuitem", { name: /Minimize|Show in full/ }),
+    ).toBeNull();
+  }
+  for (const channel of [
+    { archived: true },
+    { readOnly: true },
+    { channelType: "dm" },
+    { channelType: "solo" },
+  ] as const) {
+    view.rerender(draw({}, channel));
+    expect(screen.queryByRole("menuitem", { name: "Minimize" })).toBeNull();
+  }
+});
 
 it("edits in the composer, retains a rejected change and retries the same operation", async () => {
   const h = await fixture();
@@ -576,6 +784,7 @@ it.each(["member", "guest"] as const)(
       role,
     );
     await screen.findByRole("menuitem", { name: /Mark as (unread|read)/ });
+    expect(screen.queryByRole("menuitem", { name: "Minimize" })).toBeNull();
     expect(
       screen.queryByRole("menuitem", { name: "Delete message" }),
     ).toBeNull();
