@@ -102,7 +102,11 @@ import {
   browserActivityStorage,
   type ActivityStorage,
 } from "./activity-storage";
-import { createActivityUnread, indexRows } from "./activity-unread";
+import {
+  createActivityUnread,
+  indexRows,
+  messageScope,
+} from "./activity-unread";
 import { bindRelayActivity } from "./activity-binding";
 import { nipRsSettled } from "./activity-carryover";
 import {
@@ -4641,6 +4645,10 @@ export function createRelaySession(
             },
             snapshot: relayActivity.snapshot,
             subscribe: relayActivity.subscribe,
+            /** Where a message this session holds is; undefined otherwise. */
+            messageScope: (id: string) => messageScope(unread.event(id)),
+            /** Changes whenever `messageScope` may answer differently. */
+            eventsRevision: unread.eventsRevision,
             /** Muted conversations while the relay decides (`on` mode,
              * carried, read this session); undefined otherwise, when sidebar
              * preferences decide. */

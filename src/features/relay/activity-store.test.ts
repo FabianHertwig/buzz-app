@@ -3114,3 +3114,31 @@ test("a failed IndexedDB open keeps the legacy list and retries, and a purge rem
   );
   expect(ls.has(`buzz-activity-flags-v1:${scope}`)).toBe(false);
 });
+
+test("unread mentions follow the relay's totals and survive a restart", async () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  const store = createTestStore({ host: relay.host, storage });
+  const since = (extra: Record<string, unknown>) =>
+    relay.read({ rows: [], totals: null, marker: "101.0", ...extra });
+
+  // A first page does not name them.
+  relay.read(firstPage([], { totals: totals({ mention: 1 }) }));
+  await store.sync();
+  expect(store.snapshot().mentions).toBeUndefined();
+  since({
+    totals: totals({ mention: 1 }),
+    unread_mentions: { ids: [hex("1")], after: 1 },
+  });
+  await store.sync();
+
+  const restarted = createTestStore({ host: relay.host, storage });
+  since({ unread_mentions: null });
+  await restarted.sync();
+  expect(restarted.snapshot().mentions).toEqual([hex("1")]);
+
+  // An older relay's new totals name none, so the old ids no longer fit.
+  since({ totals: totals({ mention: 2 }) });
+  await restarted.sync();
+  expect(restarted.snapshot().mentions).toBeUndefined();
+});

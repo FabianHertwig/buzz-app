@@ -1115,6 +1115,8 @@ it("while the relay's mutes decide, the row menu follows the relay and Mute reac
       throw new Error("unused");
     },
     subscribe: () => () => {},
+    messageScope: () => undefined,
+    eventsRevision: () => 0,
     muted: () => relayMutes,
     subscribeMuted: () => () => {},
     mute,

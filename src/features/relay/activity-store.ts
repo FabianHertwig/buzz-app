@@ -36,6 +36,9 @@ export type ActivityState = Readonly<{
   status: ActivityStatus;
   rows: ReadonlyMap<string, ActivityRow>;
   totals: ActivityTotals | null;
+  /** The unread mentions `totals.mention` counts, by id, plus any in archived
+   * channels and hidden DMs. Undefined until the relay names them. */
+  mentions?: readonly string[] | undefined;
 }>;
 
 /** The most rows the list holds in memory and in `localStorage` (~2 MB max).
@@ -138,6 +141,7 @@ function parseSavedPage(rawValue: unknown): ActivityPage | undefined {
         rows: raw.rows,
         totals: raw.totals,
         marker: raw.marker,
+        unread_mentions: { ids: raw.mentions },
       },
       LIST_MAX_ROWS,
     );
@@ -310,11 +314,13 @@ class ActivityList {
   rows: Map<string, ActivityRow>;
   totals: ActivityTotals | null;
   marker: string | null;
+  mentions: readonly string[] | undefined;
 
   constructor(page?: ActivityPage) {
     this.rows = new Map(page?.rows.map((row) => [activityRowKey(row), row]));
     this.totals = page?.totals ?? null;
     this.marker = page?.marker ?? null;
+    this.mentions = page?.unreadMentions ?? undefined;
   }
 
   put(next: ActivityRow, estimate: boolean) {
@@ -371,7 +377,10 @@ class ActivityList {
     for (const row of page.rows) this.put(row, false);
     this.drop(page.removed);
     if (trim) this.trim();
-    if (page.totals) this.totals = page.totals;
+    if (page.totals) {
+      this.totals = page.totals;
+      if (page.unreadMentions !== null) this.mentions = page.unreadMentions;
+    }
     if (page.marker) this.marker = page.marker;
   }
 
@@ -1043,6 +1052,7 @@ export class ActivityStore {
         status: this.status,
         rows: overlaid ? overlaid.rows : new Map(this.list.rows),
         totals: (overlaid ?? this.list).totals,
+        mentions: this.list.mentions,
       });
     }
     return this.state;
@@ -1135,6 +1145,7 @@ export class ActivityStore {
         marker: this.list.marker,
         rows: this.list.wire(),
         totals: this.list.totals,
+        mentions: this.list.mentions,
       }),
     ).catch(() => false);
   }

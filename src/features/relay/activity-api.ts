@@ -108,6 +108,9 @@ export type ActivityPage = Readonly<{
   next: string | null;
   marker: string | null;
   reset: boolean;
+  /** Every mention unread now, by id. Null when nothing changed; undefined
+   * when the relay sent none this client can read. */
+  unreadMentions?: readonly string[] | null | undefined;
 }>;
 
 const HEX = /^[0-9a-f]{64}$/;
@@ -311,6 +314,15 @@ function removedEntry(value: unknown): { kind: ActivityRowKind; id: string }[] {
   return [{ kind, id }];
 }
 
+/** `unread_mentions.ids`. The badge only refines its count with it, so an
+ * unreadable one is undefined rather than failing the list. */
+function parseUnreadMentions(raw: unknown): ActivityPage["unreadMentions"] {
+  if (raw === null) return null;
+  const ids = record(raw) ? raw.ids : undefined;
+  if (!Array.isArray(ids) || ids.length > ACTIVITY_PAGE_LIMIT) return;
+  return ids.every((id) => matches(id, HEX)) ? freezeArray(ids) : undefined;
+}
+
 /** A relay page, or a saved list read back as one with `maxRows` its cap. */
 export function parseActivityPage(
   raw: unknown,
@@ -325,6 +337,7 @@ export function parseActivityPage(
     next: token(raw.next, CURSOR),
     marker: token(raw.marker, MARKER),
     reset: flag(raw.reset),
+    unreadMentions: parseUnreadMentions(raw.unread_mentions),
   });
 }
 

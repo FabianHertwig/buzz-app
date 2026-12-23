@@ -53,6 +53,15 @@ const tag = (event: RelayEvent, name: string) =>
 const channelOf = (event: RelayEvent) => tag(event, "h");
 const tagsViewer = (event: RelayEvent, viewer: string) =>
   event.tags.some(([name, value]) => name === "p" && value === viewer);
+/** A message's scope: its thread when it is a reply. */
+export function messageScope(
+  event: RelayEvent | undefined,
+): ActivityTarget | undefined {
+  const channelId = event && channelOf(event);
+  if (!event || !channelId) return;
+  const rootId = threadReference(event)?.rootId;
+  return rootId ? { channelId, rootId } : { channelId };
+}
 /** Also sent to the channel: an "Also send to channel" reply. */
 const isBroadcast = (event: RelayEvent) =>
   event.tags.some(([name, value]) => name === "broadcast" && value === "1");
@@ -595,11 +604,7 @@ class ActivityIntents {
 
   /** A message's scope: its thread when it is a reply. */
   scope(id: string): ActivityTarget | undefined {
-    const found = this.event(id);
-    const channelId = found && channelOf(found);
-    if (!found || !channelId) return;
-    const rootId = threadReference(found)?.rootId;
-    return rootId ? { channelId, rootId } : { channelId };
+    return messageScope(this.event(id));
   }
 
   /** Where Mark as unread on a message applies: the thread it was marked in
