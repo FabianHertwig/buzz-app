@@ -39,6 +39,7 @@ import { attachmentDraft } from "../../features/messages/attachment-draft";
 import type { ComposerSession } from "../../features/messages/composer-session";
 import { readView, writeView } from "../../shared/view-state";
 import { splitPartition } from "../../features/relay/partition";
+import { createJoinRequests } from "../../features/relay/channel-join";
 import {
   ChannelsPage,
   type ArchiveShortcut,
@@ -210,7 +211,17 @@ function fixture({
   const listListeners = new Set<() => void>();
   const emitList = () => {
     for (const listener of listListeners) listener();
+    joins.discovered();
   };
+  const joinListeners = new Set<() => void>();
+  const joins = createJoinRequests({
+    run: (channelId, signal, active) => run("join", channelId, signal, active),
+    unconfirmed: () => false,
+    listed: (channelId) => list.channels.some((chat) => chat.id === channelId),
+    notify: () => {
+      for (const listener of joinListeners) listener();
+    },
+  });
   const window = {
     ...owner.session.channels.window(id),
     status: "ready" as const,
@@ -220,7 +231,13 @@ function fixture({
   const send = vi.fn<typeof owner.session.messages.send>(() => "d".repeat(64));
   // Like the relay, settle the roster before the confirmed action resolves.
   const run = vi.fn(
-    async (action: string, _id?: string, _signal?: AbortSignal) => {
+    async (
+      action: string,
+      _id?: string,
+      _signal?: AbortSignal,
+      _active?: () => boolean,
+      // biome-ignore lint/suspicious/noConfusingVoidType: As the lifecycle's run: a finished command returns nothing.
+    ): Promise<void | "requested"> => {
       const { archived: _, ...restored } = channel;
       list = {
         ...list,
@@ -332,6 +349,18 @@ function fixture({
         canHide: false,
       })),
       run,
+      // The visit's join runs the fixture's `run`, as the notice's click does.
+      joinState: joins.state,
+      join: joins.join,
+      watchJoin: joins.watch,
+      subscribe: (listener: () => void) => {
+        joinListeners.add(listener);
+        const unsubscribe = owner.session.channelLifecycle.subscribe(listener);
+        return () => {
+          joinListeners.delete(listener);
+          unsubscribe();
+        };
+      },
     },
     channelDetails: {
       ...owner.session.channelDetails,
@@ -428,7 +457,7 @@ function fixture({
       })),
       delivered: vi.fn(async () => {}),
       refresh: vi.fn(async () => {}),
-      addAgents: vi.fn(async () => {}),
+      addAgents: vi.fn(async (): Promise<readonly string[]> => []),
       refreshMembership: vi.fn(async () =>
         departed ? { ...channel, members: [viewer.pubkey, agent] } : channel,
       ),
@@ -533,8 +562,8 @@ function fixture({
     mountWithToasts: () =>
       (rendered = render(<ToastProvider>{page()}</ToastProvider>)),
     /** The navigator moved this page's visit to `next`. */
-    show(next: OpenTarget) {
-      navigation = { ...navigation, target: next };
+    show(next: OpenTarget, focus?: PageNavigation["focus"]) {
+      navigation = { ...navigation, target: next, ...(focus && { focus }) };
       navigationSnapshot.entry.target = next;
       rendered?.rerender(<ToastProvider>{page()}</ToastProvider>);
     },
@@ -621,13 +650,16 @@ function fixture({
       list = { ...list, status: "error", error: "offline" };
       emitList();
     },
-    /** Live roster: the viewer is a member again. */
-    rejoin() {
+    /** Live roster: the viewer is a member again, or as `admitted` says. */
+    rejoin(admitted: Partial<ChannelSummary> = {}) {
       removal = undefined;
       list = {
         ...list,
         asOf: ++reads,
-        channels: [...list.channels.filter((chat) => chat.id !== id), channel],
+        channels: [
+          ...list.channels.filter((chat) => chat.id !== id),
+          { ...channel, ...admitted },
+        ],
       };
       emitList();
     },
@@ -2447,6 +2479,72 @@ const joinFromItsPreview = async (f: ReturnType<typeof fixture>) => {
     ).toHaveFocus(),
   );
 };
+
+/** Loses a public channel, then asks to join it from its preview with the
+ * keyboard; the channel's authority has yet to decide, so the receipt, which
+ * took focus from Join, is all that changes. */
+async function requestJoinFromItsPreview(f: ReturnType<typeof fixture>) {
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  act(() => f.remove("public"));
+  const preview = await screen.findByRole("region", {
+    name: "Channel preview",
+  });
+  await f.accessSettled();
+  f.run.mockImplementationOnce(async () => "requested" as const);
+  act(() => within(preview).getByRole("button", { name: "Join" }).focus());
+  await userEvent.setup().keyboard("{Enter}");
+  await screen.findByText("Join requested");
+}
+
+it("leaves focus where the reader moved when a requested join is approved after it", async () => {
+  const f = fixture({ type: "stream", canLeave: true });
+  f.mountWithToasts();
+  await withFocusElsewhere(async (elsewhere) => {
+    await requestJoinFromItsPreview(f);
+    act(() => elsewhere.focus());
+    act(() => f.rejoin());
+    await screen.findByRole("textbox", { name: "Message Planning" });
+    expect(elsewhere).toHaveFocus();
+  });
+});
+
+it("hands focus to the composer when a requested join is approved while the receipt holds it", async () => {
+  const f = fixture({ type: "stream", canLeave: true });
+  f.mountWithToasts();
+  await requestJoinFromItsPreview(f);
+  expect(screen.getByText("Join requested")).toHaveFocus();
+  act(() => f.rejoin());
+  await waitFor(() =>
+    expect(
+      screen.getByRole("textbox", { name: "Message Planning" }),
+    ).toHaveFocus(),
+  );
+});
+
+it("leaves the next channel's opening focus alone when the receipt holding focus goes with a navigation", async () => {
+  const other = "22222222-2222-4222-8222-222222222222";
+  const f = fixture({ type: "stream", canLeave: true, others: [other] });
+  f.mountWithToasts();
+  await requestJoinFromItsPreview(f);
+  expect(screen.getByText("Join requested")).toHaveFocus();
+  // An opening that preserves focus, as history and notification clicks do.
+  act(() => f.show(conversationTarget(f.scope, other), "preserve"));
+  await screen.findByRole("textbox", { name: "Message Other 1" });
+  expect(document.activeElement).toBe(document.body);
+});
+
+it("hands focus to the history when a requested join is approved as a guest while the receipt holds it", async () => {
+  const f = fixture({ type: "stream", canLeave: true });
+  f.mountWithToasts();
+  await requestJoinFromItsPreview(f);
+  expect(screen.getByText("Join requested")).toHaveFocus();
+  act(() => f.rejoin({ readOnly: true, viewerRole: "guest" }));
+  const history = screen.getByRole("region", { name: "Channel history" });
+  await waitFor(() =>
+    expect(history.contains(document.activeElement)).toBe(true),
+  );
+  expect(screen.queryByRole("textbox")).toBeNull();
+});
 
 it.each([
   ["joined from its preview", joinFromItsPreview],

@@ -839,6 +839,41 @@ describe("github_watch_pr", () => {
     next.dispose();
   });
 
+  it("tells that CI finished when the failed check was the first one listed", async () => {
+    const gate = { name: "gate", conclusion: "FAILURE" };
+    const app = setup(answer({ checks: [gate] }));
+    expect(await app.call({ url })).toContain("Already there:\nCI failed");
+    // It may be the only check, so nothing more is told of it alone.
+    await vi.advanceTimersByTimeAsync(SPACING_MS + POLL_MS);
+    app.gh(answer({ checks: [gate, { name: "unit", conclusion: null }] }));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(app.woke).not.toHaveBeenCalled();
+    app.gh(answer({ checks: [gate, { name: "unit", conclusion: "SUCCESS" }] }));
+    await vi.advanceTimersByTimeAsync(2 * SPACING_MS);
+    expect(app.woke.mock.calls.map(([, wake]) => wake.text)).toEqual([
+      expect.stringMatching(/^CI finished .*\n> gate$/),
+    ]);
+    app.dispose();
+  });
+
+  it("tells after a restart that CI finished, when a failure was told before it", async () => {
+    const gate = { name: "gate", conclusion: "FAILURE" };
+    const app = setup(answer({ checks: [{ name: "unit", conclusion: null }] }));
+    await app.call({ url });
+    app.gh(answer({ checks: [gate, { name: "unit", conclusion: null }] }));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(app.woke).toHaveBeenCalledTimes(1);
+    app.dispose();
+    const next = setup(
+      answer({ checks: [gate, { name: "unit", conclusion: "SUCCESS" }] }),
+    );
+    await vi.advanceTimersByTimeAsync(SPACING_MS + POLL_MS);
+    expect(next.woke.mock.calls.map(([, wake]) => wake.text)).toEqual([
+      expect.stringMatching(/^CI finished .*\n> gate$/),
+    ]);
+    next.dispose();
+  });
+
   it("reads, after a restart, the text of only the feedback the watch has not seen", async () => {
     const before = [{ id: "R1", login: "wes", body: "Looks off", inline: [] }];
     const app = setup(answer({ reviews: before }));

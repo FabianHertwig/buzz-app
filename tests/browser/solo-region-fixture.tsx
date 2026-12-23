@@ -54,6 +54,10 @@ declare global {
       createWorkspace(): Promise<void>;
       present(removed: string[], hidden: string[], first?: string): void;
       showHeaderMetadata(visible: boolean): void;
+      /** Stop offering these menu actions. */
+      withdraw(...ids: string[]): void;
+      /** Menu actions that ran, as "<menu>:<id>". */
+      ran: string[];
       status(status: "ready" | "loading"): void;
       addTransientRegion(): Promise<void>;
       removeTransientRegion(): Promise<void>;
@@ -78,6 +82,25 @@ export const soloRegionFixture: BundledPlugin = {
         hidden: string[] = [],
         first: string | undefined;
       let headerMetadataVisible = true;
+      let withdrawn: string[] = [];
+      const ran: string[] = [];
+      const withdrawableActions = new URL(location.href).searchParams.has(
+        "withdrawable-actions",
+      );
+      const menuActions = (menu: string) =>
+        [
+          { id: "remind", label: "Remind me later" },
+          { id: "review", label: "Mark reviewed" },
+          { id: "discard", label: "Discard item" },
+        ]
+          .filter(({ id }) => !withdrawn.includes(id))
+          .map((action) => ({
+            ...action,
+            icon: <StarFilledIcon size={14} />,
+            onSelect: () => {
+              ran.push(`${menu}:${action.id}`);
+            },
+          }));
       let notify = () => {};
       if (!ctx.soloNavigation) throw new Error("Solo navigation unavailable");
       const navigation = ctx.soloNavigation;
@@ -351,7 +374,9 @@ export const soloRegionFixture: BundledPlugin = {
                 leadingHeader && id === "alpha" ? summary : undefined
               }
               headerMenuActions={
-                channelMenuAction && id === "alpha"
+                channelMenuAction &&
+                id === "alpha" &&
+                !withdrawn.includes("inspect-catalog")
                   ? [
                       {
                         id: "inspect-catalog",
@@ -487,7 +512,12 @@ export const soloRegionFixture: BundledPlugin = {
                       hidden.includes(id) ? { display: "none" } : undefined
                     }
                   >
-                    <ui.Conversation channelId={id}>
+                    <ui.Conversation
+                      channelId={id}
+                      {...(withdrawableActions && {
+                        menuActions: menuActions("chat"),
+                      })}
+                    >
                       {(c) => (
                         <ui.Card>
                           <c.Menu>
@@ -559,6 +589,12 @@ export const soloRegionFixture: BundledPlugin = {
         },
         removeTransientRegion: () => disposeTransient(),
         classify: (id) => handle.classify(binding, id),
+        ran,
+        withdraw(...ids) {
+          withdrawn = ids;
+          snapshot = { ...snapshot, revision: snapshot.revision + 1 };
+          notify();
+        },
         showHeaderMetadata(visible) {
           headerMetadataVisible = visible;
           snapshot = { ...snapshot, revision: snapshot.revision + 1 };

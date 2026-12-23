@@ -24,6 +24,7 @@ import {
 import { AvatarArtworkContext } from "../../shared/design-system/ui/Avatar";
 import { usePlayWhilePointedAt } from "./use-pointed-play";
 import { usePresenceStatus } from "../presence/react";
+import { useProfileGeneration } from "../relay/react";
 import { useMessageDensity } from "../../shared/theme/message-density";
 import type { RelaySession } from "../relay/session";
 import { ProfileStatusBubble } from "./ProfileStatusBubble";
@@ -47,6 +48,12 @@ type ProfilePeekProps = {
   target: string;
   onOpen(target: string): boolean;
   onFocusChange?(focused: boolean): void;
+  /** A popup beside the trigger, such as its field's suggestions, that the
+   * preview shows over. */
+  ownPopup?: string;
+  /** Where the card opens; beside the trigger unless that would cover what
+   * follows it. */
+  side?: "right" | "bottom";
 };
 
 /** Subscribe to the directory only while the preview is open. */
@@ -127,6 +134,16 @@ function ProfilePeekContent({
     pubkey,
     true,
   );
+  // A person found through search may not be in the directory yet, and their
+  // time zone and status live in their profile.
+  const profiles = open ? session?.profiles : undefined;
+  const profileGeneration = useProfileGeneration(profiles);
+  useEffect(() => {
+    void profileGeneration;
+    void profiles
+      ?.ensure([pubkey], "background", { withStatuses: true })
+      .catch(() => {});
+  }, [profiles, pubkey, profileGeneration]);
   const message = useProfileMessage({
     session,
     pubkey,
@@ -297,6 +314,8 @@ export function ProfilePeek({
   channelId,
   viewer,
   onFocusChange,
+  ownPopup,
+  side = "right",
 }: ProfilePeekProps) {
   const [open, setOpen] = useState(false);
   const compact = useMessageDensity() === "compact";
@@ -438,12 +457,13 @@ export function ProfilePeek({
         }
         setOpen(next);
       }}
-      side="right"
+      side={side}
       className={[styles.card, handedOff && styles.handedOff]
         .filter(Boolean)
         .join(" ")}
       aria-label={`${name} profile preview`}
       actionRef={profileButton}
+      ownPopup={ownPopup}
     >
       <ProfilePeekContent
         open={open}

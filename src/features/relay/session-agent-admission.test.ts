@@ -576,6 +576,21 @@ it.each([false, true])(
     }
   },
 );
+it("returns a Solo agent addition the relay stored for an authority as requested, without waiting for the roster", async () => {
+  const test = setup("owner");
+  try {
+    await test.ready();
+    // NIP-MA: `OK true "pending:..."` stores the request; nobody joins.
+    test.publish.mockImplementationOnce(
+      async () => "pending: waiting for the membership authority" as never,
+    );
+    await expect(
+      test.owner.session.channelWrites.addAgents(test.child, [test.agent]),
+    ).resolves.toEqual([test.agent]);
+  } finally {
+    test.owner.dispose();
+  }
+});
 it("rechecks agent eligibility before replacing an expired failed invitation", async () => {
   const test = setup();
   try {

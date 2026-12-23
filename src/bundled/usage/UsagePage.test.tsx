@@ -332,10 +332,12 @@ it("waits for every agent before its totals, and shows each agent read meanwhile
   const slow = new Promise<void>((resolve) => {
     finish = resolve;
   });
+  let give: ((sessions: readonly SessionUsage[]) => void) | undefined;
   render(
     <UsagePage
-      agents={host([pixel, agent("Relay")], async (target) => {
+      agents={host([pixel, agent("Relay")], async (target, { partial }) => {
         if (target === pixel) return [session("a", 750_000)];
+        give = partial;
         await slow;
         return [session("b", 250_000)];
       })}
@@ -363,6 +365,31 @@ it("waits for every agent before its totals, and shows each agent read meanwhile
   expect(
     rows.some((row) => row.includes("Relay") && row.includes("Reading…")),
   ).toBe(true);
+  const row = () =>
+    screen
+      .getAllByRole("listitem")
+      .find((item) => item.textContent?.includes("Relay"))?.textContent;
+  // It keeps its row while all it has is from the period before.
+  const old = session("old", 125_000);
+  const at = old.lastAt - 40 * 86_400_000;
+  give?.([
+    {
+      ...old,
+      startedAt: at,
+      lastAt: at,
+      observations: old.observations.map((entry) => ({ ...entry, at })),
+    },
+  ]);
+  await act(async () => {});
+  expect(row()).toContain("Reading…");
+  // What Relay's read has so far shows for it as unfinished, not in the
+  // totals.
+  give?.([session("b", 125_000)]);
+  expect(
+    await screen.findByRole("button", { name: /^Relay, .*\$0\.50.* so far/ }),
+  ).toBeTruthy();
+  expect(row()).toContain("Reading…");
+  expect(within(hero).getByText("—")).toBeTruthy();
   finish();
   expect(
     await screen.findByText(
@@ -372,6 +399,7 @@ it("waits for every agent before its totals, and shows each agent read meanwhile
     ),
   ).toBeTruthy();
   expect(within(hero).getByText("$4.00")).toBeTruthy();
+  expect(row()).not.toContain("Reading…");
 });
 
 it("tries a failed read once more before reporting it", async () => {

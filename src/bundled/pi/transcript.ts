@@ -8,6 +8,7 @@ import {
   promptMessage,
   promptSections,
   STEER,
+  textToolDiff,
   type ToolItem,
   type Transcript,
   type TranscriptItem,
@@ -307,6 +308,18 @@ export function piTurns(
             return;
           }
           const path = str(input.path);
+          const diffs =
+            name === "edit"
+              ? Array.isArray(input.edits)
+                ? input.edits.flatMap((entry) => {
+                    if (!entry || typeof entry !== "object") return [];
+                    const e = entry as Record<string, unknown>;
+                    return textToolDiff(path, e.newText, e.oldText);
+                  })
+                : textToolDiff(path, input.newText, input.oldText)
+              : name === "write"
+                ? textToolDiff(path, input.content)
+                : [];
           const tool: ToolItem = {
             id: key,
             at,
@@ -322,7 +335,7 @@ export function piTurns(
             status: "in_progress",
             input: JSON.stringify(input, null, 2),
             output: "",
-            diffs: [],
+            diffs,
             paths: path ? [path] : [],
             truncated: false,
           };

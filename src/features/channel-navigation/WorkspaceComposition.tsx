@@ -49,6 +49,7 @@ import { WorkspaceSettings } from "../solo/WorkspaceSettings";
 import { SoloDisclosure } from "./SoloDisclosure";
 import { RegionDestinationContext } from "./SoloDestination";
 import { headerCreateAction } from "./header-create-action";
+import { HeldHeaderAction, HeldMenuActions } from "./HeldMenuActions";
 import { workspaceContentLabel } from "./workspace-content-label";
 import { soloNavigationFor } from "./solo-navigation";
 import type {
@@ -218,22 +219,21 @@ function WorkspaceSourceMenuActions({
 }) {
   return (
     <>
-      {leading && (
-        <MenuItem onClick={leading.onActivate}>{leading.label}</MenuItem>
-      )}
-      {createAction && (
-        <MenuItem onClick={() => createAction.onActivate()}>
-          {createAction.label}
-        </MenuItem>
-      )}
-      {headerMenuActions?.map((action) => (
-        <MenuItem
-          key={action.id}
-          onClick={() => void runAction?.(() => action.onSelect())}
-        >
-          {action.label}
-        </MenuItem>
-      ))}
+      <HeldHeaderAction action={leading} />
+      <HeldHeaderAction action={createAction} />
+      <HeldMenuActions actions={headerMenuActions}>
+        {(saved, offered) => (
+          <MenuItem
+            key={saved.id}
+            disabled={!offered}
+            onClick={() =>
+              offered && void runAction?.(() => offered.onSelect())
+            }
+          >
+            {saved.label}
+          </MenuItem>
+        )}
+      </HeldMenuActions>
     </>
   );
 }

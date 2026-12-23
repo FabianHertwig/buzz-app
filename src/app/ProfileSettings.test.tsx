@@ -1674,3 +1674,76 @@ it("unchecking then checking a saved zone offers the saved zone again", async ()
   );
   expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
 });
+
+it("locks the verified name when the relay connects after the profile loads", async () => {
+  const service = communities();
+  service.snapshot().selected = "community-id";
+  const relayListeners = new Set<() => void>();
+  let relayState: Record<string, unknown> = { status: "connecting" };
+  service.relay = {
+    subscribe: (listener: () => void) => {
+      relayListeners.add(listener);
+      return () => relayListeners.delete(listener);
+    },
+    snapshot: () => relayState,
+  } as unknown as Communities["relay"];
+  vi.spyOn(communityApi, "inspectProfile").mockResolvedValue({
+    exists: true,
+    existing: {},
+    profile: { name: "Signed Name", picture: "", about: "" },
+  });
+  const profiles = new Map([
+    [
+      viewer,
+      {
+        name: "Verified Name",
+        verified: {
+          displayName: "verified",
+          username: "verified",
+          fullName: "Verified Name",
+          issuerLabel: "Example Org",
+          verifiedAt: 1,
+          status: "checked" as const,
+          multipleIssuers: false,
+        },
+      },
+    ],
+  ]);
+
+  render(
+    <ProfileSettings
+      communities={service}
+      community={{ id: "community-id", name: "Acme" }}
+    />,
+    { wrapper: ToastProvider },
+  );
+
+  const name = await screen.findByLabelText("Display name");
+  expect(name).toHaveValue("Signed Name");
+  expect(name).not.toHaveAttribute("readonly");
+
+  act(() => {
+    relayState = {
+      status: "ready",
+      viewer,
+      scope: "community-id",
+      generation: 1,
+      session: {
+        viewer,
+        live: {
+          snapshot: () => ({ federated: true }),
+          subscribe: () => () => {},
+        },
+        profiles: {
+          snapshot: () => profiles,
+          subscribe: () => () => {},
+          ensure: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+    };
+    for (const listener of relayListeners) listener();
+  });
+
+  await waitFor(() => expect(name).toHaveAttribute("readonly"));
+  expect(name).toHaveValue("Verified Name");
+});

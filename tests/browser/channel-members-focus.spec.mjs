@@ -1785,13 +1785,18 @@ for (const rejected of [false, true]) {
 
 // The step replaces the list: only a browser shows where the returning list
 // paints its rows, and whether a shortened list keeps the focused row inside.
-for (const rejected of [false, true]) {
-  test(`a member change returns to its place on a later page (rejected: ${rejected})`, async ({
+for (const outcome of ["confirmed", "rejected", "requested"]) {
+  const rejected = outcome === "rejected";
+  test(`a member change returns to its place on a later page (${outcome})`, async ({
     page,
   }) => {
     const { errors } = watchPageErrors(page);
     await page.goto(
-      `${url}?administration&search-scale${rejected ? "&reject-removal" : ""}`,
+      `${url}?administration&search-scale${
+        { rejected: "&reject-removal", requested: "&pending-removal" }[
+          outcome
+        ] ?? ""
+      }`,
     );
     await page.getByRole("button", { name: "Access", exact: true }).click();
     const members = page.getByRole("dialog", {
@@ -1836,10 +1841,16 @@ for (const rejected of [false, true]) {
         };
       };
     });
-    const offset = await list.evaluate((element) => {
+    // The member's Actions sit flush with the list's bottom edge, so any line
+    // added above the list pushes them out of view.
+    const offset = await list.evaluate((element, name) => {
       element.scrollTop = element.scrollHeight;
+      const actions = element.querySelector(`[aria-label="${name}"]`);
+      element.scrollTop +=
+        actions.getBoundingClientRect().bottom -
+        element.getBoundingClientRect().bottom;
       return element.scrollTop;
-    });
+    }, target);
     expect(offset).toBeGreaterThan(0);
     const place = await page.evaluate((name) => window.listPlace(name), target);
     expect(place.scrollTop).toBe(offset);
@@ -1906,6 +1917,17 @@ for (const rejected of [false, true]) {
       ).toBeVisible();
       await expect(targetActions).toBeFocused();
       // The error above the list shortens it; the member's row stays inside.
+      const listBox = await list.boundingBox();
+      const focusedBox = await targetActions.boundingBox();
+      expect(focusedBox.y).toBeGreaterThanOrEqual(listBox.y);
+      expect(focusedBox.y + focusedBox.height).toBeLessThanOrEqual(
+        listBox.y + listBox.height,
+      );
+    } else if (outcome === "requested") {
+      // The receipt above the list shortens it; the member, still listed,
+      // stays inside, and focus stays with it.
+      await expect(members.getByRole("status").locator("p")).toBeVisible();
+      await expect(targetActions).toBeFocused();
       const listBox = await list.boundingBox();
       const focusedBox = await targetActions.boundingBox();
       expect(focusedBox.y).toBeGreaterThanOrEqual(listBox.y);

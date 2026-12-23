@@ -203,6 +203,10 @@ type Head = {
   cached: boolean;
   restored?: true;
 };
+/** What a writer-consistency read of a channel's chain found: it `confirmed`
+ * the channel, `failed`, or came back `empty` (no list from the signer it
+ * asked, with the roster and metadata held unchanged since it began). */
+export type SettleOutcome = "confirmed" | "failed" | "empty";
 export type ChannelMedia = {
   forget(channelIds: readonly string[]): Promise<void>;
   retain(channelIds: readonly string[]): Promise<void>;
@@ -2445,6 +2449,10 @@ export function createChannelStore(
       .catch(() => {
         if (disposed || generation !== cleared) return;
         discovery.retrySavedChannels(changes.keys());
+        // A removal stays queued until a write that carries it commits. One
+        // queued since merges with it, and a newer changed row for the id is
+        // judged against it by the saved evidence's own order.
+        for (const [id, removal] of removals) queueRosterRemoval(id, removal);
         // A newer scan supersedes this proof even if its own write is in flight.
         if (complete && completeRevision === completeRosterRevision)
           pendingCompleteRoster = complete;
@@ -2635,6 +2643,9 @@ export function createChannelStore(
   async function readCreations(
     events: readonly RelayEvent[],
     settings?: ChannelReadOptions,
+    /** An agent's lookup asked for it: what it applies leaves a list in
+     * `error` as it is (see `applyDiscovery`). */
+    agentLookup = false,
   ) {
     if (!transport || !discovery || options.cachedOnly) return;
     const pending = new Map<string, CreationRead>();
@@ -2730,7 +2741,7 @@ export function createChannelStore(
               creationReads.delete(id);
           }
         }
-        applyDiscovery(creations);
+        applyDiscovery(creations, agentLookup ? { agentLookup: true } : {});
       }
     })()
       .catch((error) => {
@@ -2758,6 +2769,7 @@ export function createChannelStore(
       scanObservations,
       listing,
       follow,
+      agentLookup = false,
     }: {
       complete?: ReadonlySet<string> | undefined;
       started?: ReadonlyMap<string, RelayEvent>;
@@ -2775,6 +2787,11 @@ export function createChannelStore(
        * `false` when the caller is the follow itself, `"retry"` when it is a
        * read someone asked for, which ignores an earlier stalled follow. */
       follow?: false | "retry";
+      /** An agent's lookup (or a settle for one): what it applies recovers
+       * nothing the viewer's own discovery needs, so the list keeps its status
+       * and error (`error`, `loading`, ...). Live events and the viewer's
+       * lookups clear it, as before. */
+      agentLookup?: boolean;
     } = {},
   ) {
     if (disposed || !transport || !discovery) return;
@@ -2903,9 +2920,14 @@ export function createChannelStore(
       appliedEpoch = epoch;
       const asOf = now();
       const rosterAsOf = complete ? asOf : list.rosterAsOf;
+      // An agent's apply never changes the list's status or error: only the
+      // viewer's own discovery, live events and lookups do.
       setList(
         {
-          status: "ready",
+          status: agentLookup ? list.status : "ready",
+          ...(agentLookup && list.error !== undefined
+            ? { error: list.error }
+            : {}),
           channels,
           ...(coverage ? { coverage } : {}),
           asOf,
@@ -2971,7 +2993,7 @@ export function createChannelStore(
       }
     }
     if (!cached && !disposed && readProof)
-      void readCreations(events).catch(() => {});
+      void readCreations(events, undefined, agentLookup).catch(() => {});
     if (!cached && !disposed && follow !== false)
       followAuthorities(
         events,
@@ -2979,6 +3001,7 @@ export function createChannelStore(
         // A complete scan's omissions that are still in transition have no
         // event to schedule them by.
         complete ? discovery.undecidedMembership() : [],
+        agentLookup,
       );
     if (!disposed && appliedEpoch === epoch) {
       for (const id of unreadable) {
@@ -2996,7 +3019,7 @@ export function createChannelStore(
    * that finds the channel in transition asks again. */
   const followReads = new Map<
     string,
-    { run: Promise<void>; strong: boolean }
+    { run: Promise<ReadonlySet<string>>; strong: boolean }
   >();
   /** NIP-MA: when a follow last ended with a channel no further along, so a
    * relay that doesn't serve the step isn't asked again by every event. A
@@ -3013,6 +3036,7 @@ export function createChannelStore(
     events: readonly RelayEvent[],
     retry: boolean,
     undecided: readonly string[] = [],
+    agentLookup = false,
   ) {
     if (!discovery?.membershipAuthority || options.cachedOnly) return;
     const at = performance.now();
@@ -3037,6 +3061,8 @@ export function createChannelStore(
     for (let offset = 0; offset < ids.length; offset += 128)
       void settle(ids.slice(offset, offset + 128), {
         priority: "background",
+        // The follow an agent's lookup starts is the agent's too.
+        ...(agentLookup ? { agentLookup: true } : {}),
       }).catch(() => {});
   }
   /** NIP-MA: follows these channels' chains until each is settled, or no
@@ -3058,9 +3084,11 @@ export function createChannelStore(
       priority?: "foreground" | "background";
       /** The caller acts on the answer itself; nobody else is told. */
       quiet?: boolean;
+      /** An agent's settle: a list in `error` stays so (see `applyDiscovery`). */
+      agentLookup?: boolean;
     } = {},
-  ): Promise<Map<string, "confirmed" | "failed">> {
-    const outcome = new Map<string, "confirmed" | "failed">();
+  ): Promise<Map<string, SettleOutcome>> {
+    const outcome = new Map<string, SettleOutcome>();
     if (disposed || !transport || !discovery?.membershipAuthority)
       return outcome;
     if (options.cachedOnly) return outcome;
@@ -3090,7 +3118,7 @@ export function createChannelStore(
       const running = open.filter(waitsOn);
       const idle = open.filter((id) => !waitsOn(id));
       const before = new Map(open.map((id) => [id, progress(id)]));
-      const reads: Promise<void>[] = [];
+      const reads: Promise<ReadonlySet<string>>[] = [];
       for (const group of withinBudget(idle, (ids) =>
         owner.rosterCapacity(ids),
       ))
@@ -3101,20 +3129,24 @@ export function createChannelStore(
       const joined = running.map((id) => {
         const run = followReads.get(id)?.run;
         return run?.then(
-          () => {
+          (empty) => {
             if (wantsStrong && outcome.get(id) !== "failed")
-              outcome.set(id, "confirmed");
+              outcome.set(id, empty.has(id) ? "empty" : "confirmed");
           },
           () => {
             if (wantsStrong) outcome.set(id, "failed");
           },
         );
       });
-      await until(Promise.all([...reads, ...joined]), settings.signal);
+      const own = Promise.all(reads);
+      await until(Promise.all([own, ...joined]), settings.signal);
       // Its own reads resolved (a rejection ended this call).
-      if (wantsStrong)
+      if (wantsStrong) {
+        const empty = new Set((await own).flatMap((ids) => [...ids]));
         for (const id of idle)
-          if (outcome.get(id) !== "failed") outcome.set(id, "confirmed");
+          if (outcome.get(id) !== "failed")
+            outcome.set(id, empty.has(id) ? "empty" : "confirmed");
+      }
       if (idle.length && open.every((id) => progress(id) === before.get(id))) {
         for (const id of open) stalledFollows.set(id, performance.now());
         break;
@@ -3148,9 +3180,10 @@ export function createChannelStore(
       signal?: AbortSignal | undefined;
       consistency?: "strong" | undefined;
       priority?: "foreground" | "background";
+      agentLookup?: boolean;
     },
   ) {
-    const run: Promise<void> = readChains(ids, settings).finally(() => {
+    const run = readChains(ids, settings).finally(() => {
       for (const id of ids)
         if (followReads.get(id)?.run === run) followReads.delete(id);
     });
@@ -3158,22 +3191,31 @@ export function createChannelStore(
     for (const id of ids) followReads.set(id, { run, strong });
     return run;
   }
-  /** One step along these channels' chains. */
+  /** One step along these channels' chains. Resolves with the channels this
+   * read, at writer (strong) consistency, asked the roster signer about and got
+   * no list for, while the roster and metadata held stayed what they were when
+   * it began: its own evidence of an empty answer, which a list that lands
+   * while it is in flight outdates (see `judgeUnlisted`). */
   async function readChains(
     ids: readonly string[],
     settings: {
       signal?: AbortSignal | undefined;
       consistency?: "strong" | undefined;
       priority?: "foreground" | "background";
+      agentLookup?: boolean;
     },
-  ) {
-    if (disposed || !transport || !discovery) return;
+  ): Promise<ReadonlySet<string>> {
+    const empty = new Set<string>();
+    if (disposed || !transport || !discovery) return empty;
     const generation = epoch;
     const metadataIds = ids.filter((id) => discovery?.needsMetadata(id));
     const owner = discovery;
     // What this read starts with: it clears nothing owed after this point
     // (the parts of a split read share it).
     const since = owner.snapshot();
+    const versions = (id: string) =>
+      `${owner.rosterVersion(id)?.id}:${owner.metadataVersion(id)?.id}`;
+    const begun = new Map(ids.map((id) => [id, versions(id)]));
     const batches = pairBatches(ids, (id) => owner.rosterAuthors(id));
     const observedAt = now();
     const strong = settings.consistency
@@ -3209,7 +3251,7 @@ export function createChannelStore(
           ...(settings.signal ? { signal: settings.signal } : {}),
         },
       );
-      if (disposed || generation !== epoch) return;
+      if (disposed || generation !== epoch) return empty;
       if (
         batchEvents.filter((event) => event.kind === 39002).length >
           batch.authors.length * batch.ids.length ||
@@ -3247,7 +3289,11 @@ export function createChannelStore(
             discovery?.rosterSignedBy(event),
         ),
       ],
-      { observedAt, follow: false },
+      {
+        observedAt,
+        follow: false,
+        ...(settings.agentLookup ? { agentLookup: true } : {}),
+      },
     );
     // What the read asked, as sent: a step a live list took while it was in
     // flight owes a signer it never asked, and stays owed.
@@ -3260,6 +3306,15 @@ export function createChannelStore(
         since,
         rosters.filter((event) => tag(event, "d") === id),
       );
+    if (settings.consistency === "strong")
+      for (const id of ids)
+        if (
+          (sent.get(id) ?? []).includes(owner.rosterSigner(id)) &&
+          !rosters.some((event) => tag(event, "d") === id) &&
+          versions(id) === begun.get(id)
+        )
+          empty.add(id);
+    return empty;
   }
   /** The viewer's signed rosters among `batch`, at most DISCOVERY_CONFIRM_LIMIT
    * ids, by one exact viewer-scoped read. */
@@ -3346,10 +3401,20 @@ export function createChannelStore(
     // asks the writer, so each channel's signer is confirmed there first,
     // from the held signer without `#p`: a lagging replica can leave a settled
     // chain on a handoff, and the writer holds the list that restored the viewer.
+    const versions = (id: string) =>
+      `${discovery?.rosterVersion(id)?.id}:${discovery?.metadataVersion(id)?.id}`;
+    const began = new Map(ids.map((id) => [id, versions(id)]));
     const read = await settle(
       ids.filter((id) => discovery?.membership(id).status !== "settled"),
       { signal, consistency: "strong", quiet: true },
     );
+    // A writer's empty answer is evidence against the roster held only while
+    // nothing newer has been taken since the read began: a list that landed
+    // meanwhile (a grant, say) outdates it.
+    const gone = (id: string) =>
+      read.get(id) === "empty" &&
+      versions(id) === began.get(id) &&
+      !!discovery?.relayManagedPrivate(id);
     // A channel still `unknown` after the strong metadata read, which came
     // back empty (a viewer removed from a private channel can't read it), with
     // no other key's list held for it, has no authority anyone can show: the
@@ -3364,7 +3429,9 @@ export function createChannelStore(
         !discovery?.holds(id) &&
         (answer?.status === "settled" ||
           (answer?.status === "unknown" &&
-            (!discovery?.membershipAuthority || read.get(id) === "confirmed")))
+            (!discovery?.membershipAuthority ||
+              read.get(id) === "confirmed" ||
+              read.get(id) === "empty")))
       );
     };
     const settled = ids.filter(answerable);
@@ -3395,10 +3462,15 @@ export function createChannelStore(
       (id) => !judged.includes(id) && !unread.includes(id),
     );
     const listed = new Set<string>();
+    const lostEmpty = new Set<string>();
     for (const id of judged) {
       const roster = discovery?.rosterVersion(id);
-      if (roster && hasTag(roster, "p", transport?.viewer ?? ""))
-        listed.add(id);
+      // A relay-managed private channel the writer's read returned nothing
+      // for is gone from the viewer: the roster held is from before.
+      if (roster && hasTag(roster, "p", transport?.viewer ?? "")) {
+        if (gone(id)) lostEmpty.add(id);
+        else listed.add(id);
+      }
     }
     for (
       let offset = 0;
@@ -3416,6 +3488,7 @@ export function createChannelStore(
       (id) =>
         !undecided.includes(id) &&
         !listed.has(id) &&
+        (!lostEmpty.has(id) || gone(id)) &&
         answerable(id) &&
         discovery?.membership(id).signer === signers.get(id),
     );
@@ -3874,6 +3947,8 @@ export function createChannelStore(
   ) {
     if (disposed || !transport || !discovery || options.cachedOnly)
       throw new Error("Relay is unavailable");
+    const agentRead =
+      settings?.viewerLookup === false || settings?.agentLookup === true;
     // `unnamed` also reads an authorized channel whose metadata has not
     // arrived yet (the full pass applies rosters before it reads names):
     // a label lookup needs its creator and labels now, not after the pass.
@@ -4083,6 +4158,8 @@ export function createChannelStore(
         deferPreviewAccessRestored: true,
         observedAt,
         follow: "retry",
+        // An agent's lookup leaves a list in error as it is.
+        ...(agentRead ? { agentLookup: true } : {}),
       },
     );
     // Successful verified lookup may restore the same public version after
@@ -4131,6 +4208,7 @@ export function createChannelStore(
           return current ? [current] : [];
         }),
         settings,
+        agentRead,
       );
   }
   /** Find active public channels the viewer has not joined, by name.
@@ -5379,8 +5457,15 @@ export function createChannelStore(
     refreshRoster,
     membership: (channelId: string) => discovery?.membership(channelId),
     appliedRoster: (channelId: string) => discovery?.rosterVersion(channelId),
-    acceptDiscovery: (events: readonly RelayEvent[]) => {
-      applyDiscovery(events);
+    currentRoster: (channelId: string) => discovery?.currentRoster(channelId),
+    acceptDiscovery: (
+      events: readonly RelayEvent[],
+      lookup?: Pick<ChannelReadOptions, "viewerLookup">,
+    ) => {
+      applyDiscovery(
+        events,
+        lookup?.viewerLookup === false ? { agentLookup: true } : {},
+      );
     },
     superseded: (event: RelayEvent) => discovery?.superseded(event) ?? false,
     settleMembership: (
@@ -5390,6 +5475,9 @@ export function createChannelStore(
       settle(channelIds, {
         ...(options?.signal ? { signal: options.signal } : {}),
         ...(options?.consistency ? { consistency: options.consistency } : {}),
+        ...(options?.viewerLookup === false || options?.agentLookup
+          ? { agentLookup: true }
+          : {}),
       }),
     subscribeList: (listener: Listener, options?: { traffic?: boolean }) =>
       subscribe(listListeners, listener, options?.traffic === false),

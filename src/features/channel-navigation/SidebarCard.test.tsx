@@ -3274,7 +3274,7 @@ it("honors relay activity row state for thread needs-you cues and Next unread wh
       activityMode: "on",
       activityStorage: memoryStorage(
         {
-          v: 1,
+          v: 2,
           marker: "100.5",
           rows: [
             conversationRow(channelId, { unread: true, preview: rootB.id }),

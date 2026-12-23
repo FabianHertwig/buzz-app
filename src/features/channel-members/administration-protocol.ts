@@ -4,6 +4,7 @@ import { channelVisibility } from "../relay/channel-details-protocol.ts";
 import { channelIdentity } from "../relay/channel-labels.ts";
 import type { RelayEvent } from "../relay/events.ts";
 import {
+  agreedElevatedRoles,
   channelTypeTag,
   exactLifecycleTag,
   lifecycleChannelId,
@@ -53,12 +54,14 @@ export function memberAuthority(
   viewer: string,
   relayAuthor: string,
   soloMemberRoleUpdates = false,
+  /** The roster's signer: the channel's membership authority, if any. */
+  rosterAuthor = relayAuthor,
 ): MemberAuthority {
   if (events.some((event) => ![39000, 39001, 39002].includes(event.kind)))
     throw new Error("Unexpected channel membership response");
   const metadata = lifecycleRecord(events, 39000, channelId, relayAuthor);
   const admins = lifecycleRecord(events, 39001, channelId, relayAuthor);
-  const roster = lifecycleRecord(events, 39002, channelId, relayAuthor);
+  const roster = lifecycleRecord(events, 39002, channelId, rosterAuthor);
   if (!metadata || !admins || !roster)
     throw new Error(
       "Current member roles could not be verified. Refresh members and roles.",
@@ -92,31 +95,7 @@ export function memberAuthority(
       ? (role as MemberRole)
       : "unknown";
   }
-  const elevated = new Map<string, string>();
-  for (const entry of admins.tags.filter(([key]) => key === "p")) {
-    const [, key, role] = entry;
-    if (
-      entry.length !== 3 ||
-      !key ||
-      !PUBKEY.test(key) ||
-      (role !== "owner" && role !== "admin") ||
-      elevated.has(key) ||
-      roles[key] !== role
-    )
-      throw new Error(
-        "Member roles are inconsistent. Refresh members and roles.",
-      );
-    elevated.set(key, role);
-  }
-  if (
-    Object.entries(roles).some(
-      ([key, role]) =>
-        (role === "owner" || role === "admin") && elevated.get(key) !== role,
-    )
-  )
-    throw new Error(
-      "Member roles are inconsistent. Refresh members and roles.",
-    );
+  const elevated = agreedElevatedRoles(new Map(Object.entries(roles)), admins);
   const live = archived !== "true";
   // A DM is identified by its people: the relay lets no one remove another
   // person, but lets any person in it remove any agent.

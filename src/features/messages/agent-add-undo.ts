@@ -108,5 +108,7 @@ export async function undoAgentAdd(
   stop();
   if (result.status === "failed")
     throw new Error(result.error ?? "Couldn't remove the agent.");
-  throw new Error("The removal isn't confirmed yet. Check the member list.");
+  throw new Error(
+    result.error ?? "The removal isn't confirmed yet. Check the member list.",
+  );
 }

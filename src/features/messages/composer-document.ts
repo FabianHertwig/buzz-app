@@ -185,6 +185,11 @@ export const composerSchema = new Schema<
          * from `recipient` so a build without quiet mentions, which drops
          * attributes it doesn't know, reads the chip as its plain text. */
         reference: { default: null },
+        /** A recipient a set suggested, as a saved draft keeps it; an open one
+         * has it as an `automatic` `recipient`. Kept apart for the same reason
+         * as `reference`: an earlier build must not notify it as the viewer's
+         * own. See `setAsideSuggestions`. */
+        suggestion: { default: null },
         /** Host-owned `{ uri, label }`; valid only while `source` is its link. */
         resource: { default: null },
         /** A `ComposerToken` whose label is `source`; never a recipient. */
@@ -217,6 +222,8 @@ export const composerSchema = new Schema<
         name: {},
         explicit: { default: null },
         agent: { default: null },
+        automatic: { default: null },
+        seeded: { default: null },
       },
       inclusive: false,
       toDOM: () => ["span", { spellcheck: "false" }, 0],
@@ -462,6 +469,73 @@ function regroupTeams(node: EditorNode): EditorNode {
     );
   }
   return node.copy(Fragment.fromArray(children));
+}
+/** `doc` as a draft saves it: a suggested tag keeps its text, but whom it
+ * notifies moves where a build without suggestions doesn't look. Edited as
+ * text, it is saved as its chip; in code, which holds none, as text alone. */
+function setAsideSuggestions(node: EditorNode): EditorNode {
+  if (node.isLeaf) return node;
+  return node.copy(
+    mapChildren(node, (child) => {
+      const mark = composerSchema.marks.recipient.isInSet(child.marks);
+      const recipient =
+        child.type.name === "token" ? child.attrs.recipient : mark?.attrs;
+      if (recipient?.automatic !== true) return setAsideSuggestions(child);
+      const marks = mark ? mark.removeFromSet(child.marks) : child.marks;
+      if (child.type.name === "token")
+        return child.type.create(
+          { ...child.attrs, recipient: null, suggestion: recipient },
+          null,
+          marks,
+        );
+      return node.type.spec.code || child.text !== `@${recipient.name}`
+        ? child.mark(marks)
+        : composerSchema.nodes.token.create(
+            { source: child.text, suggestion: recipient },
+            null,
+            marks,
+          );
+    }),
+  );
+}
+/** `doc` with each saved suggestion a suggested recipient again. */
+function restoreSuggestions(node: EditorNode): EditorNode {
+  if (node.isLeaf) {
+    if (node.type.name !== "token" || !node.attrs.suggestion) return node;
+    const { pubkey, name, agent } = node.attrs.suggestion;
+    const valid =
+      !node.attrs.recipient &&
+      typeof pubkey === "string" &&
+      /^[0-9a-f]{64}$/.test(pubkey) &&
+      typeof name === "string" &&
+      node.attrs.source === `@${name}`;
+    return node.type.create(
+      {
+        ...node.attrs,
+        suggestion: null,
+        ...(valid
+          ? {
+              recipient: {
+                pubkey,
+                name,
+                ...(agent === true ? { agent } : {}),
+                automatic: true,
+              },
+            }
+          : {}),
+      },
+      null,
+      node.marks,
+    );
+  }
+  return node.copy(mapChildren(node, restoreSuggestions));
+}
+function mapChildren(node: EditorNode, map: (child: EditorNode) => EditorNode) {
+  const children: EditorNode[] = [];
+  node.forEach((child) => {
+    children.push(map(child));
+  });
+  return Fragment.fromArray(children);
 }
 /** A source token's mention attributes from the draft's recipients on its
  * range: a team when they name one, else the one recipient. */
@@ -815,7 +889,9 @@ function project(doc: EditorNode) {
         previous?.end === start &&
         previous.pubkey === identity.attrs.pubkey &&
         !!previous.explicit === (identity.attrs.explicit === true) &&
-        !!previous.agent === (identity.attrs.agent === true)
+        !!previous.agent === (identity.attrs.agent === true) &&
+        !!previous.automatic === (identity.attrs.automatic === true) &&
+        !!previous.seeded === (identity.attrs.seeded === true)
       )
         recipients[recipients.length - 1] = { ...previous, end: text.length };
       else
@@ -824,6 +900,8 @@ function project(doc: EditorNode) {
           name: identity.attrs.name,
           ...(identity.attrs.explicit === true ? { explicit: true } : {}),
           ...(identity.attrs.agent === true ? { agent: true } : {}),
+          ...(identity.attrs.automatic === true ? { automatic: true } : {}),
+          ...(identity.attrs.seeded === true ? { seeded: true } : {}),
           start,
           end: text.length,
         });
@@ -866,6 +944,7 @@ function project(doc: EditorNode) {
   for (let i = 1; i < positions.length; i++)
     positions[i] = Math.max(positions[i] ?? 0, positions[i - 1] ?? 0);
   positions[positions.length - 1] = text.length;
+  const saved = teamed ? splitTeams(doc) : doc;
   return {
     draft: {
       text,
@@ -874,7 +953,10 @@ function project(doc: EditorNode) {
       ...(pending.length ? { pending } : {}),
       document: {
         version: 1,
-        content: (teamed ? splitTeams(doc) : doc).toJSON(),
+        content: (recipients.some((person) => person.automatic)
+          ? setAsideSuggestions(saved)
+          : saved
+        ).toJSON(),
       },
     } satisfies MentionDraft,
     positions,
@@ -1029,6 +1111,7 @@ function read(
           ("recipient" in node.attrs && node.attrs.recipient) ||
           ("team" in node.attrs && node.attrs.team) ||
           ("reference" in node.attrs && node.attrs.reference) ||
+          ("suggestion" in node.attrs && node.attrs.suggestion) ||
           ("resource" in node.attrs && node.attrs.resource) ||
           ("pending" in node.attrs && node.attrs.pending)
         )
@@ -1043,7 +1126,9 @@ function read(
     }
   }
   try {
-    const doc = regroupTeams(composerSchema.nodeFromJSON(value.content));
+    const doc = regroupTeams(
+      restoreSuggestions(composerSchema.nodeFromJSON(value.content)),
+    );
     if (doc.type !== composerSchema.nodes.doc) return;
     doc.check();
     return doc;

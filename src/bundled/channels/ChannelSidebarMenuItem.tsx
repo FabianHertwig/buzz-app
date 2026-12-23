@@ -45,16 +45,16 @@ export function ChannelSidebarMenuItem({
       </span>
       <MenuTrailing>
         <span className={styles.channelMenuIndicators}>
-          <span className={styles.indicatorStack}>
-            <span className={styles.indicatorLayer}>
-              <UnreadBadge session={session} channelId={channel.id} dm={dm} />
-            </span>
+          <span className={styles.indicatorRow}>
             <WorkingAgentsBadge
               agents={agents}
               profiles={agentProfiles}
               channelName={channel.name}
               waiting={waiting}
             />
+            <span className={styles.indicatorLayer}>
+              <UnreadBadge session={session} channelId={channel.id} dm={dm} />
+            </span>
           </span>
           {selected && <CheckIcon size={14} />}
         </span>

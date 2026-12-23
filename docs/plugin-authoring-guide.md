@@ -337,6 +337,14 @@ In a Solo channel group, entries follow **View channel details**. An optional
 `icon` supplies decorative artwork and `hint` adds short help on focus or hover.
 The host rechecks the row’s channel membership before calling `onSelect`.
 
+While a menu is open, Buzz keeps your items in place so a click can't land on
+the wrong one. An item you stop offering, or give a new label, becomes
+unavailable and does nothing. An item you add shows the next time the menu
+opens. Other items run the callback from your latest render. This covers
+`menuActions` on `ui.Conversation`, the menu items from `headerMenuActions`,
+`headerLeading` and `headerCreateAction` on `ui.Workspace` and
+`ui.ChannelGroup`, and those from `rowControls` on `ui.ChannelGroup`.
+
 Check `teamRowChannelGroups === true` on the region handle that
 `registerSource` returns before passing `placement: "team-row"` to
 `ui.ChannelGroup`. The group's disclosure, create action and content
@@ -438,7 +446,9 @@ indicator. Files and voice notes also wait for the release. Clear it once you co
 confirmed `target` in the same render if it changed. Text typed in the main
 composer while held belongs to the workspace `id`, not to a conversation. On
 release, the host adds it to the confirmed target's draft, after any saved
-text. If you never release, it stays with that `id` only, so give each page
+text. A saved draft keeps its recipients, including a deliberately empty
+audience: automatic suggestions from the held composer do not join them.
+Mentions explicitly inserted while held are retained. If you never release, it stays with that `id` only, so give each page
 or item its own `id`. On an older host, wait to mount the workspace until you
 confirm the target.
 
@@ -1050,6 +1060,48 @@ visit stay the same. Back and Forward recheck
 access and resolve the link again. Settings resumes an ordinary Channels visit.
 If Settings covered a contributed page, Buzz rechecks the link and preserves the
 page's local state when the same page and route return.
+
+## Notification sound selection
+
+On hosts with `notifications.soundSelector`, a plugin can choose a bundled sound
+for an existing alert without producing another notification. Check the capability
+before registering. Keep the selector synchronous and side-effect-free:
+
+```js
+ctx.notifications.soundSelector({
+  id: "sound-choice",
+  select({ target, category }) {
+    if (target.kind === "conversation" && category === "mention") return "ping";
+    return undefined; // Keep the category default.
+  },
+});
+```
+
+Selectors run only after OS acceptance and all existing eligibility and audio
+checks. They cannot enable a disabled category, override Mute, the master alerts
+or Sound switches, or a category set to Silent. Names come from
+`notifications.soundNames()`; Silent is not a selectable override. The first
+valid name in ascending JavaScript code-unit order of the full `pluginId/id`
+contribution key wins; throws, unsupported values and `undefined` decline.
+Disabling or removing a selector restores the default, including for an OS
+submission still in flight. No choices are stored by
+the host: plugins own their UI and personal persistence.
+
+**Trust and metadata:** any installed plugin that injects `notifications` can
+register a selector. Its callback may receive the target (including account,
+community, conversation and message identifiers when present) and category of any
+alert that reaches this audio-selection stage, not just categories the plugin
+registered. Selection stops at the first valid choice, so this is not a complete
+alert feed. The synchronous, side-effect-free requirement is an author contract,
+not enforced isolation or a new permission boundary. As with other unsandboxed
+plugin APIs, install only authors you trust with your account and computer; see
+[plugin trust](plugins.md#trust).
+
+For a user-initiated preview, call `notifications.previewSound(name)`. Its return
+value stops the preview; call it before another preview and when its UI closes or
+changes conversation/community. The host also stops it on account changes,
+master alerts/Sound off, completion and plugin disposal. Previewing sends no OS
+notification. These methods are part of the existing `Notifications` author type.
 
 ## Quiet agent conversations
 
@@ -1885,6 +1937,60 @@ change.
 - Buzz asks defaults in contribution-key order and uses the first answer it
   can tag. Any other answer, or a throw, passes to the next.
 - Older hosts lack the method, so call it as `registerComposerDefault?.()`.
+
+When `ctx.conversation.composerRecipientSets === true`, `recipient` can also
+answer an array of pubkeys or `{ source: "latest-message" }`. Arrays replace the
+automatic recipients as a set. An empty array, or one with no currently eligible
+members, claims the default and leaves it empty, rather than trying another
+contribution. `undefined` still yields to later contributions and normal history.
+The first contribution in key order wins; throws and unrecognized answers yield.
+
+The latest-message source uses only the eligible agents tagged by the viewer's
+latest message in that conversation, respecting **Remember mentioned agents**.
+It never searches earlier messages, uses another person's or agent's message, or
+uses a Solo chat's member or main-agent fallback. No message, no eligible tags,
+or history still loading means empty.
+
+In a long conversation the viewer's latest message may be older than the loaded
+messages. `ctx.conversation.latestMessageLookup` names the places where Buzz
+looks it up: `thread`, `channel` (which includes DMs) and `solo`. There a reply
+stays empty until the lookup ends, then follows that message while untouched. If
+the lookup fails, it follows the viewer's latest loaded message, or stays empty
+without one. In a channel or Solo chat Buzz checks the viewer's newest 50
+messages, thread replies included. If all of them are thread replies, it can't
+tell, and the reply stays empty too. Where a place is missing, empty can also
+mean the message is not loaded, so answer your own default there if empty would
+be wrong.
+
+Later history, membership and name evidence may update an untouched prefill,
+including the Solo toolbar. A follow-up left after sending can seed again when
+reopened. Typing, clearing, attachments, manual picks and saved drafts keep
+their own recipients; a Solo toolbar that still holds no one takes the set. A
+Solo toolbar saves only agents the viewer picked: an unsent draft reopens with
+the agents the set answers then, never one that is not in the chat.
+New chats and message edits are unaffected; normal admission and send checks
+still apply. An array over the 32-recipient limit leaves the automatic audience
+empty. In an agent-only Solo chat an empty set requires the viewer to choose an
+agent before sending.
+
+For example, a contacts integration can answer `[contactKey]`, and `undefined`
+while no contact is selected. Answer `[]` only to address no one on purpose: it
+also stops every later contribution and Buzz's own suggestions. An unrelated
+handoff integration can answer `{ source: "latest-message" }` to keep the last
+message's agent audience. Each decides when to contribute and owns its wording.
+Check the marker first: an older host ignores either form and asks the next
+contribution.
+
+Once no contribution answers, Buzz's ordinary rules apply again. A message box
+the viewer cleared can then start with the agents of their latest message the
+next time it is shown.
+
+The bundled Workspace provider exposes the same forms through its
+`composerDefault` prop when
+`ctx.conversation.workspaceSlots?.composerRecipientSets === true`. They affect
+only that workspace's main conversation or thread; adjacent conversations and
+other views keep their own defaults. A custom Workspace provider advertises this
+marker only if it implements the contract.
 
 ## Attention of hosted agents
 

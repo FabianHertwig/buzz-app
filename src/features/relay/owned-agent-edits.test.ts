@@ -394,7 +394,7 @@ it("lets the original author preserve attachments from a verified owner edit", (
   });
 });
 
-it("lets the original agent forward a reply with verified owner-edited media", () => {
+it("lets the original agent forward a reply with verified owner-edited media", async () => {
   const author = keypair(),
     owner = keypair();
   const media = ["imeta", "url https://example.test/image.png", "m image/png"];
@@ -432,7 +432,7 @@ it("lets the original agent forward a reply with verified owner-edited media", (
   })[0];
   assert(row);
   expect(row.attachmentSourceId).toBe(source.id);
-  expect(messages.sendToChannel(row)).toBe("forwarded");
+  await expect(messages.sendToChannel(row)).resolves.toBe("forwarded");
   expect(send).toHaveBeenCalledWith(
     expect.objectContaining({
       kind: 9,
@@ -441,7 +441,7 @@ it("lets the original agent forward a reply with verified owner-edited media", (
     }),
   );
   verified = false;
-  expect(() => messages.sendToChannel(row)).toThrow(
+  await expect(messages.sendToChannel(row)).rejects.toThrow(
     "Reload the message attachments",
   );
 });

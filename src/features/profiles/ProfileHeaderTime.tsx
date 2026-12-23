@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import type { RelaySession } from "../relay/session";
 import { ProfileLocalTime } from "./ProfileLocalTime";
 
-/** Compact clock and relative offset for full and hover profile headers. */
+/** Local time for full and hover profile headers. */
 export function ProfileHeaderTime({
   session,
   pubkey,
@@ -16,7 +16,6 @@ export function ProfileHeaderTime({
   );
   return (
     <ProfileLocalTime
-      inlineDetails
       timeZone={timeZone}
       className="text-body-sm text-secondary"
     />

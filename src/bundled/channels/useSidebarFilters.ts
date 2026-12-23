@@ -5,6 +5,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { subscribeTogether } from "../../features/channel-navigation/useSidebarRowUnread";
 import { DEFAULT_ACTIVE_WINDOW_SECONDS } from "../../features/relay/sidebar-preferences";
 import {
   type MentionActivityItem,
@@ -102,14 +103,12 @@ function useShownUnreads(unread: UnreadCapability, targets: string) {
     [targets],
   );
   const subscribe = useCallback(
-    (listener: () => void) => {
-      const stops = channels.map(([channelId]) =>
-        unread.subscribe({ kind: "channel", channelId }, listener),
-      );
-      return () => {
-        for (const stop of stops) stop();
-      };
-    },
+    (listener: () => void) =>
+      subscribeTogether(listener, (notify) =>
+        channels.map(([channelId]) =>
+          unread.subscribe({ kind: "channel", channelId }, notify),
+        ),
+      ),
     [channels, unread],
   );
   const snapshot = useCallback(
@@ -167,15 +166,13 @@ export function useUnreadChannelIds(
     [ids],
   );
   const subscribe = useCallback(
-    (listener: () => void) => {
-      const stops = targets.flatMap((target) => [
-        unread.subscribe(target, listener),
-        unread.subscribeActivity(target.channelId, listener),
-      ]);
-      return () => {
-        for (const stop of stops) stop();
-      };
-    },
+    (listener: () => void) =>
+      subscribeTogether(listener, (notify) =>
+        targets.flatMap((target) => [
+          unread.subscribe(target, notify),
+          unread.subscribeActivity(target.channelId, notify),
+        ]),
+      ),
     [targets, unread],
   );
   const snapshot = useCallback(
@@ -210,15 +207,13 @@ export function useUnreadThreadOnly(unread: UnreadCapability, targets: string) {
     [targets],
   );
   const subscribe = useCallback(
-    (listener: () => void) => {
-      const stops = channels.flatMap(([channelId]) => [
-        unread.subscribe({ kind: "channel", channelId }, listener),
-        unread.subscribeActivity(channelId, listener),
-      ]);
-      return () => {
-        for (const stop of stops) stop();
-      };
-    },
+    (listener: () => void) =>
+      subscribeTogether(listener, (notify) =>
+        channels.flatMap(([channelId]) => [
+          unread.subscribe({ kind: "channel", channelId }, notify),
+          unread.subscribeActivity(channelId, notify),
+        ]),
+      ),
     [channels, unread],
   );
   const snapshot = useCallback(
@@ -271,15 +266,13 @@ export type UnreadReason = Readonly<{
 export function useUnreadReasons(unread: UnreadCapability, ids: string) {
   const channels = useMemo(() => JSON.parse(ids) as string[], [ids]);
   const subscribe = useCallback(
-    (listener: () => void) => {
-      const stops = channels.flatMap((channelId) => [
-        unread.subscribeActivity(channelId, listener),
-        unread.subscribe({ kind: "channel", channelId }, listener),
-      ]);
-      return () => {
-        for (const stop of stops) stop();
-      };
-    },
+    (listener: () => void) =>
+      subscribeTogether(listener, (notify) =>
+        channels.flatMap((channelId) => [
+          unread.subscribeActivity(channelId, notify),
+          unread.subscribe({ kind: "channel", channelId }, notify),
+        ]),
+      ),
     [channels, unread],
   );
   const snapshot = useCallback(

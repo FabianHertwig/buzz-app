@@ -3,9 +3,15 @@ import type { RelayReader } from "../relay/reader";
 import { retryRead } from "../relay/read-retry";
 import type { ReadTransport } from "../relay/transport";
 import { newer, type RelayEvent } from "../relay/events";
+import {
+  currentStateFilters,
+  decidedFrom,
+  type HeldAnswer,
+} from "../relay/held-answer";
 import { attestedOwner } from "../agents/owner-attestation";
 import { foldProfiles } from "../relay/profiles";
 import { PublishRejected } from "../relay/outbox";
+import { pendingReceipt } from "../relay/membership-authority";
 import { lifecycleChannelId } from "../relay/channel-lifecycle-protocol";
 import {
   authorizeMemberChange,
@@ -27,7 +33,9 @@ export type MemberAdministrationState = Readonly<{
   authority: MemberAuthority;
   operation?: Readonly<{
     change: MemberChange;
-    status: "pending" | "uncertain" | "confirmed" | "failed";
+    /** `requested`: the channel has a membership authority (NIP-MA), and the
+     * relay stored the change as a request for it to decide. */
+    status: "pending" | "uncertain" | "confirmed" | "requested" | "failed";
   }>;
   error?: string | undefined;
 }>;
@@ -53,6 +61,8 @@ export function createMemberAdministration({
   writer,
   viewer,
   relayAuthor,
+  rosterAuthors,
+  held,
   canAccess,
   acceptDiscovery,
 }: {
@@ -60,6 +70,18 @@ export function createMemberAdministration({
   writer?: ReadTransport["memberAdministration"];
   viewer: string;
   relayAuthor: string;
+  /** The keys whose kind:39002 can be a channel's roster (its membership
+   * authority under NIP-MA, else the relay; during a handoff the outgoing
+   * authority too, until the next one publishes), once the channel's chain has
+   * caught up with the relay. Rejects while it hasn't, or can't be settled:
+   * membership is then unknown, and the caller reports the change as
+   * unconfirmed, to retry. */
+  rosterAuthors?:
+    | ((id: string, signal?: AbortSignal) => Promise<readonly string[]>)
+    | undefined;
+  /** What discovery holds for a channel's roster, to decide from after a
+   * response was applied; without it the response itself decides. */
+  held?: HeldAnswer | undefined;
   canAccess(id: string): boolean;
   acceptDiscovery(events: readonly RelayEvent[]): void;
 }) {
@@ -84,26 +106,34 @@ export function createMemberAdministration({
     assertAccess(id);
     if (!reader)
       throw new Error("Member roles are unavailable on this connection.");
+    // One lookup: the read and its validation must name the same keys.
+    const authors = rosterAuthors
+      ? await rosterAuthors(id, signal)
+      : [relayAuthor];
     const events = await reader.read(
-      [39000, 39001, 39002].map((kind) => ({
-        kinds: [kind],
-        consistency: "strong" as const,
-        authors: [relayAuthor],
-        "#d": [id],
-        limit: 1,
-      })),
+      currentStateFilters(held, id, relayAuthor, authors),
       { signal, fresh: true, priority: "foreground" },
     );
     signal.throwIfAborted();
     assertAccess(id);
-    return {
+    // Roles come from the roster discovery holds once the response is applied.
+    const decided = decidedFrom(
+      held,
+      acceptDiscovery,
+      id,
+      authors,
+      relayAuthor,
       events,
+    );
+    return {
+      events: decided.events,
       authority: memberAuthority(
-        events,
+        decided.events,
         id,
         viewer,
         relayAuthor,
         writer?.soloMemberRoleUpdates === true,
+        decided.signer,
       ),
     };
   }
@@ -315,7 +345,18 @@ export function createMemberAdministration({
             throw new DOMException("Member change cancelled", "AbortError");
           publicationStarted = true;
           publishing.add(id);
-          await writer.publish(signed, signal);
+          const receipt = await writer.publish(signed, signal);
+          if (pendingReceipt(receipt)) {
+            // Stored, not applied: there is nothing to read back.
+            if (current())
+              emit(id, {
+                ...previous,
+                status: "ready",
+                error: undefined,
+                operation: { change, status: "requested" },
+              });
+            return;
+          }
           // Acceptance is not proof; delayed side effects use explicit readback,
           // not a privileged outbox or an automatic retry loop.
           const result = await read(id, signal);
@@ -399,7 +440,8 @@ type MemberAdministration = ReturnType<
 /** A member change's outcome. `uncertain`: published, but readback could not
  * confirm it; it is not sent again. */
 export type MemberResult = Readonly<{
-  status: "confirmed" | "failed" | "uncertain";
+  /** `requested`: stored for the channel's membership authority to decide. */
+  status: "confirmed" | "failed" | "uncertain" | "requested";
   error?: string;
 }>;
 
@@ -438,7 +480,12 @@ export async function administerMember(
     operation.status === "pending"
   )
     return { status: "uncertain" };
-  return operation.status === "confirmed"
-    ? { status: "confirmed" }
-    : { status: operation.status, ...(error ? { error } : {}) };
+  if (operation.status === "confirmed") return { status: "confirmed" };
+  // Callers that need the change applied report this as their failure.
+  if (operation.status === "requested")
+    return {
+      status: "requested",
+      error: "Requested; the channel's membership authority decides.",
+    };
+  return { status: operation.status, ...(error ? { error } : {}) };
 }

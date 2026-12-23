@@ -166,3 +166,31 @@ it("Undo reports a removal the relay refused and stops nothing more", async () =
   work.start("message");
   expect(work.interrupt).not.toHaveBeenCalled();
 });
+
+it("Undo says a removal the channel's membership authority must decide was requested", async () => {
+  const work = activity();
+  const admin = administration();
+  const removal = { pubkey: agent, expectedRole: "bot", role: "remove" };
+  admin.run.mockResolvedValueOnce(undefined);
+  const ready = admin.snapshot();
+  await expect(
+    undoAgentAdd(
+      {
+        agentActivity: work,
+        memberAdministration: {
+          ...admin,
+          snapshot: () => ({
+            ...ready,
+            operation: { change: removal, status: "requested" },
+          }),
+        },
+      } as never,
+      undefined,
+      channelId,
+      agent,
+      sent,
+    ),
+  ).rejects.toThrow(/requested/i);
+  // The agent is still a member, so its turn is its own.
+  expect(work.listeners.size).toBe(0);
+});

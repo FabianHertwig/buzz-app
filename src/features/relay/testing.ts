@@ -447,6 +447,10 @@ export function archiveRelay(
   const archived = new Set<string>();
   /** Channel IDs whose metadata is archived; the relay refuses 9001 there. */
   const archivedChannels = new Set<string>();
+  /** Each channel's `t`, such as "dm"; none carries no type. */
+  const channelTypes: Record<string, string> = {};
+  /** Roles the rosters carry, by channel then key; none carries no role. */
+  const channelRoles: Record<string, Record<string, string>> = {};
   /** NIP-09 coordinates the relay accepted for deletion. */
   const deleted = new Set<string>();
   const published: RelayEvent[] = [];
@@ -469,7 +473,13 @@ export function archiveRelay(
       kind: 39002,
       created_at: time,
       content: "",
-      tags: [["d", id], ...(channels[id] ?? []).map((key) => ["p", key])],
+      tags: [
+        ["d", id],
+        ...(channels[id] ?? []).map((key) => {
+          const role = channelRoles[id]?.[key];
+          return role ? ["p", key, "", role] : ["p", key];
+        }),
+      ],
     });
   const snapshot = () =>
     signed(relay, {
@@ -512,6 +522,7 @@ export function archiveRelay(
                   ["d", id],
                   ["name", id.slice(0, 8)],
                   ...(archivedChannels.has(id) ? [["archived", "true"]] : []),
+                  ...(channelTypes[id] ? [["t", channelTypes[id]]] : []),
                 ],
               }),
             );
@@ -551,10 +562,12 @@ export function archiveRelay(
           published.pop();
           throw new PublishRejected("invalid: channel is archived");
         }
-        channels[tag("h")] = (channels[tag("h")] ?? []).filter(
-          (key) => key !== tag("p"),
-        );
-        time += 1;
+        const refusal = removalRefusal(tag("h"), event.pubkey, tag("p"));
+        if (refusal) {
+          published.pop();
+          throw new PublishRejected(refusal);
+        }
+        leaveChannel(tag("h"), tag("p"));
       },
     },
     identityArchive: {
@@ -597,6 +610,43 @@ export function archiveRelay(
       );
     return (await names(event.tags)) && (await names(profile?.tags));
   }
+  const roleIn = (id: string, key: string) => channelRoles[id]?.[key];
+  /** The relay's kind 9001 rules on owners: nobody removes the last one, and
+   * only an owner removes another. */
+  function removalRefusal(id: string, actor: string, target: string) {
+    if (roleIn(id, target) !== "owner") return undefined;
+    if (actor !== target)
+      return roleIn(id, actor) === "owner"
+        ? undefined
+        : "restricted: actor not authorized";
+    const owners = (channels[id] ?? []).filter(
+      (key) => roleIn(id, key) === "owner",
+    );
+    return owners.length === 1
+      ? "restricted: cannot remove the last owner"
+      : undefined;
+  }
+  function leaveChannel(id: string, key: string) {
+    channels[id] = (channels[id] ?? []).filter((member) => member !== key);
+    delete channelRoles[id]?.[key];
+    time += 1;
+  }
+  /** An agent's own kind 9001, under the same rules. */
+  const leaveAs = async (key: string, id: string) => {
+    const refusal = removalRefusal(id, key, key);
+    if (refusal) throw new PublishRejected(refusal);
+    leaveChannel(id, key);
+  };
+  /** An agent's own kind 9000 making `target` an owner, which only an owner
+   * may. */
+  const makeOwnerAs = async (key: string, id: string, target: string) => {
+    if (roleIn(id, key) !== "owner")
+      throw new PublishRejected(
+        "restricted: only owners may grant ownership or change an owner's role",
+      );
+    channelRoles[id] = { ...channelRoles[id], [target]: "owner" };
+    time += 1;
+  };
   const publishProfile = (event: RelayEvent) => {
     live.push(event);
   };
@@ -619,6 +669,10 @@ export function archiveRelay(
     signedBy,
     script,
     channels,
+    channelRoles,
+    channelTypes,
+    leaveAs,
+    makeOwnerAs,
     archivedChannels,
     removal,
     deleted,

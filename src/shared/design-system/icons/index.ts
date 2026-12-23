@@ -621,6 +621,8 @@ export const PhoneIcon = defineIcon("tabler", TablerPhoneIcon);
 
 import TablerFoldIcon from "@tabler/icons-react/dist/esm/icons/IconFold.mjs";
 export const FoldIcon = defineIcon("tabler", TablerFoldIcon);
+import TablerUnfoldIcon from "@tabler/icons-react/dist/esm/icons/IconArrowsMoveVertical.mjs";
+export const UnfoldIcon = defineIcon("tabler", TablerUnfoldIcon);
 
 import TablerCircleDottedIcon from "@tabler/icons-react/dist/esm/icons/IconCircleDotted.mjs";
 export const CircleDottedIcon = defineIcon("tabler", TablerCircleDottedIcon);

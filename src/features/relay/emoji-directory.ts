@@ -16,7 +16,7 @@ import { eventDto, newer, type RelayEvent } from "./events";
 import { relayRefusal } from "./outbox";
 import type { Priority, RelayReader } from "./reader";
 import type { RelayWriter } from "./transport";
-import { freezeArray } from "../../shared/freeze-array.ts";
+import { freezeArray, publishStable } from "../../shared/freeze-array.ts";
 
 export type EmojiSnapshot = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
@@ -115,7 +115,7 @@ export function createEmojiDirectory(
     }
     if (!changed) return;
     publish({
-      entries: freezeArray(
+      entries: publishStable(
         communityEmoji([...sets.values()].map(({ event }) => event)),
       ),
       mine: viewer

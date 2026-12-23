@@ -1321,8 +1321,18 @@ it("shows a channel group's row controls after its Team row's name, in order", a
     await user.click(screen.getByRole("menuitem", { name: "Open status" }));
     expect(openStatus).toHaveBeenCalledTimes(2);
 
-    // The controls and their menu item use the plugin's wording.
+    // An open menu keeps a control's old item in place, but unavailable.
+    await openActions();
     await act(() => setControls?.("renamed"));
+    const replaced = screen.getAllByRole("menuitem")[0] as HTMLElement;
+    expect(replaced).toHaveAccessibleName("Open status");
+    await user.click(replaced);
+    expect(replaced).toBeVisible();
+    expect(openStatus).toHaveBeenCalledTimes(2);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(replaced).not.toBeInTheDocument());
+
+    // The controls and their menu item use the plugin's wording.
     const renamed = screen.getByRole("button", {
       name: "Open health: Source",
     });

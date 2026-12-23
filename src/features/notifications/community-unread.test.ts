@@ -13,7 +13,7 @@ import {
   type UnreadGates,
 } from "./community-unread";
 import { soloConversation } from "../../bundled/focus/status";
-import type { ActivityTotals } from "../relay/activity-api";
+import type { ActivityRow, ActivityTotals } from "../relay/activity-api";
 import type { ActivityState } from "../relay/activity-store";
 
 const viewer = "a".repeat(64);
@@ -78,6 +78,10 @@ function fakeSession() {
     },
   };
   const session = {
+    channelLifecycle: {
+      snapshot: () => ({ hidden: [] }),
+      subscribe: signal().subscribe,
+    },
     live: {
       snapshot: () => ({ status: liveStatus, routes: [] }),
       subscribe: live.subscribe,
@@ -858,6 +862,96 @@ it("a session on /buzz/v1 publishes from its totals and follows their changes", 
   state = relayState(relayTotals());
   changes.emit();
   expect(published()).toEqual({ unread: false, attention: 0 });
+});
+
+it("on /buzz/v1, a gate leaves out the conversations it blocks until it lifts", () => {
+  const fake = fakeSession();
+  const changes = signal();
+  const gate = signal();
+  const row = (kind: ActivityRow["kind"], id: string, channelId = id) =>
+    ({ kind, id, channelId, unread: true }) as ActivityRow;
+  const rows = (...listed: ActivityRow[]) =>
+    new Map(listed.map((item) => [item.id, item]));
+  const team = row("channel", "team");
+  let state: ActivityState = {
+    ...relayState(relayTotals({ channel: 1, mention: 1 })),
+    rows: rows(team),
+  };
+  Object.assign(fake.session, {
+    relayActivity: {
+      mode: "on",
+      snapshot: () => state,
+      subscribe: changes.subscribe,
+    },
+  });
+  let focus = false;
+  const publish = vi.fn<(state: CommunityUnread | undefined) => void>();
+  cleanups.push(
+    observeCommunityUnread(fake.session, viewer, one, publish, {
+      allows: (target) =>
+        !focus ||
+        (target.kind === "conversation" && target.channelId === "solo"),
+      subscribe: gate.subscribe,
+    }),
+  );
+  const published = () => publish.mock.lastCall?.[0];
+  fake.join("team", "solo");
+  expect(published()).toEqual({ unread: true, attention: 1 });
+  focus = true;
+  gate.emit();
+  expect(published()).toEqual({ unread: false, attention: 0 });
+  // A thread reply in an allowed chat still counts.
+  state = {
+    ...relayState(relayTotals({ channel: 1, thread: 2, mention: 1 })),
+    rows: rows(
+      team,
+      row("thread", "reply", "solo"),
+      row("thread", "other", "team"),
+    ),
+  };
+  changes.emit();
+  expect(published()).toEqual({ unread: true, attention: 1 });
+  focus = false;
+  gate.emit();
+  expect(published()).toEqual({ unread: true, attention: 3 });
+});
+
+it("a gate keeps hidden DMs and their threads out of relay badges", () => {
+  const fake = fakeSession();
+  fake.join("team");
+  fake.channelType("dm", "dm");
+  const visibility = signal();
+  const changes = signal();
+  let hidden: string[] = [];
+  const rows = new Map<string, ActivityRow>([
+    ["dm", { kind: "dm", channelId: "dm", unread: true } as ActivityRow],
+    ["reply", { kind: "thread", channelId: "dm", unread: true } as ActivityRow],
+  ]);
+  let state = { ...relayState(relayTotals()), rows };
+  Object.assign(fake.session, {
+    channelLifecycle: {
+      snapshot: () => ({ hidden }),
+      subscribe: visibility.subscribe,
+    },
+    relayActivity: {
+      mode: "on",
+      snapshot: () => state,
+      subscribe: changes.subscribe,
+    },
+  });
+  const published = observe(fake, (id) => id !== "team");
+  // Before visibility loads, the relay already excludes hidden rows.
+  expect.soft(published()).toEqual({ unread: false, attention: 0 });
+  // Positive totals can belong to other conversations outside this page.
+  state = { ...relayState(relayTotals({ dm: 1, thread: 1 })), rows };
+  changes.emit();
+  expect(published()).toEqual({ unread: true, attention: 2 });
+  hidden = ["dm"];
+  visibility.emit();
+  expect.soft(published()).toEqual({ unread: false, attention: 0 });
+  hidden = [];
+  visibility.emit();
+  expect(published()).toEqual({ unread: true, attention: 2 });
 });
 
 it("a session in shadow mode keeps publishing the NIP-RS badge", () => {

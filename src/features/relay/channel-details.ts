@@ -5,6 +5,11 @@ import type { ChannelQueries, ChannelSummary } from "./contracts";
 import { retryRead } from "./read-retry";
 import type { RelayWriter } from "./transport";
 import type { RelayEvent } from "./events";
+import {
+  currentStateFilters,
+  decidedFrom,
+  type HeldAnswer,
+} from "./held-answer";
 import { PublishRejected } from "./outbox";
 import { lifecycleChannelId } from "./channel-lifecycle-protocol";
 import {
@@ -93,6 +98,8 @@ export function createChannelDetails({
   labels = false,
   viewer,
   relayAuthor,
+  rosterAuthors,
+  held,
   canAccess,
   acceptDiscovery,
 }: {
@@ -102,6 +109,18 @@ export function createChannelDetails({
   labels?: boolean;
   viewer: string;
   relayAuthor: string;
+  /** The keys whose kind:39002 can be a channel's roster (its membership
+   * authority under NIP-MA, else the relay; during a handoff the outgoing
+   * authority too, until the next one publishes), once the channel's chain has
+   * caught up with the relay. Rejects while it hasn't, or can't be settled:
+   * membership is then unknown, and the caller reports the change as
+   * unconfirmed, to retry. */
+  rosterAuthors?:
+    | ((id: string, signal?: AbortSignal) => Promise<readonly string[]>)
+    | undefined;
+  /** What discovery holds for a channel's roster, to decide from after a
+   * response was applied; without it the response itself decides. */
+  held?: HeldAnswer | undefined;
   canAccess(id: string): boolean;
   acceptDiscovery(events: readonly RelayEvent[]): void;
 }) {
@@ -176,21 +195,33 @@ export function createChannelDetails({
     if (!reader)
       throw new Error("Channel editing is unavailable on this connection.");
     assertAccess(id);
+    // One lookup: the read and its validation must name the same keys.
+    const authors = rosterAuthors
+      ? await rosterAuthors(id, signal)
+      : [relayAuthor];
     const events = await reader.read(
-      [39000, 39001, 39002].map((kind) => ({
-        kinds: [kind],
-        consistency: "strong" as const,
-        authors: [relayAuthor],
-        "#d": [id],
-        limit: 1,
-      })),
+      currentStateFilters(held, id, relayAuthor, authors),
       { signal, fresh: true, priority: "foreground" },
     );
     signal.throwIfAborted();
     assertAccess(id);
     if (events.some((event) => ![39000, 39001, 39002].includes(event.kind)))
       throw new Error("Unexpected channel details response.");
-    return detailsSettings(events, id, viewer, relayAuthor);
+    const decided = decidedFrom(
+      held,
+      acceptDiscovery,
+      id,
+      authors,
+      relayAuthor,
+      events,
+    );
+    return detailsSettings(
+      decided.events,
+      id,
+      viewer,
+      relayAuthor,
+      decided.signer,
+    );
   }
   async function confirm(
     id: string,

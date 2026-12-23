@@ -102,7 +102,14 @@ function agentsAt(child: EditorNode, agent: KeepsAgent) {
         | undefined) ?? null);
   if (!recipient || !isAgent(recipient, agent)) return;
   if (child.isText && child.text !== `@${recipient.name}`) return;
-  const { pubkey, name, explicit, agent: chosen } = recipient;
+  const {
+    pubkey,
+    name,
+    explicit,
+    agent: chosen,
+    automatic,
+    seeded,
+  } = recipient;
   return {
     keys: [pubkey],
     single: true,
@@ -113,6 +120,8 @@ function agentsAt(child: EditorNode, agent: KeepsAgent) {
         name,
         ...(explicit === true ? { explicit } : {}),
         ...(chosen === true ? { agent: chosen } : {}),
+        ...(automatic === true ? { automatic } : {}),
+        ...(seeded === true ? { seeded } : {}),
       },
       editAsText: false,
     }),

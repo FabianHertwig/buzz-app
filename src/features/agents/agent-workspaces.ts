@@ -2,6 +2,7 @@ import { prepareSoloMove } from "../channel-navigation/solo-navigation";
 import { channelIdentity } from "../relay/channel-labels";
 import { channelVisibility } from "../relay/channel-details-protocol";
 import { openMetadata, soloChannelMetadata } from "../relay/discovery";
+import { acceptedRoster, heldRoster, lists } from "./accepted-roster";
 import type { RelaySession } from "../relay/session";
 import { validSidebarChannelId } from "../relay/sidebar-edits";
 import { workspaceSectionOrder } from "../relay/sidebar-preferences";
@@ -117,39 +118,36 @@ export function createAgentWorkspaces(
           check(signal);
           return events;
         },
+        {
+          held: (channel) => heldRoster(binding.session.channels, channel),
+          fence: () => check(signal),
+          settled: async (channel) => {
+            const { roster } = await acceptedRoster(
+              binding.session,
+              channel,
+              signal,
+            );
+            check(signal);
+            return roster;
+          },
+        },
+        binding.session.membershipAuthority === true,
       );
     };
     const known = async (workspace: string, signal: AbortSignal) => {
       if (!(await list(signal)).some(({ id }) => id === workspace))
         throw new Error("No such workspace; use workspace_list");
     };
-    /** Relay-owned metadata and roster of `id`, read as the owner. */
+    /** Relay-owned metadata of `id`, and who is a member by the roster the
+     * viewer's discovery accepted from a read of it. */
     const conversation = async (id: string, signal: AbortSignal) => {
-      const author = binding.session.relayAuthor ?? "";
-      const events = await binding.session.snapshotRead?.(
-        [
-          {
-            kinds: [39000, 39002],
-            authors: [author],
-            "#d": [id],
-            limit: 2,
-            consistency: "strong",
-          },
-        ],
-        { signal },
+      const { metadata, roster } = await acceptedRoster(
+        binding.session,
+        id,
+        signal,
       );
       check(signal);
-      const find = (kind: number) =>
-        events?.find(
-          (event) =>
-            event.kind === kind &&
-            event.pubkey === author &&
-            event.tags.some(([key, value]) => key === "d" && value === id),
-        );
-      const metadata = find(39000);
-      const roster = find(39002);
-      const member = (key: string) =>
-        !!roster?.tags.some(([name, value]) => name === "p" && value === key);
+      const member = (key: string) => lists(roster, key);
       return {
         metadata,
         roster,

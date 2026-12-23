@@ -79,8 +79,8 @@ function setup({
     class {
       constructor(private callback: (records: { target: Node }[]) => void) {}
       observe(_target: Node, options: MutationObserverInit) {
-        if (options.attributes) attributes = this.callback;
-        else mutation = () => this.callback([]);
+        if (options.childList) mutation = () => this.callback([]);
+        else attributes = this.callback;
       }
       disconnect = disconnected;
     },
@@ -606,6 +606,30 @@ it.each(["membership", "huddle"])(
     expect(h.dwelled()?.observe).toHaveBeenCalledExactlyOnceWith([
       "conversation",
     ]);
+  },
+);
+
+it.each(["message", "membership", "huddle", "held root"])(
+  "a tall %s row filling the view counts as viewed only if a person can see it",
+  (kind) => {
+    const h = setup();
+    const tall = row(kind === "held root" ? "root" : kind, -100, 900);
+    const held = document.createElement("div");
+    held.dataset.heldRoot = "";
+    held.append(tall);
+    h.setRows([kind === "held root" ? held : tall]);
+    const id = tall.dataset.messageId ?? "";
+    const seen = kind === "message";
+    h.mutation();
+    vi.advanceTimersToNextFrame(); // Row changes are measured in the next frame.
+    const reported = h.leases.flatMap((lease) =>
+      lease.view.mock.calls.flatMap(([ids]) => ids as string[]),
+    );
+    expect(reported.includes(id)).toBe(seen);
+    // While the next frame waits, a render asks the row itself.
+    h.mutation();
+    const viewing = h.leases.at(-1)?.view.mock.calls.at(-1)?.[1];
+    expect(viewing(id, false)).toBe(seen);
   },
 );
 

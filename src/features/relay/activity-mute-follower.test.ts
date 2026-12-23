@@ -482,6 +482,70 @@ it("keeps an unmute made while its mute is still in flight, so a restart sends d
   next.mutes.dispose();
 });
 
+it("sends only the mutes changed while the app was closed that the relay does not have", async () => {
+  const told = "55555555-5555-4555-8555-555555555555";
+  const elsewhere = "66666666-6666-4666-8666-666666666666";
+  const storage = movedStorage();
+  const rows = (toldMuted: boolean) => [
+    mutedRow(CHANNEL, false),
+    mutedRow(DM, true, "dm"),
+    mutedRow(told, toldMuted),
+    // The relay already disagreed before the app closed.
+    mutedRow(elsewhere, false),
+  ];
+  const h = await setup(rows(false), [DM, elsewhere], storage);
+  h.mutes.follow();
+  await vi.waitFor(() =>
+    expect(storage.flagValue).toHaveProperty("preferredMutes", [DM, elsewhere]),
+  );
+  expect(h.relay.writes()).toHaveLength(0);
+  h.mutes.dispose();
+  h.store.dispose();
+
+  // A phone muted two and unmuted the DM, and told the relay about one.
+  const now = [CHANNEL, told, elsewhere];
+  const next = await restart(storage, rows(true), now);
+  next.relay.write(applied(2));
+  next.relay.read({ rows: [], totals: null, marker: "100.6" });
+  next.mutes.follow();
+  await vi.waitFor(() => expect(next.store.pendingMutes.size).toBe(0));
+  expect(next.relay.writes().map((w) => w.body)).toEqual([
+    { intents: [setState(CHANNEL, "muted"), setState(DM, "default")] },
+  ]);
+  next.mutes.dispose();
+  next.store.dispose();
+
+  // Once sent, a later unmute the relay has stays.
+  const last = await restart(storage, [mutedRow(CHANNEL, false)], now);
+  last.mutes.follow();
+  expect(last.relay.writes()).toHaveLength(0);
+  expect(last.store.pendingMutes.size).toBe(0);
+  last.mutes.dispose();
+});
+
+it("keeps the mutes another window saved when this one writes other flags", async () => {
+  const storage = movedStorage();
+  const rows = [mutedRow(CHANNEL, true)];
+  const a = await setup(rows, [CHANNEL], storage);
+  const b = await setup(rows, [CHANNEL], storage);
+  await vi.waitFor(() =>
+    expect(storage.flagValue).toHaveProperty("preferredMutes", [CHANNEL]),
+  );
+  a.relay.write(applied(1));
+  a.relay.read({ rows: [], totals: null, marker: "100.6" });
+  a.setMuted([]);
+  await vi.waitFor(() =>
+    expect(storage.flagValue).toHaveProperty("preferredMutes", []),
+  );
+  b.store.setPendingMute(DM, "muted");
+  await vi.waitFor(() =>
+    expect(storage.flagValue).toHaveProperty("pendingMutes"),
+  );
+  expect(storage.flagValue).toHaveProperty("preferredMutes", []);
+  a.mutes.dispose();
+  b.mutes.dispose();
+});
+
 it("drops a restored pending mute the relay already matches, so a later mute from another device stays", async () => {
   const h = await restart(
     movedStorage({ [CHANNEL]: "muted" }),

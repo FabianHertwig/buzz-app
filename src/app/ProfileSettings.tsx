@@ -64,6 +64,8 @@ function withTimeZone(
   return { ...existing, tz: tz ?? "" };
 }
 
+const noRelaySubscription = () => () => {};
+
 function selectedProfileSession(
   communities: Communities,
   communityId: string | undefined,
@@ -230,7 +232,10 @@ export function ProfileSettings({
   const persisted =
     community && loaded?.exists ? loaded.profile : client.profile;
   latestPersisted.current = persisted;
-  const session = selectedProfileSession(communities, communityId);
+  const session = useSyncExternalStore(
+    communities.relay?.subscribe ?? noRelaySubscription,
+    () => selectedProfileSession(communities, communityId),
+  );
   const thumbnailMedia = session?.media;
   const viewer = session?.viewer;
   const verified = useSyncExternalStore(

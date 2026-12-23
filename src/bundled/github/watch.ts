@@ -30,6 +30,9 @@ export type PullSnapshot = Readonly<{
   /** Whether every check on the head is done, and none is still expected,
    * but for those `waiting`. */
   settled: boolean;
+  /** Whether the failed checks are all that finished there, so the rest may
+   * be yet to start. */
+  alone?: boolean | undefined;
   /** Whether a check on the head is still running or expected, even after
    * another failed; not when only those `waiting` are. */
   running: boolean;
@@ -72,6 +75,9 @@ export type Watch = Readonly<{
   reported?: string | undefined;
   /** The checks it was told failed there. */
   failing?: readonly string[] | undefined;
+  /** The head it was told failed while other checks ran or were yet to
+   * start, until it is told CI finished there. */
+  unfinished?: string | undefined;
   /** The head commit last read. */
   head?: string | undefined;
   /** What the agent was last told, or had in hand when the watch began, of
@@ -228,10 +234,20 @@ export function step(
     (!pendingHead || now - (next.since ?? now) >= STUCK_MS);
   // A failed head that turns green after a rerun is news too.
   const result = `${snapshot.head}:${snapshot.failed.length ? "failed" : "passed"}`;
+  // The failure it was told of early may be one that is meant to fail until
+  // someone acts, so the rest finishing is what it can go on.
+  // A pass is told by its result.
+  const ended = snapshot.settled && !snapshot.alone;
+  const finished =
+    ended && snapshot.failed.length > 0 && next.unfinished === snapshot.head;
   const news: News = {
-    // A failure is told while other checks run, and CI finishing only when
-    // that says more.
-    ci: failures.unheard || (snapshot.settled && result !== next.reported),
+    // A failure is told while other checks run, and once more when they have
+    // finished.
+    ci:
+      failures.unheard ||
+      finished ||
+      (snapshot.settled && result !== next.reported),
+    onlyFinished: finished && !failures.unheard,
     stuck:
       !!pendingHead &&
       next.stuck !== pendingHead &&
@@ -262,6 +278,11 @@ export function step(
       arrived: undefined,
       reported: news.ci ? result : next.reported,
       failing: news.ci ? snapshot.failed : next.failing,
+      unfinished: !news.ci
+        ? next.unfinished
+        : ended
+          ? undefined
+          : snapshot.head,
       stuck: news.stuck ? pendingHead : next.stuck,
       // What it was told stays told while checks run again.
       conflicted: merging.conflicted || next.conflicted,
@@ -341,6 +362,8 @@ function progress(snapshot: PullSnapshot) {
 
 type News = Readonly<{
   ci: boolean;
+  /** With `ci`, that CI finished with only the failures already told. */
+  onlyFinished: boolean;
   stuck: boolean;
   conflicted: boolean;
   unapproved: boolean;
@@ -380,11 +403,14 @@ const onHead = (head: string) =>
 function ciText(
   url: string,
   { head, failed, waiting, settled, pending }: PullSnapshot,
+  onlyFinished: boolean,
 ) {
   const sha = onHead(head);
   const lines = failed.length
     ? [
-        `CI failed ${sha}for ${url}: ${plural(failed.length, "check", "checks")} failed, as GitHub names them:`,
+        onlyFinished
+          ? `CI finished ${sha}for ${url} with no new failures. ${plural(failed.length, "check still fails", "checks still fail")}, as GitHub names them:`
+          : `CI failed ${sha}for ${url}: ${plural(failed.length, "check", "checks")} failed, as GitHub names them:`,
         ...quoteNames(failed),
       ]
     : [`CI passed ${sha}for ${url}.`];
@@ -407,7 +433,7 @@ function wakeText(
 ) {
   const lines: string[] = [];
   const sha = onHead(snapshot.head);
-  if (news.ci) lines.push(...ciText(url, snapshot));
+  if (news.ci) lines.push(...ciText(url, snapshot, news.onlyFinished));
   const merging = [
     news.stuck &&
       `CI has been pending ${sha}for over ${STUCK_MS / 3_600_000} hours on ${url}; a check may be stuck.`,
@@ -536,6 +562,7 @@ function ciOf(
     waiting,
     pending: others,
     failed,
+    alone: failed.length > 0 && finished.length <= failed.length,
   };
 }
 

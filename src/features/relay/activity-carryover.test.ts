@@ -211,6 +211,7 @@ it("moves mutes first, then carries unread, then flushes marks held on uncarried
     carried: true,
     mutesMoved: true,
     carryImport: true,
+    preferredMutes: [CHANNEL, DM],
   });
   carryover.dispose();
 });
@@ -329,6 +330,7 @@ it("retries failed flags save on the next persist so carryover does not rerun af
     v: 1,
     carried: true,
     mutesMoved: true,
+    preferredMutes: [],
   });
   carryover.dispose();
 });
@@ -735,6 +737,7 @@ it("persists carry vs live origin across multi-window flag merges, restarts, and
     carried: true,
     mutesMoved: true,
     carryImport: true,
+    preferredMutes: [CHANNEL],
   });
   runA.carryover.dispose();
 
@@ -767,6 +770,7 @@ it("persists carry vs live origin across multi-window flag merges, restarts, and
     mutesMoved: false,
     carryImport: true,
     pendingMutes: { [CHANNEL]: "muted" },
+    preferredMutes: [],
   });
 
   // Legacy v1 flags without `carriedMutes` stay on `set_state` (`origin: "live"`),

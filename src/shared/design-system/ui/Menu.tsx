@@ -127,6 +127,20 @@ type SubmenuSide = "left" | "right" | "inline-start" | "inline-end";
 
 const SubmenuSideContext = createContext<SubmenuSide | undefined>(undefined);
 
+const MenuOpenContext = createContext(true);
+
+/** The value from when the surrounding menu opened, for use inside its popup.
+ * Items drawn from it stay in place until the menu is opened again, even
+ * during its closing animation. */
+export function useValueAtMenuOpen<Value>(value: Value): Value {
+  const open = useContext(MenuOpenContext);
+  const [saved, setSaved] = useState({ open, value });
+  if (open === saved.open) return saved.value;
+  const next = { open, value: open ? value : saved.value };
+  setSaved(next);
+  return next.value;
+}
+
 function cascadeSubmenuSide(side: BaseMenu.Positioner.State["side"]) {
   return side === "left" ||
     side === "right" ||
@@ -168,17 +182,21 @@ function PositionedPopup({
         side={side}
         sideOffset={sideOffset}
         sticky={sticky}
-        {...(propagateSide && {
-          render: ({ children: content, ...positionerProps }, state) => (
-            <div {...positionerProps}>
+        render={({ children: content, ...positionerProps }, state) => (
+          <div {...positionerProps}>
+            <MenuOpenContext value={state.open}>
               <SubmenuSideContext
-                value={cascadeSubmenuSide(state.side) ?? inheritedSide}
+                value={
+                  propagateSide
+                    ? (cascadeSubmenuSide(state.side) ?? inheritedSide)
+                    : undefined
+                }
               >
                 {content}
               </SubmenuSideContext>
-            </div>
-          ),
-        })}
+            </MenuOpenContext>
+          </div>
+        )}
       >
         <BaseMenu.Popup
           {...props}
@@ -189,13 +207,7 @@ function PositionedPopup({
           data-context-menu={contextMenu || contextActions || undefined}
           className="buzz-menu-popup text-body-sm"
         >
-          {propagateSide ? (
-            children
-          ) : (
-            <SubmenuSideContext value={undefined}>
-              {children}
-            </SubmenuSideContext>
-          )}
+          {children}
         </BaseMenu.Popup>
       </BaseMenu.Positioner>
     </BaseMenu.Portal>

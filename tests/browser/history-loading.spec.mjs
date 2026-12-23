@@ -38,20 +38,13 @@ tall(
       ),
     ).toHaveCount(0);
     await history(page).hover();
-    // Distance from the bottom: rows above that measure taller raise
-    // scrollTop by their growth while the reader's row stays put.
-    const fromBottom = () =>
-      history(page).evaluate((e) => e.scrollHeight - e.scrollTop);
+    // Let each wheel gesture complete and settle Virtua's deferred row-resize
+    // jump before sending the next one: reading scrollHeight - scrollTop while
+    // a resize hold is pending can inflate the baseline above the post-wheel
+    // offset, and flushing that hold mid-wheel interrupts Linux WebKit's scroll.
     for (let i = 0; i < 100 && !app.pending.length; i++) {
-      const before = await fromBottom();
-      await page.mouse.wheel(0, -450);
-      // Each wheel step must land (scroll moves or the older page is
-      // requested) before the next one.
-      await expect
-        .poll(
-          async () => app.pending.length > 0 || (await fromBottom()) > before,
-        )
-        .toBe(true);
+      if ((await history(page).evaluate((e) => e.scrollTop)) < 4) break;
+      await wheel(page, -450);
       if (
         await history(page)
           .getByRole("button", { name: "Loading older…", exact: true })

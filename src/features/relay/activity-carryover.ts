@@ -137,8 +137,10 @@ type Flush = "settled" | "unready" | { retryAfterMs: number };
  * Sends sidebar mute changes: `carry_state` for protected one-time imports on
  * relays advertising `buzz-v1-carry-state`, and `set_state` for legacy imports
  * on older relays and all live changes after the baseline. Only changes after
- * the baseline (the preferences first seen) are sent as live writes, so a mute
- * set on another device is never undone by stale preferences; the move adds a
+ * the baseline are sent as live writes, so preferences that did not change
+ * never undo a mute set on another device. The baseline is the preferences first
+ * seen, or once the mutes have moved, the ones saved by the last session, so a
+ * change made while the app was closed is sent too. The move adds a
  * pending mute for every sidebar-muted channel the relay does not already show
  * muted.
  *
@@ -195,7 +197,9 @@ export class MuteSync {
     if (this.closed || !muted) return;
     const { store } = this;
     const hadBaseline = this.baseline !== undefined;
-    this.baseline ??= new Set(muted);
+    this.baseline ??= new Set(
+      (store.isMutesMoved && store.preferredMutes) || muted,
+    );
     const { baseline } = this;
     for (const id of new Set([
       ...muted,
@@ -223,9 +227,13 @@ export class MuteSync {
       if (pending?.state === wanted && pending.origin === "live") continue;
       store.setPendingMute(id, wanted);
       this.intents.delete(id);
-      if (hadBaseline && (this.inflight.has(id) || this.check.has(id)))
+      // Changed while the app was closed: whoever changed it may have told the
+      // relay too, so its row can settle it.
+      if (!hadBaseline) this.check.set(id, this.check.get(id) ?? -1);
+      else if (this.inflight.has(id) || this.check.has(id))
         this.check.set(id, Number.POSITIVE_INFINITY);
     }
+    store.savePreferredMutes(baseline);
     // A change made elsewhere replaced the state a click is waiting for.
     for (const [id, caller] of this.callers)
       if (store.pendingMutes.get(id)?.state !== caller.state) {
@@ -402,8 +410,10 @@ export class MuteSync {
     this.store.clearPendingMute(id, entry);
     // An import is not a sidebar change, so it never moves the baseline.
     if (entry.origin === "carry") return;
-    if (entry.state === "muted") this.baseline?.add(id);
-    else this.baseline?.delete(id);
+    if (!this.baseline) return;
+    if (entry.state === "muted") this.baseline.add(id);
+    else this.baseline.delete(id);
+    this.store.savePreferredMutes(this.baseline);
   }
 
   /** After the move: records preference changes and sends them. */

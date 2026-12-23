@@ -54,6 +54,8 @@ const unreadIds = (unread: UnreadCapability) =>
     .map((item) => item.id);
 
 /** NIP-RS with one unread channel, two threads and an Inbox of three. */
+/** These sessions have no read state to save positions in. */
+const noBatch = async () => ({ stale: new Set<string>() });
 function nipRs() {
   const inbox: InboxSnapshot = {
     status: "ready",
@@ -172,6 +174,7 @@ async function setup(
     store,
     viewer: me.pubkey,
     event: (id) => byId.get(id),
+    markChannelsReadThrough: noBatch,
   });
   return {
     relay,
@@ -736,6 +739,7 @@ test("display local keeps base UI reads while still sending dwell mark_read", as
     viewer: me.pubkey,
     event: (id) => h.event.get(id),
     display: "local",
+    markChannelsReadThrough: noBatch,
   });
   await h.loaded();
   expect(shadow.snapshot({ kind: "channel", channelId: CHANNEL })).toBe(
@@ -1233,7 +1237,7 @@ test("a Mark all as read on a list only hydrated from cache waits for a fresh re
     [],
     [conversationRow(DM, { kind: "dm", unread: true, preview: hex("d") })],
     [],
-    { v: 1, marker: "0.9", rows: [savedDm], totals: totals({ dm: 0 }) },
+    { v: 2, marker: "0.9", rows: [savedDm], totals: totals({ dm: 0 }) },
   );
   expect(h.store.snapshot().status).toBe("ready");
   await h.unread.markAllChannelsRead();
@@ -1255,7 +1259,7 @@ test("a Mark all as read clicked while the first read backs off is sent once a r
     [],
     [conversationRow(DM, { kind: "dm", unread: true, preview: hex("d") })],
     [],
-    { v: 1, marker: "0.9", rows: [savedDm], totals: totals({ dm: 1 }) },
+    { v: 2, marker: "0.9", rows: [savedDm], totals: totals({ dm: 1 }) },
   );
   const request = h.relay.host.request;
   let throttled = false;
@@ -1292,7 +1296,7 @@ test("a Mark all as read during carryover marks rows NIP-RS shows unread, not ev
     [conversationRow(DM, { kind: "dm", unread: false, preview: hex("d") })],
     [],
     {
-      v: 1,
+      v: 2,
       marker: "0.9",
       rows: readIds.map((id) =>
         conversationRow(id, { unread: false, preview: hex("e") }),

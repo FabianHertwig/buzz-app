@@ -5,11 +5,14 @@ import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { withRevision } from "../../features/agents/session-usage";
+import {
+  onUsageReport,
+  withRevision,
+} from "../../features/agents/session-usage";
 import type { HostProcessOptions } from "../../features/host/service";
 import manifest from "./manifest.json";
 import type { Wire } from "./rpc";
-import { readUsage, rolloutUsage } from "./usage";
+import { readUsage, reportResponse, rolloutUsage } from "./usage";
 
 const agent = "a".repeat(64);
 /** The agent in its home community, where its key is its pubkey. */
@@ -122,6 +125,25 @@ it("observes each model response once, its input less the cached part, with its 
     rolloutUsage("t", file.replace(prompt, `{x\n${prompt}`), [undefined], sol)
       ?.gaps,
   ).toEqual(["A subagent’s rollout is gone", "1 rollout line unreadable"]);
+});
+
+it("reports a running response with the tokens its rollout will record", () => {
+  const reported = vi.fn();
+  const stop = onUsageReport(reported);
+  reportResponse(agent, "gpt-6.1-sol", {
+    totalTokens: 320,
+    inputTokens: 300,
+    cachedInputTokens: 250,
+    cacheWriteInputTokens: 0,
+    outputTokens: 20,
+    reasoningOutputTokens: 1,
+  });
+  stop();
+  const file = [instructions(), prompt, record(2000, 300, 250, 20)].join("\n");
+  // Codex gives no response id here: equal tokens tell it is the same one.
+  expect(JSON.stringify(reported.mock.calls[0]?.[1].tokens)).toBe(
+    JSON.stringify(rolloutUsage("t", file, [], sol)?.observations[0]?.tokens),
+  );
 });
 
 it("titles a thread by its event's content when the turn has no Request line", () => {

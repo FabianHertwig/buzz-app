@@ -12,16 +12,21 @@ export function usePanelShown() {
   return useContext(PaneShown);
 }
 
-/** Content under a host that may hide it; nested hosts all have to show it. */
+/** Content under a host that may hide it; nested hosts all have to show it.
+ * Pass `reset` when a portal escapes a covered owner tab into a peer tab slot. */
 export function PaneShownScope({
   shown,
+  reset = false,
   children,
 }: {
   shown: boolean;
+  reset?: boolean;
   children: ReactNode;
 }) {
   const outer = useContext(PaneShown);
   return (
-    <PaneShown.Provider value={outer && shown}>{children}</PaneShown.Provider>
+    <PaneShown.Provider value={reset ? shown : outer && shown}>
+      {children}
+    </PaneShown.Provider>
   );
 }

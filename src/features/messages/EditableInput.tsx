@@ -7,6 +7,7 @@ import { MAX_QUIET, quietPeople } from "./quiet-mentions";
 import { profileTarget } from "../profiles/target";
 import {
   memo,
+  useMemo,
   useLayoutEffect,
   useRef,
   useState,
@@ -108,6 +109,7 @@ import {
 } from "./composer-inline-input";
 import {
   composerMarkdown,
+  createChatDraftSerializer,
   type ComposerMarkdownMode,
   plainChatLength,
 } from "./composer-markdown";
@@ -152,6 +154,7 @@ import {
   composerClipboard,
   hasProtectedClipboardMentions,
   identityLink,
+  mayHaveIdentityLink,
   pastedFiles,
 } from "./composer-clipboard";
 import {
@@ -549,8 +552,13 @@ export function EditableInput({
   images?: MarkdownImageOptions | undefined;
   decorationsFor(draft: MentionDraft): readonly EditorDecoration[];
 }) {
-  const serializeDraft =
-    markdownMode === "document" ? documentEditorMarkdown : composerMarkdown;
+  const serializeDraft = useMemo(
+    () =>
+      markdownMode === "document"
+        ? documentEditorMarkdown
+        : createChatDraftSerializer(maxLength),
+    [markdownMode, maxLength],
+  );
   const mount = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const { enabled: autocorrect } = useMessageAutocorrectPreference();
@@ -636,6 +644,7 @@ export function EditableInput({
     new Map<HTMLElement, { key: number; node: EditorNode }>(),
   );
   const scrollAfterTokens = useRef(false);
+  const deferredDraft = useRef<MentionDraft>(undefined);
   const composing = useRef(false);
   /** Pending-chip settles and extensions that landed during an IME
    * composition, applied when it ends. */
@@ -965,24 +974,44 @@ export function EditableInput({
         }))
         .filter(({ from, to }) => from < to);
     };
+    const caretInView = () => {
+      const caret = editor.coordsAtPos(editor.state.selection.head, 1);
+      const box = editor.dom.getBoundingClientRect();
+      return caret.bottom > box.top && caret.top < box.bottom;
+    };
     const flushTokens = () => {
       if (released || editor.composing || !pendingTokens.length) return;
+      // Someone who scrolled away since the paste keeps their place.
+      const scroll = editor.hasFocus() && caretInView();
       pendingTokens = [];
       const tr = editor.state.tr
         .setMeta("composer-decorations", true)
         .setMeta("addToHistory", false);
-      editor.dispatch(editor.hasFocus() ? tr.scrollIntoView() : tr);
+      editor.dispatch(scroll ? tr.scrollIntoView() : tr);
+      // This transaction only requests a scroll; the normalizer appends the
+      // chip edits. WebKit won't anchor that scroll when React fills the
+      // empty hosts and lines wrap. Recheck after commit there only: reading
+      // the caret again in Chromium forces layout for every new chip.
+      if (
+        webKit() &&
+        tr.scrolledIntoView &&
+        editor.state.doc !== tr.before &&
+        hosts.current.size
+      )
+        scrollAfterTokens.current = true;
+    };
+    // The paste preflight and transaction filter must count the same wire
+    // text. Plain chat can count it without reloading a draft snapshot.
+    const serializedLength = (doc: EditorNode) => {
+      const { markdownMode, serializeDraft } = current.current;
+      const plain = markdownMode === "chat" ? plainChatLength(doc) : undefined;
+      return plain ?? serializeDraft(projectComposerDocument(doc).draft).length;
     };
     const normalize = new Plugin({
       filterTransaction(tr) {
-        if (!tr.docChanged) return true;
-        const { markdownMode, maxLength, serializeDraft } = current.current;
-        const length =
-          markdownMode === "chat" ? plainChatLength(tr.doc) : undefined;
         return (
-          (length ??
-            serializeDraft(projectComposerDocument(tr.doc).draft).length) <=
-          maxLength
+          !tr.docChanged ||
+          serializedLength(tr.doc) <= current.current.maxLength
         );
       },
       appendTransaction(transactions, old, state) {
@@ -1017,53 +1046,76 @@ export function EditableInput({
           end: next.source(to),
         }));
         const safe = mentionDraft(next.draft);
-        const decorations = current.current
-          .decorationsFor(safe)
-          .filter((item) => {
-            // A decoration never adopts a semantic chip.
-            if (
-              next.tokens.some(
-                (token) =>
-                  token.node.attrs.semantic &&
-                  item.start < token.end &&
-                  item.end > token.start,
-              )
+        // If the whole text is deferred, every possible decoration is inside
+        // the paste. Defer its scan too. A paste joining existing text still
+        // needs the scan now: a token can cross the join.
+        deferredDraft.current =
+          !next.tokens.length &&
+          deferred.some(
+            ({ start, end }) => start === 0 && end === next.draft.text.length,
+          )
+            ? next.draft
+            : undefined;
+        const candidates = deferredDraft.current
+          ? []
+          : current.current.decorationsFor(safe);
+        const tokensAt = new Map(
+          next.tokens.map((token) => [token.start, token]),
+        );
+        const retained = new Set<number>();
+        const decorations = candidates.filter((item) => {
+          if (
+            plain.current.some(
+              (range) => item.start < range.end && item.end > range.start,
             )
-              return false;
-            const from = next.position(item.start),
-              to = next.position(item.end, -1);
-            if (
-              next.blocks.some(
-                (block) => block.code && from >= block.from && to <= block.to,
-              )
+          )
+            return false;
+          // An unmarked atom already occupies this exact range. It cannot be
+          // in a code block (text only), and rangeHasMark would walk from
+          // the start of the paragraph three times per chip on every key.
+          const exact = tokensAt.get(item.start);
+          if (exact?.end === item.end && !exact.node.marks.length)
+            return !exact.node.attrs.semantic;
+          // A decoration never adopts a semantic chip.
+          if (
+            next.tokens.some(
+              (token) =>
+                token.node.attrs.semantic &&
+                item.start < token.end &&
+                item.end > token.start,
             )
-              return false;
-            return (
-              (safe.recipients.some(
-                (recipient) =>
-                  recipient.start === item.start && recipient.end === item.end,
-              ) ||
-                !state.doc.rangeHasMark(
-                  from,
-                  to,
-                  composerSchema.marks.literal,
-                )) &&
-              !state.doc.rangeHasMark(from, to, composerSchema.marks.code) &&
-              !state.doc.rangeHasMark(from, to, composerSchema.marks.link) &&
-              !plain.current.some(
-                (range) => item.start < range.end && item.end > range.start,
-              )
-            );
-          });
+          )
+            return false;
+          const from = next.position(item.start),
+            to = next.position(item.end, -1);
+          if (
+            next.blocks.some(
+              (block) => block.code && from >= block.from && to <= block.to,
+            )
+          )
+            return false;
+          return (
+            (safe.recipients.some(
+              (recipient) =>
+                recipient.start === item.start && recipient.end === item.end,
+            ) ||
+              !state.doc.rangeHasMark(
+                from,
+                to,
+                composerSchema.marks.literal,
+              )) &&
+            !state.doc.rangeHasMark(from, to, composerSchema.marks.code) &&
+            !state.doc.rangeHasMark(from, to, composerSchema.marks.link)
+          );
+        });
         const tr = state.tr;
         // Only adopt newly recognized tokens. Never rebuild editable text from
         // Markdown here: that would discard stored marks/whitespace on each key.
         // A restored presentation token takes its renderer's editing mode.
         for (const item of [...decorations].reverse()) {
-          const existing = next.tokens.find(
-            (token) => token.start === item.start && token.end === item.end,
-          );
-          if (existing) {
+          const existing = tokensAt.get(item.start);
+          if (existing?.end === item.end) {
+            retained.add(existing.start);
             const { attrs } = existing.node;
             if (
               attrs.editAsText !== !!item.editAsText &&
@@ -1091,6 +1143,18 @@ export function EditableInput({
             )
           )
             continue;
+          // A chip has no inside to select. Keep a partly selected link as
+          // text, so the next key replaces only what is selected. Mentions
+          // always return to chips: their text would still notify.
+          const { selection } = state;
+          if (
+            item.editAsText &&
+            !selection.empty &&
+            [selection.from, selection.to].some((end) => end > from && end < to)
+          ) {
+            plain.current.push({ start: item.start, end: item.end });
+            continue;
+          }
           tr.replaceWith(
             from,
             to,
@@ -1129,6 +1193,7 @@ export function EditableInput({
                 token.node.attrs.resource ||
                 (token.node.attrs.pending &&
                   mentionBoundary(next.draft.text, token.end)) ||
+                retained.has(token.start) ||
                 decorations.some(
                   // A larger decoration has already adopted any tokens inside it.
                   (item) => item.start <= token.start && item.end >= token.end,
@@ -1370,11 +1435,7 @@ export function EditableInput({
           return false;
         // Like inline input rules, keep the typed source as the undo target.
         const typed = editor.state.tr.insertText(terminator);
-        if (
-          current.current.serializeDraft(
-            projectComposerDocument(typed.doc).draft,
-          ).length > current.current.maxLength
-        )
+        if (serializedLength(typed.doc) > current.current.maxLength)
           return false;
         const previous = editor.state;
         editor.dispatch(typed);
@@ -1478,10 +1539,7 @@ export function EditableInput({
       if (!focus) tr.setStoredMarks(typing);
       else if (text && composerSchema.marks.code.isInSet(typing ?? []))
         tr.setStoredMarks(marks);
-      if (
-        current.current.serializeDraft(projectComposerDocument(tr.doc).draft)
-          .length > current.current.maxLength
-      ) {
+      if (serializedLength(tr.doc) > current.current.maxLength) {
         onTooLong?.();
         // The typed colon landed even if conversion cannot.
         return terminator ? "typed" : false;
@@ -1491,7 +1549,7 @@ export function EditableInput({
       if (
         onTooLong &&
         text.length >= deferredPasteLength &&
-        !text.includes("nostr:")
+        !mayHaveIdentityLink(text)
       )
         tr.setMeta("composer-defer-tokens", { from, to: from + text.length });
       const unconverted = editor.state;
@@ -1810,8 +1868,22 @@ export function EditableInput({
       if (
         existing.size === requested.size &&
         [...existing].every((key) => requested.has(key))
-      )
+      ) {
+        // The same people, now a set's: marked where they are, which is not an
+        // edit for Undo to take back.
+        if (!recipients.every((person) => person.automatic)) return true;
+        const tr = editor.state.tr;
+        for (const { node, from } of source.tokens)
+          if (node.attrs.recipient && !node.attrs.recipient.automatic) {
+            const { seeded: _seeded, ...person } = node.attrs.recipient;
+            tr.setNodeAttribute(from, "recipient", {
+              ...person,
+              automatic: true,
+            });
+          }
+        if (tr.docChanged) editor.dispatch(tr.setMeta("addToHistory", false));
         return true;
+      }
       const added = recipients.filter((person) => !existing.has(person.pubkey));
       const tr = closeHistory(editor.state.tr);
       deleteMentions(tr, source, (pubkey) => !requested.has(pubkey));
@@ -1894,11 +1966,7 @@ export function EditableInput({
       tr.setSelection(
         Selection.near(tr.doc.resolve(tr.mapping.map(to, 1)), -1),
       );
-      if (
-        current.current.serializeDraft(projectComposerDocument(tr.doc).draft)
-          .length > current.current.maxLength
-      )
-        return false;
+      if (serializedLength(tr.doc) > current.current.maxLength) return false;
       const before = editor.state;
       editor.dispatch(tr.scrollIntoView());
       if (editor.state === before) return false;
@@ -1970,11 +2038,7 @@ export function EditableInput({
           .setMeta("addToHistory", false);
       let tr = convert(recipient);
       // A longer current name can overrun the limit; the typed text then stands.
-      if (
-        recipient &&
-        current.current.serializeDraft(projectComposerDocument(tr.doc).draft)
-          .length > current.current.maxLength
-      )
+      if (recipient && serializedLength(tr.doc) > current.current.maxLength)
         tr = convert(null);
       editor.dispatch(tr);
       return true;
@@ -2444,11 +2508,7 @@ export function EditableInput({
                 ].includes(mark.type),
             ),
         );
-        if (
-          current.current.serializeDraft(projectComposerDocument(tr.doc).draft)
-            .length > current.current.maxLength
-        )
-          return false;
+        if (serializedLength(tr.doc) > current.current.maxLength) return false;
         applied = true;
         editor.dispatch(tr.scrollIntoView());
         return true;
@@ -2552,6 +2612,7 @@ export function EditableInput({
     ) => {
       if (current.current.quietAsLinks) return false;
       const people = new Set(quiet.map((person) => person.pubkey));
+      if (!mayHaveIdentityLink(text)) return people.size > MAX_QUIET;
       for (const { position } of scanMarkdown(text).links) {
         const identity =
           position &&
@@ -3484,7 +3545,8 @@ export function EditableInput({
             return false;
           },
           mousedown() {
-            flushTokens();
+            // Leave a pending paste's chips for later: rendering them now
+            // would move other text under the pointer before the click lands.
             replacedCaret = undefined;
             plainPaste = false;
             return false;
@@ -4269,16 +4331,24 @@ export function EditableInput({
     if (!editor) return;
     if (draft !== emitted.current && !composing.current)
       api.current?.sync(draft);
+  }, [draft]);
+  useLayoutEffect(() => {
+    const editor = view.current;
+    if (!editor) return;
     // setProps recomputes the decorations and root attributes that read these
     // committed props.
     current.current.placeholder = placeholder;
     current.current.autocorrect = autocorrect;
     editor.setProps({ editable: () => !disabled && !locked.current });
-  }, [draft, disabled, placeholder, autocorrect]);
+  }, [disabled, placeholder, autocorrect]);
 
   const projection =
     view.current && projectComposerDocument(view.current.state.doc);
-  const decorations = projection ? decorationsFor(projection.draft) : [];
+  const decorations =
+    projection && projection.draft !== deferredDraft.current
+      ? decorationsFor(projection.draft)
+      : [];
+  const artwork = new Map(decorations.map((item) => [item.start, item]));
   const decorationRanges = JSON.stringify(
     decorations.map(({ start, end, editAsText }) => [start, end, editAsText]),
   );
@@ -4467,11 +4537,8 @@ export function EditableInput({
         const position = host.position();
         const source =
           position === undefined ? undefined : projection?.source(position);
-        const decoration = decorations.find(
-          (item) =>
-            item.start === source &&
-            item.end === (source ?? 0) + host.source.length,
-        );
+        const decoration =
+          source === undefined ? undefined : artwork.get(source);
         return createPortal(
           // Host-owned artwork: restore never depends on the providing plugin.
           host.semantic?.kind === "skill" ? (
@@ -4504,8 +4571,11 @@ export function EditableInput({
               <span className="sr-only">Resource: </span>
               <span className={styles.resource}>{host.resource.label}</span>
             </>
+          ) : decoration &&
+            decoration.end === decoration.start + host.source.length ? (
+            (decoration.content ?? host.source)
           ) : (
-            (decoration?.content ?? host.source)
+            host.source
           ),
           element,
           host.key,

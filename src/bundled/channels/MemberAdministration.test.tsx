@@ -472,6 +472,37 @@ it.each([
   },
 );
 
+it("reports an addition from the split menu that the membership authority must decide as requested", async () => {
+  const t = await setup("owner", "absent", true);
+  await t.user.type(screen.getByRole("searchbox"), "Morgan");
+  await t.user.click(
+    await screen.findByRole("button", { name: /^Add Morgan .* as$/ }),
+  );
+  await t.user.click(
+    await screen.findByRole("menuitem", {
+      name: "Admin Manage this channel and its members.",
+    }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Add member?" });
+  let decide!: (receipt: string) => void;
+  t.publish.mockImplementationOnce(
+    (() =>
+      new Promise<string>((resolve) => {
+        decide = resolve;
+      })) as unknown as Parameters<typeof t.publish.mockImplementationOnce>[0],
+  );
+  await t.user.click(
+    within(dialog).getByRole("button", { name: "Add as admin" }),
+  );
+  await vi.waitFor(() => expect(t.publish).toHaveBeenCalledOnce());
+  const regions = screen.getAllByRole("status");
+  decide("pending: waiting for the membership authority");
+  const text = await screen.findByText("Addition requested.");
+  expect(regions).toContain(text.closest('[role="status"]'));
+  expect(screen.queryByText("Role change requested.")).not.toBeInTheDocument();
+  expect(t.publish).toHaveBeenCalledOnce();
+});
+
 it.each([
   ["an agent in an open channel", true, "public"],
   ["a person in a private channel", false, "private"],
@@ -1183,6 +1214,50 @@ it.each(["agents", "filtered"] as const)(
     ).toHaveFocus();
   },
 );
+it("says a removal is requested when the membership authority must decide", async () => {
+  const t = await setup();
+  const dialog = await t.choose("Remove from channel");
+  await settledStep();
+  // NIP-MA: the relay stores the removal for the authority, not applies it.
+  let decide!: (receipt: string) => void;
+  t.publish.mockImplementationOnce(
+    (() =>
+      new Promise<string>((resolve) => {
+        decide = resolve;
+      })) as unknown as Parameters<typeof t.publish.mockImplementationOnce>[0],
+  );
+  await t.user.click(
+    within(dialog).getByRole("button", { name: "Remove member" }),
+  );
+  await vi.waitFor(() => expect(t.publish).toHaveBeenCalledOnce());
+  // The live region that announces the result is in the page, empty, first.
+  const regions = screen.getAllByRole("status");
+  expect(screen.queryByText("Removal requested.")).not.toBeInTheDocument();
+  decide("pending: waiting for the membership authority");
+  const text = await screen.findByText("Removal requested.");
+  const receipt = required(text.closest('[role="status"]'));
+  expect(regions).toContain(receipt);
+  // The roster is unchanged, so the receipt must show wherever it is
+  // scrolled: above the scrolling list, never after its last row.
+  expect(memberData().contains(receipt)).toBe(false);
+  expect(
+    memberData().compareDocumentPosition(receipt) &
+      Node.DOCUMENT_POSITION_PRECEDING,
+  ).toBeTruthy();
+  expect(t.publish).toHaveBeenCalledOnce();
+  expect(actionsFor("Morgan")).toHaveFocus();
+  // The next change retires the receipt, so it never sits beside its failure.
+  t.publish.mockRejectedValueOnce(new PublishRejected("Permission changed"));
+  const again = await t.choose("Remove from channel");
+  await t.user.click(
+    within(again).getByRole("button", { name: "Remove member" }),
+  );
+  expect(await screen.findByText("Permission changed")).toHaveAttribute(
+    "role",
+    "alert",
+  );
+  expect(screen.queryByText("Removal requested.")).not.toBeInTheDocument();
+});
 it("keeps a focus move made while a removal is pending", async () => {
   const t = await setup();
   const dialog = await t.choose("Remove from channel");

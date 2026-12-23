@@ -129,7 +129,15 @@ export function TimeZoneField({
             label="Show on profile"
             checked={value !== undefined}
             disabled={disabled}
-            onCheckedChange={(checked) => onChange(checked ? shown : undefined)}
+            onCheckedChange={(checked) =>
+              onChange(
+                checked
+                  ? (value ??
+                      fallback ??
+                      new Intl.DateTimeFormat().resolvedOptions().timeZone)
+                  : undefined,
+              )
+            }
           />
         </div>
       </div>

@@ -55,6 +55,17 @@ import {
   type QuietAgentView,
 } from "./quiet-agents";
 
+/** What Mark all as read swept of one channel in the relay's list: the newest
+ * message time its swept rows preview (`undefined` when they preview none),
+ * and the roots of its swept thread rows. */
+export type SweptChannel = Readonly<{
+  at: number | undefined;
+  roots: readonly string[];
+}>;
+/** `unread.markChannelsReadThrough`, for the relay's Activity list only. */
+export type MarkChannelsReadThrough = (
+  swept: ReadonlyMap<string, SweptChannel>,
+) => Promise<{ result?: ReadMutationResult; stale: ReadonlySet<string> }>;
 /** One active member channel evaluated by `unread.planCarryover`. */
 export type CarryoverChannel = Readonly<{
   id: string;
@@ -4228,6 +4239,19 @@ export function createUnread({
       }
     });
   }
+  /** A channel's key and those of its messages and threads held here: what a
+   * read of the channel fences on and clears. */
+  function retainedKeys(channelId: string) {
+    const keys = new Set([channelId]);
+    for (const { event, rootId } of byChannel.get(channelId) ?? []) {
+      keys.add(`msg:${event.id}`);
+      if (rootId) keys.add(`thread:${rootId}`);
+      // A retained top-level message establishes its thread's channel even
+      // when that thread's replies are outside our bounded evidence window.
+      if (!threadReference(event)) keys.add(`thread:${event.id}`);
+    }
+    return keys;
+  }
   // Capture evidence and time once per click, including every channel in a sweep.
   function channelReadIntent(
     channelId: string,
@@ -4253,14 +4277,7 @@ export function createUnread({
             (newest, { event }) => Math.max(newest, event.created_at),
             clickedAt,
           );
-    const keys = new Set([channelId]);
-    for (const { event, rootId } of rows) {
-      keys.add(`msg:${event.id}`);
-      if (rootId) keys.add(`thread:${rootId}`);
-      // A retained top-level message establishes its thread's channel even
-      // when that thread's replies are outside our bounded evidence window.
-      if (!threadReference(event)) keys.add(`thread:${event.id}`);
-    }
+    const keys = retainedKeys(channelId);
     const valid = channelIntentValid(channelId);
     const visit = visits.get(channelId) ?? 0;
     const undoValid = () => valid() && (visits.get(channelId) ?? 0) === visit;
@@ -4283,6 +4300,21 @@ export function createUnread({
       return result;
     };
   }
+  /** Whether Mark all as read sweeps this channel from what is held here:
+   * unread evidence or a local mark. The sidebar can be quiet while unopened
+   * replies still have receipts, and explicit Mark all must consume retained
+   * unread intent, not styling. */
+  const sweeps = (
+    channel: ReturnType<typeof channels.list>["channels"][number],
+  ) =>
+    compute({ kind: "channel", channelId: channel.id }).manual !== "none" ||
+    (byChannel.get(channel.id) ?? []).some(
+      (entry) =>
+        isUnread(entry, reads.state(), channel.channelType === "dm") ||
+        !!(entry.rootId && reads.localUnread(`thread:${entry.rootId}`)) ||
+        (!threadReference(entry.event) &&
+          !!reads.localUnread(`thread:${entry.event.id}`)),
+    );
   const capability: UnreadCapability = Object.freeze<UnreadCapability>({
     inbox,
     subscribeInbox(listener) {
@@ -5028,23 +5060,7 @@ export function createUnread({
           (channel) =>
             allowed(channel.id) && (!channelIds || channelIds.has(channel.id)),
         )
-        .filter((channel) => {
-          const current = compute({ kind: "channel", channelId: channel.id });
-          // The sidebar can be quiet while unopened replies still have receipts.
-          // Explicit Mark all must consume retained unread intent, not styling.
-          return (
-            current.manual !== "none" ||
-            (byChannel.get(channel.id) ?? []).some(
-              (entry) =>
-                isUnread(entry, reads.state(), channel.channelType === "dm") ||
-                !!(
-                  entry.rootId && reads.localUnread(`thread:${entry.rootId}`)
-                ) ||
-                (!threadReference(entry.event) &&
-                  !!reads.localUnread(`thread:${entry.event.id}`)),
-            )
-          );
-        });
+        .filter(sweeps);
       // All channels share one saved revision cut, reserved before queued writes.
       const savedCut = selected.length
         ? reads.captureLocalUnreadRevision()
@@ -5417,8 +5433,8 @@ export function createUnread({
   let retaining = false;
   /** The newest `retain` call not yet started. */
   let toRetain: Retained | undefined;
-  /** What the last successful pass covered, found or not. */
-  let retained: ReadonlySet<string> = new Set();
+  /** What passes since the last repair covered, found or not. */
+  let retained = new Set<string>();
   /** Reads messages the repair's newest sample missed into evidence, one pass
    * at a time. Until the next repair, a pass asks only for messages the last
    * one did not cover. Does nothing until the first sample is in. */
@@ -5445,8 +5461,10 @@ export function createUnread({
             accept(found, unedited),
           )) &&
           repair === repairs
-        )
-          retained = ids;
+        ) {
+          if (retained.size > 10_000) retained = ids;
+          else for (const id of ids) retained.add(id);
+        }
       }
     } finally {
       retaining = false;
@@ -5640,6 +5658,67 @@ export function createUnread({
   }
   return {
     capability,
+    /** Host-only, like `planCarryover`: by itself it sends no relay marks.
+     * Saves, in one write, a read position for each accessible channel in
+     * `swept` that `markAllChannelsRead` leaves alone: one with no unread
+     * evidence and no local mark here, which the relay's list shows unread.
+     * Each is read through the newest message time its swept rows preview,
+     * raised to the newest message loaded here; a channel with neither is
+     * skipped. Never the click's own time: a message arriving later that
+     * second would read as seen on other clients. Its place and unread
+     * revisions are reserved at the call. As a single channel's read does, it
+     * clears a mark unread saved before the click, on the channel, on a
+     * message or thread of it held here, or on a swept thread, even where the
+     * read position stays put. `stale` names the channels left out because
+     * access changed or a newer mark unread, on any of those, was saved
+     * first. Saves nothing on a host without read-state sync. */
+    async markChannelsReadThrough(
+      swept: ReadonlyMap<string, SweptChannel>,
+    ): ReturnType<MarkChannelsReadThrough> {
+      if (closed) throw new Error("Read target unavailable");
+      const none = { stale: new Set<string>() };
+      if (reads.snapshot().capability !== "frontier-sync") return none;
+      indexEvidence();
+      const added = channels
+        .list()
+        .channels.filter(
+          (channel) =>
+            allowed(channel.id) && swept.has(channel.id) && !sweeps(channel),
+        )
+        .flatMap(({ id }) => {
+          const timestamp = (byChannel.get(id) ?? []).reduce(
+            (newest, { event }) => Math.max(newest, event.created_at),
+            swept.get(id)?.at ?? 0,
+          );
+          return timestamp ? [{ channelId: id, timestamp }] : [];
+        });
+      if (!added.length) return none;
+      // One saved revision cut and each channel's place, reserved now: a mark
+      // unread saved after this call is newer than the click.
+      const savedCut = reads.captureLocalUnreadRevision();
+      const reading = added.map((channel) => {
+        // A swept thread often has no message loaded here.
+        const keys = [
+          ...new Set([
+            ...retainedKeys(channel.channelId),
+            ...(swept.get(channel.channelId)?.roots ?? []).map(
+              (rootId) => `thread:${rootId}`,
+            ),
+          ]),
+        ];
+        return {
+          ...channel,
+          keys,
+          valid: channelIntentValid(channel.channelId),
+          fence: reads.captureLocalUnread(keys, savedCut),
+        };
+      });
+      const { result, stale } = await serializeChannels(
+        reading.map(({ channelId }) => channelId),
+        () => reads.readChannels(reading),
+      );
+      return { ...(result && { result }), stale: new Set(stale) };
+    },
     /** Passive, no-fetch, no-refold local unread state for shadow comparison.
      * Shares `foldUnreadTarget()` with `compute()` (omitting `want()`), and
      * returns `undefined` when `channelId` has no local evidence and no manual

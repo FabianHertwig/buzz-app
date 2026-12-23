@@ -43,6 +43,10 @@ export type ActivityState = Readonly<{
 export const LIST_MAX_ROWS = 5_000;
 /** The first-page fill stops at the row cap; `since` keeps what it holds current. */
 const FILL_PAGES = LIST_MAX_ROWS / ACTIVITY_PAGE_LIMIT;
+/** The saved list's format. Bump it when the relay changes how it computes
+ * rows or totals in a way `since` does not report, so each client refills
+ * the list once. 2: block/buzz#10591 and #10592. */
+const SAVED_LIST_VERSION = 2;
 const SETTLE_SAMPLES_MAX = 200;
 
 export type CarryResult = Readonly<{
@@ -124,8 +128,9 @@ function retryAfter(response: Response, now: number) {
 function parseSavedPage(rawValue: unknown): ActivityPage | undefined {
   try {
     const raw = rawValue as Record<string, unknown> | undefined;
-    if (raw?.v !== 1 || typeof raw.marker !== "string") return;
-    return parseActivityPage(
+    if (raw?.v !== SAVED_LIST_VERSION && raw?.v !== 1) return;
+    if (typeof raw.marker !== "string") return;
+    const page = parseActivityPage(
       {
         rows: raw.rows,
         totals: raw.totals,
@@ -133,6 +138,8 @@ function parseSavedPage(rawValue: unknown): ActivityPage | undefined {
       },
       LIST_MAX_ROWS,
     );
+    // Keep saved threads available to Mark as read while the full list reloads.
+    return raw.v === 1 ? { ...page, marker: null } : page;
   } catch {
     return;
   }
@@ -160,6 +167,7 @@ type SavedFlags = {
   mutesMoved: boolean;
   carryImport: boolean;
   pendingMutes: Map<string, PendingMute>;
+  preferredMutes?: ReadonlySet<string>;
 };
 
 function loadFlags(storage?: ActivityFlagStorage): SavedFlags {
@@ -191,6 +199,13 @@ function loadFlags(storage?: ActivityFlagStorage): SavedFlags {
           flags.pendingMutes.set(id, { state, origin: "live" });
       }
     }
+    if (Array.isArray(raw.preferredMutes))
+      flags.preferredMutes = new Set(
+        raw.preferredMutes.filter(
+          (id): id is string =>
+            typeof id === "string" && isActivityChannelUuid(id),
+        ),
+      );
   } catch {
     // Unreadable flags read as never set.
   }
@@ -545,6 +560,8 @@ export class ActivityStore {
   private mutesMoved: boolean;
   private carryImport: boolean;
   private readonly _pendingMutes: Map<string, PendingMute>;
+  private _preferredMutes: ReadonlySet<string> | undefined;
+  private preferredMutesOwed = false;
   private readonly clearedPendingMutes = new Map<string, PendingMuteOrigin>();
   private pendingVersion = 0;
   private emitQueued = false;
@@ -645,6 +662,7 @@ export class ActivityStore {
     this.mutesMoved = flags.mutesMoved;
     this.carryImport = flags.carryImport;
     this._pendingMutes = flags.pendingMutes;
+    this._preferredMutes = flags.preferredMutes;
     this.nipRsSettled = nipRsSettled;
     let rawSaved: unknown;
     try {
@@ -777,6 +795,22 @@ export class ActivityStore {
    * must survive restarts until confirmed on the relay. */
   get pendingMutes(): ReadonlyMap<string, PendingMute> {
     return this._pendingMutes;
+  }
+
+  /** The muted preferences the relay was last brought up to date with, kept
+   * across restarts so a change made while the app was closed is noticed. */
+  get preferredMutes(): ReadonlySet<string> | undefined {
+    return this._preferredMutes;
+  }
+
+  savePreferredMutes(muted: ReadonlySet<string>) {
+    if (this.closed) return;
+    const ids = [...muted].filter(isActivityChannelUuid);
+    const saved = this._preferredMutes;
+    if (saved?.size === ids.length && ids.every((id) => saved.has(id))) return;
+    this._preferredMutes = new Set(ids);
+    this.preferredMutesOwed = true;
+    this.persistFlagsSoon();
   }
 
   /** Changes whenever `pendingMutes` does; subscribers hear of it. */
@@ -1013,6 +1047,9 @@ export class ActivityStore {
       saved.pendingMutes.set(id, entry);
     }
     const pendingEntries = [...saved.pendingMutes];
+    const preferredMutes = this.preferredMutesOwed
+      ? this._preferredMutes
+      : saved.preferredMutes;
     const liveEntries = pendingEntries.filter(
       ([, entry]) => entry.origin === "live",
     );
@@ -1032,9 +1069,12 @@ export class ActivityStore {
           }
         : {}),
       ...(carriedIds.length ? { carriedMutes: carriedIds } : {}),
+      ...(preferredMutes ? { preferredMutes: [...preferredMutes] } : {}),
     });
     this.flagsOwed = !ok;
-    if (ok) this.clearedPendingMutes.clear();
+    if (!ok) return;
+    this.clearedPendingMutes.clear();
+    this.preferredMutesOwed = false;
   }
 
   private persist(saveList = true) {
@@ -1043,7 +1083,7 @@ export class ActivityStore {
     if (!saveList || this.list.marker === null) return;
     void Promise.resolve(
       this.storage.save({
-        v: 1,
+        v: SAVED_LIST_VERSION,
         marker: this.list.marker,
         rows: this.list.wire(),
         totals: this.list.totals,
@@ -1226,7 +1266,10 @@ export class ActivityStore {
     this.healthSeq++;
     const wait = retryDelay(error, this.failures, this.random);
     this.retryAt = this.now() + wait;
-    const known = this.list.rows.size || this.list.marker !== null;
+    const known =
+      this.list.rows.size ||
+      this.list.marker !== null ||
+      this.list.totals !== null;
     this.status = known ? "stale" : "empty";
     clearTimeout(this.retryTimer);
     // Timers can fire a little early against the clock: this read is due.

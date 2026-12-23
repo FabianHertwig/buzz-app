@@ -431,14 +431,18 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
   );
   // Over Settings, the join waits for Settings to take focus: Settings opens
   // only after launch, and a modal hides every surface already open when it
-  // takes the top layer, including a join restored with it.
+  // takes the top layer, including a join restored with it. Track focus in a ref
+  // so ordinary Settings opens without a pending join skip an extra shell render.
+  const settingsFocusedRef = useRef(false);
   const [settingsFocused, setSettingsFocused] = useState(false);
-  const joinShown =
+  const waitingForSettingsFocus =
     !!join &&
     join.viewer === client.viewer &&
-    (route.target.kind !== "settings" ||
-      route.target.section === "plugins" ||
-      settingsFocused);
+    route.target.kind === "settings" &&
+    route.target.section !== "plugins" &&
+    !(settingsFocusedRef.current && !launching);
+  const joinShown =
+    !!join && join.viewer === client.viewer && !waitingForSettingsFocus;
   // The opening's form as last edited (address, code, profile) survives Back
   // and Forward; an emptied address still shows the dialog.
   const joinForm = joinShown
@@ -524,8 +528,10 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
     [openPluginsRoute],
   );
   // Settings must take focus again each time it opens.
-  if (settingsFocused && (!settingsModal || launching))
-    setSettingsFocused(false);
+  if (!settingsModal || launching) {
+    settingsFocusedRef.current = false;
+    if (settingsFocused) setSettingsFocused(false);
+  }
   // Someone without a community starts by joining one. Having had one this
   // run keeps the shell; Personal space with memberships is unchanged.
   const [hadCommunity, setHadCommunity] = useState(false);
@@ -1528,7 +1534,8 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
           }}
           initialFocus={() => {
             // Settings has hidden the page beneath it; a join may now open.
-            setSettingsFocused(true);
+            settingsFocusedRef.current = true;
+            if (waitingForSettingsFocus) setSettingsFocused(true);
             // A destination that already focused a setting keeps it.
             const active = document.activeElement;
             return active instanceof HTMLElement &&

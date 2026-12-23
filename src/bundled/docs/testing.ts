@@ -43,6 +43,7 @@ export async function docsFixture(
   let tick = 1_790_000_000;
   let failArtifact = false,
     loseArtifactReceipt = false,
+    storeMemberships = false,
     inventoryUnavailable = false;
   const profiles: RelayEvent[] = [];
   for (const [key, name] of [
@@ -295,6 +296,9 @@ export async function docsFixture(
       if (!channel || (role !== "owner" && role !== "admin"))
         throw new PublishRejected("restricted: administration denied");
       const key = docTag(event, "p") ?? "";
+      // NIP-MA: stored for the channel's authority; nobody is added.
+      if (event.kind === 9000 && storeMemberships)
+        return "pending: waiting for the membership authority";
       if (event.kind === 9000) {
         const requested = docTag(event, "role") ?? "member";
         channel.roles[key] =
@@ -585,6 +589,9 @@ export async function docsFixture(
     edit,
     failNextArtifact: () => {
       failArtifact = true;
+    },
+    storeMembershipsForAuthority: () => {
+      storeMemberships = true;
     },
     loseNextReceipt: () => {
       loseArtifactReceipt = true;

@@ -272,6 +272,8 @@ export type SoloConversationProps = Readonly<{
   onOpen?(): void;
   /** Selection from the source-owned destination. */
   selected?: boolean;
+  /** An action withdrawn or relabelled while the menu is open keeps its place,
+   * unavailable. An added one shows the next time the menu opens. */
   menuActions?: readonly SoloRegionAction[];
   /** Not called for a conversation outside this region. Renaming replaces it with the host editor. */
   children(conversation: SoloConversation): ReactNode;

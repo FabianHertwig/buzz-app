@@ -73,8 +73,40 @@ const activityEntry = {
   attempt: {},
 };
 composerDOMFixture();
-beforeEach(() => localStorage.clear());
 stubAvatarBrowserApis();
+beforeEach(() => {
+  localStorage.clear();
+  vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockImplementation(
+    function (this: HTMLElement) {
+      return this.parentElement;
+    },
+  );
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private callback: ResizeObserverCallback) {}
+      observe(target: Element) {
+        // Supply viewport and row sizes for virtua in jsdom; real scrolling is covered in browsers.
+        queueMicrotask(() =>
+          this.callback(
+            [
+              {
+                target,
+                contentRect: {
+                  width: 400,
+                  height: target.hasAttribute("data-preview-scroll") ? 800 : 68,
+                },
+              } as ResizeObserverEntry,
+            ],
+            this as unknown as ResizeObserver,
+          ),
+        );
+      }
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+});
 HTMLElement.prototype.scrollIntoView = vi.fn();
 afterEach(() => {
   cleanup();
@@ -2753,7 +2785,7 @@ it("distinguishes same-sender thread choices by their visible safe preview", asy
   }
 });
 
-it("renders all loaded rows without pagination while preserving unread filtering", async () => {
+it("virtualizes long loaded lists without pagination while preserving unread filtering", async () => {
   const h = fixture();
   const extra = Array.from({ length: 49 }, (_, index) =>
     message(h.alice, "room", `Additional mention ${index}`, 100 + index, [
@@ -2769,7 +2801,11 @@ it("renders all loaded rows without pagination while preserving unread filtering
       screen.queryByText("Checking recent activity…"),
     ).not.toBeInTheDocument(),
   );
-  expect(rows()).toHaveLength(51);
+  const initialRows = rows();
+  expect(initialRows.length).toBeGreaterThan(0);
+  expect(initialRows.length).toBeLessThan(51);
+  expect(initialRows[0]).toHaveAttribute("aria-setsize", "51");
+  expect(initialRows[0]).toHaveAttribute("aria-posinset", "1");
   expect(
     screen.queryByRole("button", { name: "Show more" }),
   ).not.toBeInTheDocument();
@@ -2782,7 +2818,10 @@ it("renders all loaded rows without pagination while preserving unread filtering
     screen.queryByRole("button", { name: "Show more" }),
   ).not.toBeInTheDocument();
   fireEvent.click(screen.getByRole("switch", { name: "Unread" }));
-  expect(rows()).toHaveLength(51);
+  await waitFor(() => expect(rows().length).toBeGreaterThan(0));
+  const restoredRows = rows();
+  expect(restoredRows.length).toBeLessThan(51);
+  expect(restoredRows[0]).toHaveAttribute("aria-setsize", "51");
   expect(screen.queryByRole("button", { name: "Show more" })).toBeNull();
 });
 
