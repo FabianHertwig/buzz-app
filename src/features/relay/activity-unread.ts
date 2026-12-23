@@ -521,7 +521,9 @@ class ActivityIntents {
     if (row.unread) return true;
     if (
       row.muted &&
-      row.readThrough !== row.preview?.id &&
+      row.preview &&
+      row.readThrough !== row.preview.id &&
+      (row.readThroughAt === undefined || row.readThroughAt <= row.at) &&
       this.rows.hasMentions()
     )
       return true;

@@ -1436,6 +1436,24 @@ it("an untagged reply to your message asks the relay for its unlisted thread", a
   live(answer(h.peer, theirs, reply, 23));
   await vi.advanceTimersByTimeAsync(2_000);
   expect(reads()).toBe(before + 1);
+
+  // A public preview can show your old post without membership.
+  const open = "1e675b64-f61b-402c-9b3a-937728ba5002";
+  const post = message(h.viewer, open, "old post", 24);
+  h.receive([metadata(h.relayKey, open, open, 24, [["public"]])]);
+  h.receive([post]);
+  const beforePreviewReply = reads();
+  h.receive(
+    [
+      message(h.peer, open, "answer", 26, [
+        ["e", post.id, "", "root"],
+        ["e", post.id, "", "reply"],
+      ]),
+    ],
+    { phase: "live", channelId: open },
+  );
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(beforePreviewReply);
 });
 
 // The roster reloads after a clear, and a joined channel reads the list.

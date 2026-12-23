@@ -403,6 +403,18 @@ test.each(["markAllChannelsRead", "markChannelRead"] as const)(
         read_through: unknown,
       },
       threadRow(ROOT_B, CHANNEL, { unread: false }),
+      // A deleted anchor on an empty thread, and a preview older than
+      // the account floor. Neither can contain an unread mention.
+      {
+        ...threadRow(hex("4"), CHANNEL, { unread: false }),
+        state: "muted",
+        preview: null,
+      },
+      {
+        ...threadRow(hex("5"), CHANNEL, { unread: false }),
+        state: "muted",
+        read_through: { id: null, at: unknown.at + 1 },
+      },
       // Muted, and already read through its newest reply.
       {
         ...threadRow(hex("3"), CHANNEL, { unread: false, preview: hex("b") }),

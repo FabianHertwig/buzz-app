@@ -1025,6 +1025,46 @@ test("an older since response keeps a message that arrived during the read, and 
   expect(store.snapshot().totals?.channel).toBe(0);
 });
 
+test("a rewind wins over an older page with the same muted preview", async () => {
+  const muted = conversationRow(CHANNEL, { unread: false, muted: true });
+  const covered = { ...muted, read_through: { id: null, at: 1796742806 } };
+  const { relay, store, storage } = loaded([covered]);
+  await store.sync();
+  const key = `channel:${CHANNEL}`;
+  const restart = () =>
+    createTestStore({ host: relay.host, storage }).snapshot().rows.get(key);
+  expect(restart()?.readThroughAt).toBe(1796742806);
+
+  const gate = holdReads(relay);
+  relay.read({ rows: [covered], totals: totals(), marker: "100.6" });
+  void store.sync();
+  await gate.arrived();
+  relay.write(
+    applied(1, [
+      {
+        ...muted,
+        unread_from: hex("a"),
+        read_through: { id: hex("7"), at: 1796742804 },
+      },
+    ]),
+  );
+  await store.send([
+    {
+      type: "mark_unread",
+      target: { channelId: CHANNEL },
+      messageId: hex("a"),
+    },
+  ]);
+  gate.release();
+  await gate.arrived();
+  expect(restart()).toMatchObject({
+    readThrough: hex("7"),
+    readThroughAt: 1796742804,
+  });
+  store.observe({ ...message, id: hex("f") });
+  expect(store.snapshot().rows.get(key)?.readThroughAt).toBeUndefined();
+});
+
 test("a mark during a read counts from the row's state before it", async () => {
   // The answer omits the row, but its totals still count it as unread.
   const { relay, store } = loaded([conversationRow(CHANNEL)]);

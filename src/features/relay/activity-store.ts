@@ -276,7 +276,7 @@ type HeldIntent = {
 function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
   switch (intent.type) {
     case "mark_through": {
-      const { unreadFrom: _, ...rest } = row;
+      const { unreadFrom: _, readThroughAt: _at, ...rest } = row;
       return { ...rest, unread: false, readThrough: intent.messageId };
     }
     case "mark_unread":
@@ -481,7 +481,13 @@ class ActivityList {
     const unread = message.own
       ? row.unread && (!message.sentHere || !!row.unreadFrom)
       : row.unread || !row.muted;
-    const next = { ...row, at, preview: { id, pubkey, createdAt }, unread };
+    const next = {
+      ...row,
+      at,
+      readThroughAt: undefined,
+      preview: { id, pubkey, createdAt },
+      unread,
+    };
     if (!unread && (row.unread || readHere.has(row))) readHere.add(next);
     this.put(next, true);
     return next;
@@ -1175,6 +1181,12 @@ export class ActivityStore {
       ...pageRow,
       unreadFrom,
       readThrough,
+      // Only compare times from the same relay preview, never a live clock
+      // or the page's old position after a concurrent mark.
+      readThroughAt:
+        !preview && marked?.at === pageRow.at
+          ? marked.readThroughAt
+          : undefined,
       unread: unread && !pageRow.muted,
     };
     if (!preview) return merged;

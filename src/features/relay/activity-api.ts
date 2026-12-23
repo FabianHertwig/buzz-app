@@ -88,6 +88,9 @@ export type ActivityRow = Readonly<{
   /** The message you last read the row through; absent when the relay does not
    * know it, as after a mark unread moved the position back. */
   readThrough?: string | undefined;
+  /** Comparable to at only on the relay preview it came with. Live
+   * replacements use the device clock and drop this time. */
+  readThroughAt?: number | undefined;
 }>;
 /** Unread rows of each kind over the whole list; `mention` stops at 99. */
 export type ActivityTotals = Readonly<{
@@ -207,6 +210,9 @@ export function parseActivityRow(raw: unknown): ActivityRow | undefined {
     preview,
     ...status,
     ...(matches(raw.unread_from, HEX) ? { unreadFrom: raw.unread_from } : {}),
+    ...(preview && record(raw.read_through) && whole(raw.read_through.at)
+      ? { readThroughAt: raw.read_through.at }
+      : {}),
     ...(record(raw.read_through) && matches(raw.read_through.id, HEX)
       ? { readThrough: raw.read_through.id }
       : {}),
@@ -230,7 +236,9 @@ export function activityRowWire(row: ActivityRow) {
     unread: row.unread,
     state: row.muted ? "muted" : "default",
     ...(row.unreadFrom ? { unread_from: row.unreadFrom } : {}),
-    ...(row.readThrough ? { read_through: { id: row.readThrough } } : {}),
+    ...(row.readThrough || row.readThroughAt !== undefined
+      ? { read_through: { id: row.readThrough ?? null, at: row.readThroughAt } }
+      : {}),
   };
 }
 
