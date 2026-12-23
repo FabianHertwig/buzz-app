@@ -239,3 +239,93 @@ it("keeps shared scanMarkdown trees immutable when spoilerText redacts spoilers"
   expect(spoilerText(source, "<\uE000>")).toBe("Before [Spoiler] after");
   expect(JSON.stringify(scanMarkdown(source).tree)).toBe(before);
 });
+
+it("names a tagged team instead of listing its members, once it has all their names", () => {
+  const members = Array.from({ length: 12 }, (_, index) =>
+    index.toString(16).repeat(64),
+  );
+  const named = new Map(
+    members.map((key, index) => [
+      key,
+      { name: `Assistant number ${index + 1}` },
+    ]),
+  );
+  const listed = members.map((key) => `@${named.get(key)?.name}`).join(" ");
+  const body = (profiles: Map<string, { name: string }>) =>
+    messageNotificationText(
+      {
+        ...message,
+        previewContent: `${listed} can you **look**?`,
+        teams: {
+          mentions: members,
+          teamMentions: [{ name: "R&D *Crew*", members }],
+        },
+      },
+      "mention",
+      undefined,
+      undefined,
+      undefined,
+      profiles,
+    ).body;
+  expect(body(named)).toBe("@R&D *Crew* can you look?");
+  named.delete(members[5] as string);
+  expect(body(named)).toBe(messagePreview(listed));
+});
+
+it.each([
+  ["Crew!", "Ada*", "@Ada**||Rosebud* later||", "@Ada**[Spoiler]"],
+  ["Crew!", "Ada", "@Ada*||Rosebud* later||", "@Crew!*[Spoiler]"],
+  ["Crew", "Ada", "@Ada*||Rosebud* later||", "@Crew*[Spoiler]"],
+  ["Crew", "Ada😀", "@Ada😀*||Rosebud* later||", "@Crew*[Spoiler]"],
+  ["Crew", "Ada!", "@Ada!*||one||* two", "@Crew[Spoiler] two"],
+])(
+  "keeps Markdown and spoilers as written around a team: %s for %s in %s",
+  (team, name, previewContent, expected) => {
+    const key = "c".repeat(64);
+    expect(
+      messageNotificationText(
+        {
+          ...message,
+          previewContent,
+          teams: {
+            mentions: [key],
+            teamMentions: [{ name: team, members: [key] }],
+          },
+        },
+        "mention",
+        undefined,
+        undefined,
+        undefined,
+        new Map([[key, { name }]]),
+      ).body,
+    ).toBe(expected);
+  },
+);
+
+it("still names other teams when a member's name contains Markdown", () => {
+  const ada = "a".repeat(64);
+  const bot = "b".repeat(64);
+  expect(
+    messageNotificationText(
+      {
+        ...message,
+        previewContent: "@Ada* and @code_bot",
+        teams: {
+          mentions: [ada, bot],
+          teamMentions: [
+            { name: "Crew!", members: [ada] },
+            { name: "Tools", members: [bot] },
+          ],
+        },
+      },
+      "mention",
+      undefined,
+      undefined,
+      undefined,
+      new Map([
+        [ada, { name: "Ada*" }],
+        [bot, { name: "code_bot" }],
+      ]),
+    ).body,
+  ).toBe("@Ada* and @Tools");
+});

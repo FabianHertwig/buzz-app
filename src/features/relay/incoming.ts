@@ -1,4 +1,5 @@
 import type { RelayEvent } from "./events";
+import type { TeamMention } from "./team-mentions";
 /** Verified live-route message only. Not an activity feed, replay, or read
  * intent. Never the viewer's own, except one the viewer relayed for an agent
  * (`own`). */
@@ -10,6 +11,12 @@ export type IncomingMessage = Readonly<{
   workflowOwnerId?: string | undefined;
   /** At most 4,096 source characters for a preview, not the complete message. */
   previewContent: string;
+  /** The teams it tags and everyone it names, notified or not, so a preview
+   * can show a team by its name. Absent when it tags no team. */
+  teams?: Readonly<{
+    mentions: readonly string[];
+    teamMentions: readonly TeamMention[];
+  }>;
   /** Signed `audience` tag: `agents` is coordination between agents. */
   audience?: "agents";
   /** A reply's marked thread root; absent for a top-level message. */
