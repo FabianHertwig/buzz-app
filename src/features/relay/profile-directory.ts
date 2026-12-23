@@ -50,6 +50,9 @@ export interface ProfileQueries {
   event?(pubkey: string): RelayEvent | undefined;
   /** Identities a completed read found no profile for, until one arrives. */
   unnamed?(): ReadonlySet<string>;
+  /** Whether a completed read on this connection found no kind 0 for the
+   * identity. Unlike `unnamed`, true even when a verified profile names it. */
+  absent?(pubkey: string): boolean;
   /** Cryptographically verified owner of the retained signed profile head. */
   owner?(pubkey: string): string | undefined;
   /** Moves each time a full cache clear or dispose drops every loaded profile.
@@ -832,6 +835,7 @@ export function createProfileDirectory(
         : ensure(ids, priority, false, options?.withStatuses),
     event: (pubkey: string) => events.peek(pubkey),
     unnamed: () => unnamed,
+    absent: (pubkey: string) => absent.has(pubkey),
     generation: () => generation,
     reserve,
     limit: () => opened,

@@ -17,7 +17,10 @@ function missingOwners(
   profiles: LifecycleSession["profiles"],
 ) {
   const unnamed = profiles.unnamed?.();
-  return owners.filter((key) => !profiles.event?.(key) && !unnamed?.has(key));
+  return owners.filter(
+    (key) =>
+      !profiles.event?.(key) && !unnamed?.has(key) && !profiles.absent?.(key),
+  );
 }
 
 /**

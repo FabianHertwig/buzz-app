@@ -21,7 +21,13 @@ import {
 import { ChannelLifecycleMenu } from "./ChannelLifecycleMenu";
 import { ChannelLifecycleDialog } from "./ChannelLifecycleDialog";
 import type { ChannelSummary } from "../../features/relay/contracts";
-import type { ProfileQueries } from "../../features/relay/profile-directory";
+import {
+  createProfileDirectory,
+  type ProfileQueries,
+} from "../../features/relay/profile-directory";
+import type { RelayReader } from "../../features/relay/reader";
+import { eventDto } from "../../features/relay/events";
+import { keypair, signed } from "../../features/relay/testing";
 import { idleJoin } from "../../features/relay/channel-join";
 
 afterEach(() => {
@@ -221,8 +227,9 @@ it("offers an owner-agent's human Archive and Delete from the profile cache", ()
   expect(host.profiles.ensure).not.toHaveBeenCalled();
 });
 it("holds a place for owner-agent actions while a missing owner profile is fetched in the background", () => {
-  const channel = summary({ viewerRole: "member", owners: [agent] });
-  const { host } = menu(channel);
+  // One owner's profile is known and doesn't help; the other's is missing.
+  const channel = summary({ viewerRole: "member", owners: [other, agent] });
+  const { host } = menu(channel, session(capability(), { [other]: other }));
   const pending = [
     ["Leave channel", true],
     ["Archive channel", false],
@@ -246,6 +253,53 @@ it("holds a place for owner-agent actions while a missing owner profile is fetch
   expect(available()).toEqual([["Leave channel", true]]);
   act(() => host.hold(agent, viewer));
   expect(available()).toEqual([["Leave channel", true]]);
+});
+it("leaves owner-agent actions out when the owner has only a verified profile", async () => {
+  const relay = keypair();
+  const owner = keypair().pubkey;
+  const directory = createProfileDirectory(
+    { read: async () => [] } as unknown as RelayReader,
+    undefined,
+    undefined,
+    {
+      authority: { pubkey: relay.pubkey, multipleIssuers: false },
+      subscribe: (_filter, sink) => {
+        sink.event(
+          eventDto(
+            signed(relay, {
+              kind: 30382,
+              content: "",
+              created_at: 1,
+              tags: [
+                ["d", owner],
+                ["p", owner],
+                ["active", "true"],
+                ["display_name", "Alice"],
+                ["username", "alice"],
+                ["issuer_label", "Example"],
+                ["verified_at", "1"],
+              ],
+            }),
+          ),
+        );
+        sink.eose();
+        return () => {};
+      },
+    },
+  );
+  try {
+    await directory.queries.ensure([owner], "background");
+    await waitFor(() =>
+      expect(directory.queries.snapshot().get(owner)).toBeDefined(),
+    );
+    menu(summary({ viewerRole: "member", owners: [owner] }), {
+      ...session(),
+      profiles: directory.queries,
+    } as unknown as ReturnType<typeof session>);
+    expect(available()).toEqual([["Leave channel", true]]);
+  } finally {
+    directory.dispose();
+  }
 });
 it("keeps owner-agent actions in place, unavailable, while an evicted owner profile is fetched again", () => {
   const host = session(capability(), { [agent]: viewer });
