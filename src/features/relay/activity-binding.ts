@@ -250,9 +250,6 @@ export function bindRelayActivity({
   /** Latest `store.lastReadStarted` predating the pending reconnect wait or any
    * visibility change folded into it. */
   let reconnectReadsBefore = 0;
-  /** A visibility change was folded into the pending reconnect catch-up, so its
-   * read uses `store.syncNow()` to consume any eligible post-write timer. */
-  let visibilityDeferred = false;
   let mutesReady = false;
   let lastSinceSeq = store.sinceReadCompleted;
   let carryScheduled = false;
@@ -263,7 +260,6 @@ export function bindRelayActivity({
    * read. */
   const onVisibilityChange = () => {
     if (interrupted || reconnectTimer !== undefined) {
-      visibilityDeferred = true;
       reconnectReadsBefore = Math.max(
         reconnectReadsBefore,
         store.lastReadStarted,
@@ -312,9 +308,7 @@ export function bindRelayActivity({
       () => {
         reconnectTimer = undefined;
         const covered = store.coveringRead > reconnectReadsBefore;
-        const read = visibilityDeferred ? store.syncNow : store.sync;
-        visibilityDeferred = false;
-        const readList = covered ? store.whenRead : read;
+        const readList = covered ? store.whenRead : store.syncNow;
         if (reconnected) catchUp(readList);
         else void readList();
       },
