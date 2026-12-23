@@ -2244,7 +2244,7 @@ test("appending during an in-flight held flush at the 1,000 cap never drops unse
     return realRequest(path, body, signal);
   };
   relay.write(applied(100));
-  for (let b = 0; b < 9; b++) relay.write(applied(100));
+  for (let b = 1; b < MAX_HELD_INTENTS / 100; b++) relay.write(applied(100));
   relay.write(applied(1));
   relay.read({ rows: [], totals: null, marker: "100.6" });
   store.setNipRsSettled(true);
@@ -3093,9 +3093,12 @@ test("network failures, 429, and 5xx never drop a mark on MAX_SEND_ATTEMPTS, whi
   expect(row(store, `dm:${DM}`)?.unread).toBe(false);
   expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
 
-  // On a healthy relay, a large single-call sweep (> MAX_HELD_INTENTS) sends every mark without dropping.
-  const sweepSize = MAX_HELD_INTENTS + 200;
-  for (let b = 0; b < sweepSize / 100; b++) relay.write(applied(100));
+  // A full LIST_MAX_ROWS sweep sends every mark even if a batch hits a transient 429.
+  const sweepSize = MAX_HELD_INTENTS;
+  const batches = sweepSize / 100;
+  relay.write(applied(100));
+  relay.write({}, { status: 429, headers: { "retry-after": "2" } });
+  for (let b = 1; b < batches; b++) relay.write(applied(100));
   relay.read({ rows: [], totals: null, marker: "100.7" });
   const writesBeforeSweep = relay.writes().length;
   await store.send(
@@ -3103,8 +3106,9 @@ test("network failures, 429, and 5xx never drop a mark on MAX_SEND_ATTEMPTS, whi
       through(CHANNEL, i.toString(16).padStart(64, "0")),
     ),
   );
+  await vi.advanceTimersByTimeAsync(2_000);
   await store.whenFlushed();
-  expect(relay.writes()).toHaveLength(writesBeforeSweep + sweepSize / 100);
+  expect(relay.writes()).toHaveLength(writesBeforeSweep + batches + 1);
   expect(store.heldCount).toBe(0);
   expect(store.healthSnapshot().writes.dropped).toBe(0);
 

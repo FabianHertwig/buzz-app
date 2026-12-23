@@ -84,9 +84,10 @@ const BACKOFF_MAX_MS = 5 * 60_000;
 /** The longest `Retry-After` honoured, so a huge one can't overflow a timer
  * into an immediate retry. */
 const RETRY_AFTER_MAX_MS = 60 * 60_000;
-/** Maximum intents queued in memory while writes are held or retrying; past
- * this cap, the oldest intents are dropped. */
-export const MAX_HELD_INTENTS = 1_000;
+/** Maximum intents queued in memory while writes are held or retrying; sized
+ * to `LIST_MAX_ROWS` so a full mark-all sweep fits even across a transient
+ * failure. Past this cap, the oldest intents are dropped. */
+export const MAX_HELD_INTENTS = LIST_MAX_ROWS;
 /** Attempts for a mark made with writes open before a non-transient `unknown`
  * outcome drops it, so a permanently failing mark cannot wedge the queue.
  * Network failures, 408, 429, and 5xx never consume an attempt. */
