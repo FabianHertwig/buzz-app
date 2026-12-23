@@ -716,9 +716,11 @@ export class ActivityStore {
     return this.appliedMarks.has(intent);
   }
 
-  /** Whether a list read started after the relay applied `intent` has landed. */
-  readSince(intent: ReadIntent) {
-    return this.landedRead > (this.appliedMarks.get(intent) ?? Infinity);
+  /** Whether a list read started after the relay applied `intent` has landed;
+   * for one from before a restart, any list read. */
+  readSince(intent: ReadIntent | undefined) {
+    const applied = intent ? this.appliedMarks.get(intent) : 0;
+    return this.landedRead > (applied ?? Infinity);
   }
 
   /** The row as the relay last had it, without the marks still waiting;
@@ -1823,24 +1825,29 @@ export class ActivityStore {
   }
 
   /** Up to `ACTIVITY_MAX_INTENTS` held marks, stopping before an opposite-
-   * direction change (a read <-> `mark_unread`) on the same scope so read
-   * position settles before a following unread flag (or vice versa). */
+   * direction change on the same scope so read position settles before a
+   * following unread flag (or vice versa): `mark_through` <-> `mark_unread`,
+   * and `mark_read` <-> `mark_unread` from a message, which undoes it. */
   private batchSize() {
-    const scopeDir = new Map<string, "read" | "unread">();
+    const seen = new Map<string, Set<string>>();
     let take = 0;
     for (const { intent } of this.held) {
       if (take === ACTIVITY_MAX_INTENTS) break;
-      const dir =
-        intent.type === "mark_through" || intent.type === "mark_read"
-          ? "read"
-          : intent.type === "mark_unread"
-            ? "unread"
-            : undefined;
-      if (dir) {
+      const kind =
+        intent.type === "mark_unread" && intent.messageId
+          ? "mark_unread_from"
+          : intent.type;
+      const opposite = {
+        mark_through: ["mark_unread", "mark_unread_from"],
+        mark_read: ["mark_unread_from"],
+        mark_unread: ["mark_through"],
+        mark_unread_from: ["mark_through", "mark_read"],
+      }[kind as string];
+      if (opposite) {
         const key = scopeKeyOf(intent.target);
-        const prev = scopeDir.get(key);
-        if (prev && prev !== dir) break;
-        scopeDir.set(key, dir);
+        const kinds = seen.get(key) ?? new Set();
+        if (opposite.some((other) => kinds.has(other))) break;
+        seen.set(key, kinds.add(kind));
       }
       take++;
     }

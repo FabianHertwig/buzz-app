@@ -728,9 +728,11 @@ function markable(mode = "1") {
 it("Mark as read reads the relay's row again only through what was read before the mark", async () => {
   const h = markable();
   await h.unread.ensure();
-  for (let i = 0; i < 8; i++) h.relay.write(applied(1));
   const earlier = message(h.peer, CHANNEL, "earlier", 13);
   h.receive([earlier]);
+  const row = conversationRow(CHANNEL, { preview: h.plain.id });
+  h.relay.write(applied(1, [{ ...row, unread_from: earlier.id }]));
+  for (let i = 0; i < 8; i++) h.relay.write(applied(1));
   await h.mark(CHANNEL, earlier.id);
   await h.mark(CHANNEL, h.plain.id);
   h.receive([message(h.peer, CHANNEL, "unseen", 20)], {
@@ -1007,6 +1009,84 @@ it("a read on another device clears only the mark the relay had", async () => {
   await vi.advanceTimersByTimeAsync(60_000);
   expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBeUndefined();
   expect(h.unread.attention(CHANNEL, earlier.id).marked).toBe(true);
+});
+
+it("another device reading part of the way to a mark leaves it", async () => {
+  vi.useFakeTimers();
+  const h = markable();
+  await h.unread.ensure();
+  const row = conversationRow(CHANNEL, { preview: h.plain.id });
+  h.relay.write(
+    applied(1, [{ ...row, read_through: { id: hex("a"), at: 5 } }]),
+  );
+  await h.mark(CHANNEL, h.plain.id);
+  await vi.advanceTimersByTimeAsync(0);
+  h.relay.read({
+    rows: [{ ...row, read_through: { id: hex("b"), at: 9 } }],
+    totals: totals({ channel: 1 }),
+    marker: "200.1",
+  });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBe(true);
+});
+
+it("a list read begun before a mark was applied does not end it", async () => {
+  vi.useFakeTimers();
+  const h = markable();
+  await h.unread.ensure();
+  const { host } = h.relay;
+  const request = host.request;
+  let release = () => {};
+  const waiting = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  host.request = async (path, body, signal) => {
+    if (body === undefined) await waiting;
+    return request(path, body, signal);
+  };
+  const row = conversationRow(CHANNEL, { preview: hex("e") });
+  h.relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, preview: h.plain.id })],
+    totals: totals(),
+    marker: "200.1",
+  });
+  await vi.advanceTimersByTimeAsync(1_500);
+  h.relay.write(applied(1, [{ ...row, unread_from: h.plain.id }]));
+  await h.mark(CHANNEL, h.plain.id);
+  await vi.advanceTimersByTimeAsync(0);
+  release();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBe(true);
+});
+
+it("a thread's first message marked in both places stays marked when only the channel is read elsewhere", async () => {
+  vi.useFakeTimers();
+  const h = markable();
+  await h.unread.ensure();
+  const { id: messageId } = h.plain;
+  const target = { kind: "message", channelId: CHANNEL, messageId } as const;
+  const row = conversationRow(CHANNEL, { preview: messageId });
+  const thread = threadRow(messageId, CHANNEL);
+  h.relay.write(applied(1, [{ ...row, unread_from: messageId }]));
+  h.relay.write(applied(1, [{ ...thread, unread_from: messageId }]));
+  await h.unread.markUnreadLocal(target);
+  await vi.advanceTimersByTimeAsync(0);
+  await h.unread.markUnreadLocal(target, messageId);
+  await vi.advanceTimersByTimeAsync(0);
+  h.relay.read({
+    rows: [{ ...row, unread: false }],
+    totals: totals(),
+    marker: "200.1",
+  });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.unread.attention(CHANNEL, messageId).marked).toBe(true);
+  // Reading something else sends nothing for either place.
+  h.relay.write(applied(1));
+  await h.unread.markMessageRead(DM, h.dm.id);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.relay.writes().slice(2)).toMatchObject([
+    { body: { intents: [{ type: "mark_read", target: { channel_id: DM } }] } },
+  ]);
 });
 
 it("a mark read on another device while the app was closed is cleared once its message loads", async () => {

@@ -1996,14 +1996,15 @@ test("flushHeld does not retry an older unknown mark_through superseded by a lat
     ["mark_unread"],
   ]);
 
-  // Independent mark_read intents on the same channel batch together and retry unknowns.
+  // Independent intents on the same channel batch together and retry unknowns.
   const writesAfterSerialize = relay.writes().length;
   store.setCarried(false);
   await store.send([
     { type: "mark_read", target: { channelId: CHANNEL }, messageId: hex("a") },
     { type: "mark_read", target: { channelId: CHANNEL }, messageId: hex("b") },
+    { type: "mark_unread", target: { channelId: CHANNEL } },
   ]);
-  relay.write({ outcomes: ["unknown", "applied"], rows: [] });
+  relay.write({ outcomes: ["unknown", "applied", "applied"], rows: [] });
   store.setCarried(true);
   await store.whenFlushed();
   expect(store.heldCount).toBe(1);
