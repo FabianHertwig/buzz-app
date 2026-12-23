@@ -321,6 +321,46 @@ test("a DM the relay lists unread shows unread, and one it lists read shows read
   expect(h.unread.inbox().items.map((item) => item.id)).toEqual([DM, OTHER_DM]);
 });
 
+test("a thread or Solo chat the relay lists unread shows unread, and items it can't name stay read", async () => {
+  const SOLO = "6c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f";
+  const soloRow = (unread: boolean) =>
+    conversationRow(SOLO, { kind: "solo", unread });
+  const h = await setup(
+    [],
+    [
+      conversationRow(CHANNEL, { unread: true }),
+      soloRow(true),
+      threadRow(ROOT_A, CHANNEL, { unread: true }),
+      threadRow(ROOT_B, SOLO, { unread: false }),
+    ],
+  );
+  const read = (item: InboxItem, fields: Partial<InboxItem> = {}) =>
+    ({ ...item, unreadCount: 0, ...fields }) as InboxItem;
+  const single = (channelId: string, messageId: string) => ({
+    id: messageId,
+    target: { kind: "message", channelId, messageId } as const,
+  });
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [
+      read(inboxItem(CHANNEL, ROOT_A)),
+      // Its thread's root is not loaded here.
+      read(inboxItem(CHANNEL), {
+        ...single(CHANNEL, hex("7")),
+        rootId: ROOT_A,
+      }),
+      read(inboxItem(SOLO), { ...single(SOLO, hex("8")), timeline: true }),
+      // The channel's row doesn't say which message is unread, and the Solo
+      // chat's doesn't speak for its threads.
+      read(inboxItem(CHANNEL), single(CHANNEL, hex("9"))),
+      read(inboxItem(SOLO, ROOT_B)),
+    ],
+  });
+  await h.loaded();
+  expect(unreadIds(h.unread)).toEqual([ROOT_A, hex("7"), hex("8")]);
+});
+
 test("live messages count only the relay's eligible kinds", () => {
   const event = message(peer, CHANNEL, "hello", 5);
   expect(liveMessage(event, me.pubkey)?.channelId).toBe(CHANNEL);

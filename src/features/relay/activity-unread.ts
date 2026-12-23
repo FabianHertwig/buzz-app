@@ -249,19 +249,30 @@ function itemReadOnRelay(item: InboxItem, index: RowIndex): boolean {
 const locallyUnread = (item: InboxItem) =>
   item.unreadCount > 0 || item.manual || !!item.moreUnread;
 
-/** A DM item shown unread once the relay lists its row (or a DM thread row) as
- * unread, as when another device flagged it: local evidence alone has it read.
- * Only a DM item targets its channel. */
-function relayUnread(item: InboxItem, index: RowIndex): InboxItem {
-  if (item.target.kind !== "channel" || locallyUnread(item)) return item;
+/** Whether the relay lists unread the row `item` stands for: its thread's, or
+ * a DM's or Solo chat's own. A channel's row can't say which of its messages
+ * is unread, so an item for one top-level message has none. */
+function itemUnreadOnRelay(item: InboxItem, index: RowIndex): boolean {
+  if (item.target.kind !== "channel" && !item.timeline) {
+    const rootId =
+      item.target.kind === "thread" ? item.target.rootId : item.rootId;
+    return !!rootId && !!index.thread.get(rootId)?.unread;
+  }
   const conversation = index.conversation.get(item.channelId);
-  const unread =
-    conversation?.unread ||
-    (conversation?.kind === "dm" &&
-      ((item.rootId ? index.thread.get(item.rootId)?.unread : false) ||
-        index.threads.get(item.channelId)?.some((thread) => thread.unread)));
-  return unread ? Object.freeze({ ...item, unreadCount: 1 }) : item;
+  if (conversation?.unread) return true;
+  // A DM's replies share its item. A Solo chat's threads have their own.
+  return (
+    conversation?.kind === "dm" &&
+    !!index.threads.get(item.channelId)?.some((thread) => thread.unread)
+  );
 }
+
+/** An item shown unread once the relay lists its row as unread, as when
+ * another device flagged it: local evidence alone has it read. */
+const relayUnread = (item: InboxItem, index: RowIndex): InboxItem =>
+  !locallyUnread(item) && itemUnreadOnRelay(item, index)
+    ? Object.freeze({ ...item, unreadCount: 1 })
+    : item;
 
 /** An item, and its mention projection, shown read once the relay lists its
  * row as read. It stays in the Inbox, as the NIP-RS path keeps recent read

@@ -1674,6 +1674,32 @@ it("Activity lists unread conversations whose messages the newest sample missed,
   );
 });
 
+it("a thread and a Solo chat read here show unread once the relay lists them unread again, until read again", async () => {
+  vi.useFakeTimers();
+  const h = behindBusyChannels(CARRIED_FLAGS);
+  const listed = () => h.unread().map(({ preview }) => preview);
+  const read = async () => {
+    const [chat, , reply] = h.unread();
+    if (!chat || !reply) throw new Error("not listed");
+    await h.session.unread.markReadThrough(reply.readThrough);
+    await h.session.unread.markTimelineRead("chat", chat.messageIds);
+    await h.session.unread.prepareChannelRead(DM)();
+  };
+  await h.session.unread.ensure();
+  h.show();
+  await vi.advanceTimersByTimeAsync(1_000);
+  const all = ["quiet result", "quiet hello", "quiet answer"];
+  expect(listed()).toEqual(all);
+  await read();
+  expect(listed()).toEqual([]);
+  // This relay's next list still has every row unread, as after a Mark as
+  // unread on another device.
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(listed()).toEqual(all);
+  await read();
+  expect(listed()).toEqual([]);
+});
+
 it("without an Activity subscriber, a missed thread tag still follows for background alerts and later Activity", async () => {
   const h = behindBusyChannels(CARRIED_FLAGS);
   const tagRoot = message(h.peer, CHANNEL, "tagged thread", 16);
