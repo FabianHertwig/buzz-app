@@ -1039,9 +1039,10 @@ pause or delete each item there. Every wake-up costs model tokens. Agents see
 how often each watch woke them in the last 7 days, and, while **Usage** is on,
 the cost of the turns it ran on its own.
 An agent watching a pull request hears about a failed check without waiting for
-the others to finish. Plugins can name checks that wait on a person, such as an
-approval gate. When only those are left, the agent hears whether CI passed and
-what it still waits on, and the pull request isn't called ready to merge yet.
+the others to finish, and once more when they have. Plugins can name checks that
+wait on a person, such as an approval gate. When only those are left, the agent
+hears whether CI passed and what it still waits on, and the pull request isn't
+called ready to merge yet.
 Ask the agent to check `interest_show`, `watch_show` or `watch_list` for recent
 Attention activity on this device. The tools keep up to seven days of metadata
 about fires, turn handoffs, completions and removals, including who removed an

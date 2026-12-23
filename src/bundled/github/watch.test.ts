@@ -93,10 +93,7 @@ describe("step", () => {
     expect(news(failed.wake)).toMatch(
       /^CI failed on 111111111 .*\n> unit\n2 other checks are still pending\.$/,
     );
-    // CI finishing with the failure it was told of says nothing more.
-    const settled = snap({ settled: true, failed: ["unit"] });
-    expect(step(failed.watch, settled, 2 * T).wake).toBeUndefined();
-    // Another failure does, though it waits its turn.
+    // Another failure is told, though it waits its turn.
     const more = { ...early, pending: ["e2e"], failed: ["unit", "lint"] };
     const held = step(failed.watch, more, T + 1);
     expect(held.wake).toBeUndefined();
@@ -112,6 +109,59 @@ describe("step", () => {
     const one = step(second.watch, early, 3 * T);
     expect(one.wake).toBeUndefined();
     expect(news(step(one.watch, both, 4 * T).wake)).toMatch(/: 2 checks/);
+  });
+
+  it("tells once that CI finished after a failure told early, though nothing else failed", () => {
+    const early = snap({ running: true, pending: ["e2e"], failed: ["gate"] });
+    const settled = snap({ settled: true, failed: ["gate"] });
+    const base = step(watch, snap({ running: true }), 0).watch;
+    const told = step(base, early, T).watch;
+    // It waits its turn, then is told once.
+    const held = step(told, settled, T + 1);
+    expect(held.wake).toBeUndefined();
+    const finished = step(held.watch, settled, 2 * T);
+    expect(news(finished.wake)).toBe(
+      `CI finished on 111111111 for ${url} with no new failures. 1 check still fails, as GitHub names them:\n> gate`,
+    );
+    expect(step(finished.watch, settled, 3 * T).wake).toBeUndefined();
+    // Another check failing last is a failure, and the end of CI too.
+    const more = { ...settled, failed: ["gate", "e2e"] };
+    const last = step(told, more, 2 * T);
+    expect(news(last.wake)).toMatch(/^CI failed .*\n> gate\n> e2e$/);
+    expect(step(last.watch, more, 3 * T).wake).toBeUndefined();
+    // One that fails while others still run leaves the end to tell.
+    const second = step(
+      told,
+      { ...more, settled: false, running: true },
+      2 * T,
+    );
+    expect(news(step(second.watch, more, 3 * T).wake)).toMatch(/^CI finished/);
+    // Another wake in between leaves the end to tell.
+    const conflict = step(told, { ...early, merge: "DIRTY" }, 2 * T);
+    expect(news(conflict.wake)).toMatch(/^Merge conflicts/);
+    const end = { ...settled, merge: "DIRTY" };
+    expect(news(step(conflict.watch, end, 3 * T).wake)).toMatch(/^CI finished/);
+    // So does one of two failures passing when run again.
+    const one = step(second.watch, early, 3 * T);
+    expect(one.wake).toBeUndefined();
+    expect(news(step(one.watch, settled, 4 * T).wake)).toMatch(/^CI finished/);
+    // A failure run again that passes is told as passed, once.
+    const rerun = step(told, snap({ running: true }), 2 * T).watch;
+    const green = step(rerun, snap({ settled: true }), 3 * T);
+    expect(news(green.wake)).toBe(`CI passed on 111111111 for ${url}.`);
+    expect(
+      step(green.watch, snap({ settled: true }), 4 * T).wake,
+    ).toBeUndefined();
+    // A push starts over: its own result is told, and only once.
+    const pushed = { ...settled, head: "2222222222" };
+    const fresh = step(told, pushed, 2 * T);
+    expect(news(fresh.wake)).toMatch(/^CI failed on 222222222/);
+    expect(step(fresh.watch, pushed, 3 * T).wake).toBeUndefined();
+    // An older build tells that and leaves what it does not know of behind.
+    const older = { ...fresh.watch, unfinished: told.unfinished };
+    expect(step(older, pushed, 3 * T).wake).toBeUndefined();
+    const passed = { ...green.watch, unfinished: told.unfinished };
+    expect(step(passed, snap({ settled: true }), 4 * T).wake).toBeUndefined();
   });
 
   it("takes CI as finished while only a person's check is pending, but not as ready to merge", () => {
