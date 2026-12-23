@@ -3371,18 +3371,7 @@ function Composer({
         input.current?.focus();
         // Read live: the toast outlives the render it was shown from.
         if (beforeEdit.current || messageNumber.current !== from) return;
-        if (!removed.length || restorePrefill(wasPrefill)) return;
-        const tagged = (pubkey: string) =>
-          valueRef.current.recipients.some((tag) => tag.pubkey === pubkey);
-        // One chip per place: an agent, or a saved team with all its members.
-        for (const start of new Set(removed.map((tag) => tag.start))) {
-          const chip = removed.filter((tag) => tag.start === start);
-          const [person] = chip;
-          if (!person || chip.every((tag) => tagged(tag.pubkey))) continue;
-          withRestoredMention(person, () =>
-            insertMentions(chip, undefined, person.team, true),
-          );
-        }
+        if (removed.length) restoreClearedAgents(removed, wasPrefill);
       },
       failed: () => "Couldn't switch back. Ask your agent to turn it on.",
     });
@@ -4145,41 +4134,56 @@ function Composer({
     }
     completion.observe(true);
   }
-  const { restorePrefill } = useLatestCallbacks({
-    restorePrefill(wasPrefill: boolean) {
+  const { restoreClearedAgents } = useLatestCallbacks({
+    restoreClearedAgents(
+      removed: MentionDraft["recipients"],
+      wasPrefill: boolean,
+    ) {
       const current = valueRef.current;
-      // A newer reply may already have supplied the current suggestion.
-      // Keep it for an automatic clear, or make way for the original picks.
-      if (
-        current.recipients.length &&
-        automaticTag.current === JSON.stringify(current)
-      ) {
-        if (wasPrefill) {
-          // Retire the saved manual clear without changing the editor.
-          keepPrefill(current);
-          return true;
-        }
-        // Never add the old picks alongside a suggestion we couldn't remove.
-        return !input.current?.replaceRecipients([]);
-      }
-      if (!wasPrefill) return false;
-      // Typing settles a suggestion. Never add an older suggestion to a
-      // message already addressed to an agent.
+      let restore = removed;
       if (current.recipients.length) {
         const agents = currentAgentKeys();
-        return current.recipients.some(
+        const addressed = current.recipients.some(
           (person) => person.agent || agents.has(person.pubkey),
         );
+        // Never add to a message already addressed to an agent. Only an
+        // untouched suggestion can be replaced, and only by explicit picks.
+        if (addressed) {
+          if (automaticTag.current !== JSON.stringify(current)) return;
+          restore = removed.filter((person) => person.explicit);
+          if (!restore.length) {
+            keepPrefill(current);
+            return;
+          }
+          const admitted = admits();
+          if (restore.some((person) => !admitted(person.pubkey))) return;
+          if (!input.current?.replaceRecipients([])) return;
+        }
+      } else if (
+        wasPrefill &&
+        untouchedDraft(current) &&
+        !attachments.items.length
+      ) {
+        // Release the manual clear before the seed effects read storage.
+        // Let the current default or remembered message fill the empty editor
+        // again, even if it was already applied before the clear.
+        keepPrefill(current);
+        flushDraft();
+        autoTagged.current = undefined;
+        seedApplied.current = undefined;
+        return;
       }
-      if (!untouchedDraft(current) || attachments.items.length) return false;
-      // Release the manual clear before the seed effects read storage.
-      // Let the current default or remembered message fill the empty editor
-      // again, even if it was already applied before the clear.
-      keepPrefill(current);
-      flushDraft();
-      autoTagged.current = undefined;
-      seedApplied.current = undefined;
-      return true;
+      const tagged = (pubkey: string) =>
+        valueRef.current.recipients.some((tag) => tag.pubkey === pubkey);
+      // One chip per place: an agent, or a saved team with all its members.
+      for (const start of new Set(restore.map((tag) => tag.start))) {
+        const chip = restore.filter((tag) => tag.start === start);
+        const [person] = chip;
+        if (!person || chip.every((tag) => tagged(tag.pubkey))) continue;
+        withRestoredMention(person, () =>
+          insertMentions(chip, undefined, person.team, true),
+        );
+      }
     },
   });
   /** Whether a clear left only agents Buzz tags here itself: nothing the

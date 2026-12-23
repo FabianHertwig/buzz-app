@@ -25933,31 +25933,55 @@ describe("the card about clearing keeping agents", () => {
     expect(h.input().value).toMatch(/next!$/);
   });
 
-  it.each(["automatic", "automatic then typed", "picked"] as const)(
+  it.each([
+    "automatic",
+    "automatic then typed",
+    "picked",
+    "picked then typed",
+    "file attached",
+  ] as const)(
     "Undo after a newer reply keeps only the right recipient (%s)",
     async (source) => {
-      const picked = source === "picked";
+      const picked = source.startsWith("picked");
+      const typed = source.endsWith("typed");
+      const attached = source === "file attached";
       const { h, bea } = mountThread(!picked);
+      if (attached)
+        h.retarget({
+          session: { ...h.session, attachments: { upload: vi.fn() } },
+        });
       act(() => {
         h.input().focus();
         if (picked)
           withHumanMentionSelection({ isTrusted: true } as Event, () =>
             h.commands().insertMention(first),
           );
+        h.input().setSelectionRange(7, 7);
         h.commands().insertText("hello");
       });
+      if (attached) {
+        attachByPaste(h.input());
+        await screen.findByText("notes.txt");
+        expect(h.input()).toHaveValue("@Honey hello");
+        act(() => h.input().focus());
+      }
       await clear(h);
       expect(h.input()).toHaveValue("@Honey ");
       fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
       // A hand pick blocks new suggestions until the thread is shown again.
       if (picked) h.retarget({ shown: false });
       h.retarget({ shown: true, threadSeed: bea });
+      if (attached)
+        act(() =>
+          withHumanMentionSelection({ isTrusted: true } as Event, () =>
+            h.commands().insertMention({ ...second, name: "Bea" }),
+          ),
+        );
       expect(h.input()).toHaveValue("@Bea ");
-      const typed = source === "automatic then typed";
       if (typed) act(() => h.commands().insertText("hi"));
       await undo();
       expect(h.commands().recipients?.map((person) => person.pubkey)).toEqual([
-        picked ? first.pubkey : second.pubkey,
+        picked && !typed ? first.pubkey : second.pubkey,
       ]);
       act(() => h.input().blur());
       const saved = readView<MentionDraft | null>(
@@ -25965,7 +25989,12 @@ describe("the card about clearing keeping agents", () => {
         "draft:channel:thread:channel-id",
         null,
       );
-      if (picked)
+      if (attached) {
+        expect(screen.getByText("notes.txt")).toBeVisible();
+        expect(saved?.recipients).toMatchObject([
+          { pubkey: second.pubkey, explicit: true },
+        ]);
+      } else if (picked && !typed)
         expect(saved?.recipients).toMatchObject([
           { pubkey: first.pubkey, explicit: true },
         ]);
@@ -26002,6 +26031,24 @@ describe("the card about clearing keeping agents", () => {
       ]);
     },
   );
+
+  it("Undo checks who the composer can still tag after the card closes", async () => {
+    harnessTours = fakeTours().tours;
+    const h = mount();
+    const outside = { pubkey: "c".repeat(64), name: "Cam" };
+    h.setProfiles(new Map([[outside.pubkey, { name: "Cam", isAgent: true }]]));
+    act(() => {
+      h.commands().insertMention(outside);
+      h.commands().insertText("hello");
+    });
+    await clear(h);
+    expect(h.input()).toHaveValue("@Cam ");
+    fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+    // Only chat members and agents in the library are now available.
+    h.retarget({ inviteAgents: true });
+    await undo();
+    expect(h.commands().recipients).toEqual([]);
+  });
 
   it("Undo leaves a sent message being edited alone", async () => {
     harnessTours = fakeTours().tours;
