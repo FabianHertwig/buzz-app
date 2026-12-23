@@ -289,6 +289,7 @@ function fixture({
       : people.map((key) => [key, { name: "Teammate" }] as const)),
     ...(viewerNamed ? [[viewer.pubkey, { name: "Viewer" }] as const] : []),
   ]);
+  const unnamed = new Set(viewOnly ? [agent] : []);
   const markRead = vi.fn(async (_channelId: string) => ({}) as never);
   // useSyncExternalStore needs stable snapshots.
   const unreadState = {
@@ -326,6 +327,8 @@ function fixture({
     profiles: {
       ...owner.session.profiles,
       snapshot: () => profiles,
+      // The agent that owns a joined chat has no profile naming the viewer.
+      unnamed: () => unnamed,
       subscribe: () => () => {},
       ensure: () => new Promise<never>(() => {}),
     },

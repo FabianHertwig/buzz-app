@@ -139,3 +139,137 @@ test("a closing menu runs and shows only what the plugin still offers", async ({
     await exit.release();
   }
 });
+
+test.describe("a chat whose owner is an agent Buzz hasn't looked up yet", () => {
+  const agentChat = "11111111-1111-4111-8111-111111111111";
+  const ownerActions = ["Archive chat", "Delete chat"];
+  test.use({
+    channelLifecycle: true,
+    lifecycleRole: "member",
+    lifecycleOwnerAgent: true,
+    soloChannels: [itemChat, agentChat],
+    ownSoloChannels: [itemChat, agentChat],
+  });
+
+  async function openAgentChat(page, app) {
+    // Tall enough that the menu always opens downward. One that opens upward
+    // grows upward too, which moves other rows than the plugin's.
+    await page.setViewportSize({ width: 1440, height: 1600 });
+    // The agent that made the chat put it in the region.
+    app.setChannelMetadata(agentChat, [
+      ["name", "Lifecycle channel"],
+      ["t", "stream"],
+      ["t", "buzz.solo"],
+      ["t", "buzz.region:fixture.solo-region:work"],
+      ["private"],
+      ["P", app.viewer],
+    ]);
+    await page.goto(
+      `${app.origin}/?solo-region-fixture&withdrawable-actions&channel-menu-action`,
+    );
+    await openPage(page, "Messages");
+    const row = page.locator(
+      `[data-solo-destination-id="${agentChat}"]:not([inert] *)`,
+    );
+    await expect(row).toBeVisible();
+    const menu = page.getByRole("menu", {
+      name: "Actions for Lifecycle channel",
+    });
+    return {
+      row,
+      menu,
+      remind: menu.getByRole("menuitem", { name: "Remind me later" }),
+      ran: () => page.evaluate(() => window.fixtureSoloRegion.ran),
+      offered: async (disabled) => {
+        for (const name of ownerActions)
+          await expect(
+            menu.getByRole("menuitem", { name, disabled, exact: true }),
+          ).toHaveCount(1);
+      },
+    };
+  }
+
+  for (const input of ["mouse", "keyboard"])
+    test(`the ${input} still reaches the plugin action it's on as the lookup finishes`, async ({
+      page,
+      app,
+    }) => {
+      app.relay.holdProfiles([app.ownerAgent]);
+      const { row, menu, remind, ran, offered } = await openAgentChat(
+        page,
+        app,
+      );
+      if (input === "mouse") {
+        await row.click({ button: "right" });
+        await opened(menu);
+        await remind.hover();
+      } else {
+        await row.focus();
+        await page.keyboard.press("Shift+F10");
+        await opened(menu);
+        await page.keyboard.type("Remind");
+        await expect(remind).toBeFocused();
+      }
+      // The lookup is still out, so neither action can be chosen yet.
+      for (const name of ownerActions)
+        await expect(
+          menu.getByRole("menuitem", { name, disabled: false, exact: true }),
+        ).toHaveCount(0);
+      app.relay.releaseProfiles();
+      await offered(false);
+      if (input === "mouse") {
+        await page.mouse.down();
+        await page.mouse.up();
+      } else {
+        await page.keyboard.press("ArrowDown");
+        await page.keyboard.press("Enter");
+      }
+      await expect(menu).toHaveCount(0);
+      expect(await ran()).toEqual([
+        input === "mouse" ? "chat:remind" : "chat:review",
+      ]);
+      expect(app.report.lifecyclePublications ?? []).toEqual([]);
+    });
+
+  test("Archive and Delete stay unavailable until a lookup answers, and a failed one is tried again", async ({
+    page,
+    app,
+  }) => {
+    const url = "**/api/relay/primary/query";
+    let failed = 0;
+    await page.route(url, async (route) => {
+      const filters = route.request().postDataJSON();
+      if (!filters.some((filter) => filter.authors?.includes(app.ownerAgent)))
+        return route.continue();
+      failed++;
+      app.report.relayFailures ??= [];
+      app.report.relayFailures.push(route.request().url());
+      await route.fulfill({ status: 403, body: "Forbidden" });
+    });
+    const { row, menu, offered } = await openAgentChat(page, app);
+    const before = failed;
+    await row.click({ button: "right" });
+    await opened(menu);
+    await expect.poll(() => failed).toBeGreaterThan(before);
+    await offered(true);
+    await menu.getByRole("menuitem", { name: "Archive chat" }).click({
+      force: true,
+    });
+    await expect(menu).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(menu).toHaveCount(0);
+
+    // The next lookup hangs: still unavailable, but nothing else waits for it.
+    await page.unroute(url);
+    app.relay.holdProfiles([app.ownerAgent]);
+    await row.click({ button: "right" });
+    await opened(menu);
+    await expect
+      .poll(() => app.report.profileHolds.some(({ pending }) => pending))
+      .toBe(true);
+    await offered(true);
+    app.relay.releaseProfiles();
+    await offered(false);
+    expect(app.report.lifecyclePublications ?? []).toEqual([]);
+  });
+});

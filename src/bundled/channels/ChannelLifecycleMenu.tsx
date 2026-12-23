@@ -14,8 +14,15 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { LifecycleNoun } from "./ChannelLifecycleDialog";
-import type { ChannelLifecycleAction } from "../../features/relay/channel-lifecycle-protocol";
-import { useLifecycleOffer, type LifecycleSession } from "./useLifecycleOffer";
+import {
+  ownerAgentGrant,
+  type ChannelLifecycleAction,
+} from "../../features/relay/channel-lifecycle-protocol";
+import {
+  useLifecycleOffer,
+  useLifecycleOwnerPending,
+  type LifecycleSession,
+} from "./useLifecycleOffer";
 
 type LifecycleGrant =
   | "canHide"
@@ -42,15 +49,17 @@ export function ChannelLifecycleMenu({
   render?(items: ReactNode): ReactNode;
 }) {
   const offer = useLifecycleOffer(session, channel);
-  // An action withdrawn while the menu is open keeps its place, unavailable.
-  const opened = useValueAtMenuOpen(offer);
-  const shows = (can: LifecycleGrant) => !!(offer?.[can] || opened?.[can]);
+  const ownerPending = useLifecycleOwnerPending(session, channel);
+  // The menu keeps the actions it opened with, so nothing moves under the
+  // pointer. One that isn't offered now is unavailable: it was withdrawn, or
+  // Buzz is still finding out whether the viewer owns the owner's agent.
+  const opened = useValueAtMenuOpen(
+    offer && ownerPending ? ownerAgentGrant(offer, !!channel.archived) : offer,
+  );
+  const shows = (can: LifecycleGrant) => !!opened?.[can];
   const blocked = (can: LifecycleGrant) => disabled || !offer?.[can];
   // Archive never turns into Unarchive in place: that's a different action.
-  const archive = (opened?.canArchive || opened?.canUnarchive ? opened : offer)
-    ?.canUnarchive
-    ? "canUnarchive"
-    : "canArchive";
+  const archive = opened?.canUnarchive ? "canUnarchive" : "canArchive";
   if (!session.channelLifecycle.available)
     return render(
       <>

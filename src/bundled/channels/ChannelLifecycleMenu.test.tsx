@@ -130,6 +130,14 @@ function menu(
   );
   return { choose, host };
 }
+/** Each item and whether it can be chosen. */
+const available = () =>
+  screen
+    .getAllByRole("menuitem")
+    .map((item) => [
+      item.textContent,
+      item.getAttribute("aria-disabled") !== "true",
+    ]);
 it("offers permitted actions on first render, without a relay read, and keeps the last-owner boundary", async () => {
   const user = userEvent.setup();
   const lifecycle = capability();
@@ -173,7 +181,10 @@ it.each([
   "offers $label without an ellipsis when permitted",
   async ({ action, label, channel, items }) => {
     const user = userEvent.setup();
-    const { choose } = menu(summary(channel as Partial<ChannelSummary>));
+    const { choose } = menu(
+      summary(channel as Partial<ChannelSummary>),
+      session(capability(), { [other]: other }),
+    );
     expect(
       screen.getAllByRole("menuitem").map((item) => item.textContent),
     ).toEqual(items);
@@ -209,33 +220,37 @@ it("offers an owner-agent's human Archive and Delete from the profile cache", ()
   ).toEqual(["Leave channel", "Archive channel", "Delete channel"]);
   expect(host.profiles.ensure).not.toHaveBeenCalled();
 });
-it("fetches a missing owner profile in the background without holding back Leave", () => {
-  const { host } = menu(summary({ viewerRole: "member", owners: [agent] }));
-  expect(
-    screen.getAllByRole("menuitem").map((item) => item.textContent),
-  ).toEqual(["Leave channel"]);
+it("holds a place for owner-agent actions while a missing owner profile is fetched in the background", () => {
+  const channel = summary({ viewerRole: "member", owners: [agent] });
+  const { host } = menu(channel);
+  const pending = [
+    ["Leave channel", true],
+    ["Archive channel", false],
+    ["Delete channel", false],
+  ];
+  expect(available()).toEqual(pending);
   expect(host.profiles.ensure).toHaveBeenCalledExactlyOnceWith(
     [agent],
     "background",
   );
   act(() => host.hold(agent, other));
-  expect(screen.getAllByRole("menuitem")).toHaveLength(1);
+  expect(available()).toEqual(pending);
   act(() => host.hold(agent, viewer));
-  expect(
-    screen.getAllByRole("menuitem").map((item) => item.textContent),
-  ).toEqual(["Leave channel", "Archive channel", "Delete channel"]);
+  expect(available()).toEqual(pending.map(([label]) => [label, true]));
+
+  // Someone else's agent: the next menu leaves them out, and keeps them out
+  // until it's opened again.
+  cleanup();
+  act(() => host.hold(agent, other));
+  menu(channel, host);
+  expect(available()).toEqual([["Leave channel", true]]);
+  act(() => host.hold(agent, viewer));
+  expect(available()).toEqual([["Leave channel", true]]);
 });
 it("keeps owner-agent actions in place, unavailable, while an evicted owner profile is fetched again", () => {
   const host = session(capability(), { [agent]: viewer });
   menu(summary({ viewerRole: "member", owners: [agent] }), host);
   expect(host.profiles.ensure).not.toHaveBeenCalled();
-  const available = () =>
-    screen
-      .getAllByRole("menuitem")
-      .map((item) => [
-        item.textContent,
-        item.getAttribute("aria-disabled") !== "true",
-      ]);
   act(() => host.evict(agent));
   expect(available()).toEqual([
     ["Leave channel", true],
@@ -295,7 +310,7 @@ it("fetches an owner profile again after a cache shrink cancels its read", () =>
   act(() => host.cancel());
   expect(host.profiles.ensure).toHaveBeenCalledTimes(2);
   act(() => host.hold(agent, viewer));
-  expect(screen.getAllByRole("menuitem")).toHaveLength(3);
+  expect(available()).toContainEqual(["Archive channel", true]);
 });
 it("asks again for an owner profile after a failed read, at the directory's next change", async () => {
   const host = session();
@@ -313,7 +328,7 @@ it("asks again for an owner profile after a failed read, at the directory's next
   act(() => host.hold(other, viewer));
   expect(host.profiles.ensure).toHaveBeenCalledTimes(2);
   act(() => host.hold(agent, viewer));
-  expect(screen.getAllByRole("menuitem")).toHaveLength(3);
+  expect(available()).toContainEqual(["Archive channel", true]);
 });
 it("offers nothing and reads no profile for restored cached membership", () => {
   const { host } = menu(

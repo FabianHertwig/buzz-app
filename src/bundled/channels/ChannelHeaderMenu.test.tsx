@@ -58,6 +58,8 @@ function harness(value: ChannelSummary | undefined = channel) {
       snapshot: () => new Map(),
       subscribe: () => () => {},
       ensure: vi.fn(async () => {}),
+      // Everyone's profile is read, and nobody here is an agent.
+      event: () => ({}),
     },
     channelLifecycle: { available: true, load: lifecycleLoad, run },
     sidebarPreferences: { setMute: vi.fn(async () => []) },

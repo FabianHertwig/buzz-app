@@ -11,6 +11,15 @@ export type LifecycleSession = Pick<
   "viewer" | "profiles" | "channelLifecycle"
 >;
 
+/** Owners whose profile no completed read has settled yet. */
+function missingOwners(
+  owners: readonly string[],
+  profiles: LifecycleSession["profiles"],
+) {
+  const unnamed = profiles.unnamed?.();
+  return owners.filter((key) => !profiles.event?.(key) && !unnamed?.has(key));
+}
+
 /**
  * Lifecycle actions from the session's live channel state, ready when a
  * surface opens. Owner-agent evidence comes from the shared profile cache; a
@@ -39,10 +48,7 @@ export function useLifecycleOffer(
     const request = () => {
       asked = epoch();
       failed = false;
-      const unnamed = profiles.unnamed?.();
-      const missing = owners.filter(
-        (key) => !profiles.event?.(key) && !unnamed?.has(key),
-      );
+      const missing = missingOwners(owners, profiles);
       if (missing.length)
         profiles.ensure(missing, "background").catch(() => {
           failed = live;
@@ -58,4 +64,16 @@ export function useLifecycleOffer(
     };
   }, [agentOwner, available, owners, profiles]);
   return lifecycleOffer(channel, viewer, agentOwner);
+}
+
+/** Whether an owner profile still to be read could add Archive or Delete. */
+export function useLifecycleOwnerPending(
+  { viewer = "", profiles }: LifecycleSession,
+  channel: ChannelSummary,
+) {
+  const owners = ownerEvidence(channel, viewer);
+  return useSyncExternalStore(
+    profiles.subscribe,
+    () => missingOwners(owners, profiles).length > 0,
+  );
 }
