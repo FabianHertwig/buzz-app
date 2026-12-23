@@ -23,6 +23,8 @@ import {
 import { createPortal } from "react-dom";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
+import { isReactionShortcode } from "../../features/relay/emoji";
+import { CustomEmoji } from "../emoji/CustomEmoji";
 import { selectProfiles } from "../../features/relay/profile-selection";
 import { useChannelIdentityNames } from "../../features/identity-names/react";
 import { avatarMedia } from "../../shared/avatar-source";
@@ -535,6 +537,39 @@ function WorkflowIcon({ kind }: { kind: WorkflowCardIcon }) {
   return <Icon size={20} strokeWidth={2.5} aria-hidden="true" />;
 }
 
+/** A custom reaction trigger draws the community emoji, else the reaction icon.
+ * Either way, hovering names the reaction. The relay matches the saved text
+ * exactly, so a different case keeps the icon: that emoji never fires it. */
+function WorkflowTriggerEmoji({
+  shortcode,
+  session,
+}: {
+  shortcode: string;
+  session: RelaySession;
+}) {
+  const catalog = useSyncExternalStore(
+    session.emoji.subscribe,
+    session.emoji.snapshot,
+    session.emoji.snapshot,
+  );
+  useEffect(() => {
+    void session.emoji.ensure();
+  }, [session.emoji]);
+  const emoji = catalog.entries.find(
+    (entry) => `:${entry.shortcode}:` === shortcode,
+  );
+  const fallback = (
+    <span title={shortcode}>
+      <WorkflowIcon kind="reaction" />
+    </span>
+  );
+  return emoji ? (
+    <CustomEmoji emoji={emoji} media={session.media} fallback={fallback} />
+  ) : (
+    fallback
+  );
+}
+
 /** "panel" on an inset surface, as in the detail hero. */
 type OwnerFallbackSurface = NonNullable<
   ComponentProps<typeof Avatar>["fallbackSurface"]
@@ -769,12 +804,15 @@ function WorkflowCard({
     }
   };
 
-  const triggerArt = presentation.triggerEmoji ? (
-    <span className="workflow-card-emoji text-body">
-      {presentation.triggerEmoji}
-    </span>
-  ) : (
+  const triggerEmoji = presentation.triggerEmoji;
+  const triggerArt = !triggerEmoji ? (
     <WorkflowIcon kind={presentation.triggerIcon} />
+  ) : !isReactionShortcode(triggerEmoji) ? (
+    <span className="workflow-card-emoji text-body">{triggerEmoji}</span>
+  ) : session ? (
+    <WorkflowTriggerEmoji shortcode={triggerEmoji} session={session} />
+  ) : (
+    <WorkflowIcon kind="reaction" />
   );
   const controls = (
     <div className="workflow-card-switch">
