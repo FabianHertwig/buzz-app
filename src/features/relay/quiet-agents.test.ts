@@ -650,23 +650,30 @@ it("a quiet post cannot bring back a read thread or Solo chat in Activity", asyn
   expect(unread()).toEqual([]);
   list.remove();
   expect(unread()).toEqual([]);
-  h.lists.add(
+  const mentions = h.lists.add(
     "mentions",
     [{ channelId: "room" }, { channelId: "solo" }],
     "count",
   );
   // A scheduled post replaces the quiet preview without reading the row.
-  const scheduled = message(h.viewer, "solo", "scheduled", 15);
-  h.emit([scheduled], { phase: "live", channelId: "solo" });
-  expect(
-    h.session.relayActivity?.snapshot().rows.get("solo:solo"),
-  ).toMatchObject({
-    preview: { id: scheduled.id },
-    unread: true,
-  });
-  expect(unread().map((item) => item.preview)).toEqual([]);
+  const scheduled = (at: number) => {
+    const post = message(h.viewer, "solo", "scheduled", at);
+    h.emit([post], { phase: "live", channelId: "solo" });
+    expect(
+      h.session.relayActivity?.snapshot().rows.get("solo:solo"),
+    ).toMatchObject({
+      preview: { id: post.id },
+      unread: true,
+    });
+    expect(unread()).toEqual([]);
+  };
+  scheduled(15);
+  // Removal must not revive the row, nor may a later scheduled post.
+  mentions.set([{ channelId: "room" }]);
+  expect(unread()).toEqual([]);
+  scheduled(16);
   h.emit([
-    message(h.agent, "room", "please review", 16, [
+    message(h.agent, "room", "please review", 17, [
       ...tags,
       ["p", h.viewer.pubkey],
     ]),

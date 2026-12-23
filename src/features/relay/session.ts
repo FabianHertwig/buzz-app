@@ -2508,18 +2508,15 @@ export function createRelaySession(
             suppress({ kind, channelId, rootId, preview }) {
               const classification = preview && unread.agentQuiet(preview.id);
               if (classification) return classification === "quiet";
-              // A scheduled post can replace the preview without reading the
-              // row. A missing Solo preview can be a broadcast from any thread.
+              // A scheduled post can replace a quiet preview without reading
+              // the row, even after the plugin removes the conversation.
+              if (preview && preview.pubkey === transport?.viewer) return true;
+              // A missing Solo preview can be a broadcast from any thread.
               const named =
                 kind === "solo"
                   ? quietAgents.names(channelId)
                   : !!quietAgents.match(channelId, rootId);
-              return (
-                named &&
-                (!preview ||
-                  preview.pubkey === transport?.viewer ||
-                  !unread.event(preview.id))
-              );
+              return named && (!preview || !unread.event(preview.id));
             },
             onChange(listener) {
               stopActivityQuiet.push(
