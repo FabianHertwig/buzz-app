@@ -13,11 +13,13 @@ import {
   type CarryoverSource,
 } from "./activity-carryover";
 import { createFollowRelay, type FollowChoices } from "./activity-follows";
-import { READ_STATE_SIGNAL_KIND } from "./activity-api";
+import {
+  ACTIVITY_ELIGIBLE_KINDS,
+  READ_STATE_SIGNAL_KIND,
+} from "./activity-api";
 import { OWN_SIGNALS_MAX, type ActivityStore } from "./activity-store";
 import { liveMessage } from "./activity-unread";
 import type { RelayEvent } from "./events";
-import { deletionTargets } from "./threads";
 import type { CarryoverChannel } from "./unread";
 import type { OwnFilter, OwnSink } from "./live";
 
@@ -47,6 +49,9 @@ export type RelayActivityBinding = Readonly<{
   follows: FollowChoices;
   /** Whether this client sent the message with this id. */
   sentHere(id: string): boolean;
+  /** Locally held event by id, so live deletions targeting a known
+   * non-mention do not trigger a `totals.mention` recheck. */
+  event?: (id: string) => RelayEvent | undefined;
   /** Confirmed mute preferences for the mute sync: continues reporting
    * confirmed changes even if a later preferences refresh fails (whereas
    * `source.muted` waits for `status === "ready"`). */
@@ -64,11 +69,36 @@ export type RelayActivityBinding = Readonly<{
   target?: Pick<EventTarget, "addEventListener" | "removeEventListener">;
 }>;
 
+const ELIGIBLE_KINDS = new Set(ACTIVITY_ELIGIBLE_KINDS.map(String));
+
+/** Whether a deletion event's `k` tags, when present, include a kind that can
+ * produce an unread mention. Used only when the target event is not held
+ * locally, so unreactions (`k=7`) and reminder deletions (`k=30300`) do not
+ * trigger mention rechecks. */
+function deletionMayTargetEligibleKind(deletion: RelayEvent) {
+  let sawKind = false;
+  for (const [name, value] of deletion.tags) {
+    if (name !== "k" || !value) continue;
+    sawKind = true;
+    if (ELIGIBLE_KINDS.has(value)) return true;
+  }
+  return !sawKind;
+}
+
+/** Whether `event` is an attention-earning mention of `viewer`. */
+function isViewerMention(event: RelayEvent, viewer: string) {
+  const message = liveMessage(event, viewer);
+  return Boolean(
+    message && !message.own && !message.agents && message.mentionsViewer,
+  );
+}
+
 /** Applies new live messages and live deletions to the rows once each. */
 function liveObserver(
   store: ActivityStore,
   viewer: string,
   sentHere: (id: string) => boolean,
+  eventLookup?: (id: string) => RelayEvent | undefined,
 ) {
   const seen = new Set<string>();
   return (
@@ -85,7 +115,23 @@ function liveObserver(
         message.own ? { ...message, sentHere: sentHere(message.id) } : message,
       );
     }
-    store.observeDeletions(deletionTargets(raw));
+    let targets: Set<string> | undefined;
+    let possibleMention = false;
+    for (const item of raw) {
+      if (item.kind !== 5 && item.kind !== 9005) continue;
+      const mayBeEligible = deletionMayTargetEligibleKind(item);
+      for (const [name, id] of item.tags) {
+        if (name !== "e" || !id) continue;
+        targets ??= new Set();
+        targets.add(id);
+        if (!possibleMention) {
+          const target = eventLookup?.(id);
+          if (target ? isViewerMention(target, viewer) : mayBeEligible)
+            possibleMention = true;
+        }
+      }
+    }
+    if (targets?.size) store.observeDeletions(targets, possibleMention);
   };
 }
 
@@ -198,6 +244,7 @@ export function bindRelayActivity({
   source,
   follows,
   sentHere,
+  event,
   followerMuted,
   subscribeRoster,
   subscribeMuted,
@@ -340,7 +387,7 @@ export function bindRelayActivity({
   catchUp();
   return {
     /** New live events only, never replay or history. */
-    live: liveObserver(store, source.viewer, sentHere),
+    live: liveObserver(store, source.viewer, sentHere, event),
     /** `set_state` for a mute the preferences already show, with its outcome. */
     mute: (channelId: string, muted: boolean) =>
       mutes.request(channelId, muted ? "muted" : "default"),

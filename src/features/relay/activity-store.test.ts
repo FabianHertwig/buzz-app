@@ -543,6 +543,42 @@ test("a live deletion of a row's preview asks the relay, while non-preview delet
   expect(store.snapshot().totals?.channel).toBe(0);
 });
 
+test("a live deletion of a non-preview mention asks the relay only while totals.mention > 0", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: true, preview: hex("b") }),
+  ]);
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+    totals: totals({ channel: 1, mention: 1 }),
+    marker: "100.6",
+  });
+  await store.sync();
+  await store.sync();
+  expect(store.snapshot().totals?.mention).toBe(1);
+  expect(relay.reads()).toHaveLength(2);
+
+  // A known non-mention deletion that is not any row's preview schedules no read.
+  store.observeDeletions(new Set([hex("9")]), false);
+  await Promise.resolve();
+  expect(relay.reads()).toHaveLength(2);
+
+  // Deleting a non-preview message that could be an unread mention schedules a
+  // check and drops totals.mention.
+  relay.read({
+    rows: [],
+    totals: totals({ channel: 1, mention: 0 }),
+    marker: "100.7",
+  });
+  store.observeDeletions(new Set([hex("a")]), true);
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(3));
+  await vi.waitFor(() => expect(store.snapshot().totals?.mention).toBe(0));
+
+  // With totals.mention back at 0, another non-preview deletion schedules no read.
+  store.observeDeletions(new Set([hex("8")]), true);
+  await Promise.resolve();
+  expect(relay.reads()).toHaveLength(3);
+});
+
 test("a live mention raises totals.mention via the relay, even in a muted channel or unlisted thread", async () => {
   // Muted channel: row stays read, but mention total updates from the relay.
   const { relay, store } = loaded([
@@ -1558,6 +1594,51 @@ test("a held since response preserves newer live updates and reconciles totals",
       preview: { id: hex("2") },
     });
     expect(store.snapshot().totals?.channel).toBe(1);
+  }
+
+  // 4f. A non-preview mention deletion during an in-flight read schedules a
+  // follow-up check if the completing read still reports totals.mention > 0;
+  // a known non-mention deletion does not.
+  {
+    const { relay, store } = loaded([
+      conversationRow(CHANNEL, { unread: true, preview: hex("b") }),
+    ]);
+    await store.sync();
+    const gate = holdReads(relay);
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+      totals: totals({ channel: 1, mention: 1 }),
+      marker: "100.6",
+    });
+    void store.sync();
+    await gate.arrived();
+    store.observeDeletions(new Set([hex("9")]), false);
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(1));
+    await Promise.resolve();
+    expect(relay.reads()).toHaveLength(2);
+    expect(store.snapshot().totals?.mention).toBe(1);
+
+    // Now delete a possible mention while a stale read returning mention: 1 is
+    // in flight; the follow-up check drops totals.mention to 0.
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+      totals: totals({ channel: 1, mention: 1 }),
+      marker: "100.7",
+    });
+    relay.read({
+      rows: [],
+      totals: totals({ channel: 1, mention: 0 }),
+      marker: "100.8",
+    });
+    void store.sync();
+    await gate.arrived();
+    store.observeDeletions(new Set([hex("a")]), true);
+    gate.release();
+    await gate.arrived();
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(3));
+    expect(store.snapshot().totals?.mention).toBe(0);
   }
 
   // 5. A write starting during a held own-message check drops that stale check

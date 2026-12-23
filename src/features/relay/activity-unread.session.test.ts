@@ -2427,3 +2427,161 @@ it("live deletions without local target evidence or h-tags, and live mentions in
   expect(relay.reads()).toHaveLength(before + 3);
   expect(h.session.relayActivity?.snapshot().totals?.mention).toBe(1);
 });
+
+it("deleting a non-preview mention drops totals.mention without focusing, while known non-mention deletions skip reads", async () => {
+  vi.useFakeTimers();
+  const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0.25);
+  onTestFinished(() => randomSpy.mockRestore());
+  const relay = scriptedRelay();
+  const initial = {
+    v: 2,
+    marker: "100.5",
+    rows: [conversationRow(CHANNEL, { unread: false, preview: hex("0") })],
+    totals: totals(),
+  };
+  relay.read({ rows: [], totals: null, marker: "100.5" });
+  relay.read({ rows: [], totals: null, marker: "100.5" });
+  const h = setup(
+    memoryStorage(initial, CARRIED_FLAGS),
+    "on",
+    undefined,
+    undefined,
+    { activityApi: relay.host },
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.relayActivity?.snapshot().status).toBe("ready");
+  const before = relay.reads().length;
+
+  // 1. Peer tags viewer, then posts a plain message after it (becoming the
+  //    channel's preview).
+  const mention = signed(h.peer, {
+    kind: 9,
+    content: "hey @you",
+    created_at: 1796742950,
+    tags: [
+      ["h", CHANNEL],
+      ["p", h.viewer.pubkey],
+    ],
+  });
+  const plain = signed(h.peer, {
+    kind: 9,
+    content: "follow up",
+    created_at: 1796742951,
+    tags: [["h", CHANNEL]],
+  });
+  const newer = signed(h.peer, {
+    kind: 9,
+    content: "latest",
+    created_at: 1796742952,
+    tags: [["h", CHANNEL]],
+  });
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: true, preview: newer.id })],
+    totals: totals({ channel: 1, mention: 1 }),
+    marker: "100.6",
+  });
+  h.receive([mention, plain, newer], { phase: "live", channelId: CHANNEL });
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(relay.reads()).toHaveLength(before + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.mention).toBe(1);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)?.preview
+      ?.id,
+  ).toBe(newer.id);
+
+  // 2. Deleting a known non-mention (plain) or a non-eligible kind (unreact
+  //    k=7) does not trigger a read even while totals.mention > 0.
+  h.receive(
+    [
+      signed(h.peer, {
+        kind: 5,
+        content: "",
+        tags: [
+          ["h", CHANNEL],
+          ["e", plain.id],
+          ["k", "9"],
+        ],
+      }),
+      signed(h.peer, {
+        kind: 5,
+        content: "",
+        tags: [
+          ["h", CHANNEL],
+          ["e", hex("c")],
+          ["k", "7"],
+        ],
+      }),
+    ],
+    { phase: "live", channelId: CHANNEL },
+  );
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(relay.reads()).toHaveLength(before + 1);
+
+  // 3. Deleting the non-preview mention triggers a jittered since check and
+  //    drops totals.mention to 0 without window focus.
+  relay.read({
+    rows: [],
+    totals: totals({ channel: 1, mention: 0 }),
+    marker: "100.7",
+  });
+  h.receive(
+    [
+      signed(h.peer, {
+        kind: 5,
+        content: "",
+        tags: [
+          ["h", CHANNEL],
+          ["e", mention.id],
+          ["k", "9"],
+        ],
+      }),
+    ],
+    { phase: "live", channelId: CHANNEL },
+  );
+  await vi.advanceTimersByTimeAsync(1_499);
+  expect(relay.reads()).toHaveLength(before + 1);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(relay.reads()).toHaveLength(before + 2);
+  expect(h.session.relayActivity?.snapshot().totals?.mention).toBe(0);
+
+  // 4. An unheld message deletion (e.g. offline mention in an unopened
+  //    channel) still reconciles when totals.mention > 0.
+  const offlineRelay = scriptedRelay();
+  const offlineInitial = {
+    v: 2,
+    marker: "100.5",
+    rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+    totals: totals({ channel: 1, mention: 1 }),
+  };
+  offlineRelay.read({ rows: [], totals: null, marker: "100.5" });
+  offlineRelay.read({ rows: [], totals: null, marker: "100.5" });
+  const offline = setup(
+    memoryStorage(offlineInitial, CARRIED_FLAGS),
+    "on",
+    undefined,
+    undefined,
+    { activityApi: offlineRelay.host },
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(offline.session.relayActivity?.snapshot().totals?.mention).toBe(1);
+  const readsBeforeOfflineDelete = offlineRelay.reads().length;
+
+  offlineRelay.read({
+    rows: [],
+    totals: totals({ channel: 1, mention: 0 }),
+    marker: "100.6",
+  });
+  offline.receive(
+    [
+      signed(offline.peer, {
+        kind: 5,
+        content: "",
+        tags: [["e", hex("d")]],
+      }),
+    ],
+    { phase: "live", sourceChannels: [CHANNEL] },
+  );
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(offlineRelay.reads()).toHaveLength(readsBeforeOfflineDelete + 1);
+  expect(offline.session.relayActivity?.snapshot().totals?.mention).toBe(0);
+});
