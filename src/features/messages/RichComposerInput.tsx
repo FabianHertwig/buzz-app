@@ -598,10 +598,13 @@ export function RichComposerInput({
               muted={
                 // A quiet name or a profile link names someone, notified
                 // only when the message also tags them, as the sent message
-                // will show it (profile-mentions.ts).
+                // will show it (profile-mentions.ts). A group in the draft may
+                // still reach them, as the sent name says (ReferenceText.tsx).
                 (profile || quiet.has(start)) &&
                 namedWithoutNotifying({ mentions: notified ?? [] }, identity)
-                  ? "won't be notified"
+                  ? draft.groups?.length
+                    ? "may be notified through a group"
+                    : "won't be notified"
                   : mention && muted?.includes(mention)
                     ? `not in this ${mutedPlace}, won't be notified`
                     : undefined

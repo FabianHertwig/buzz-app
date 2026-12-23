@@ -22044,6 +22044,50 @@ it("refuses a full group plus an outside person switched on before adding anyone
   expect(g.h.messages.send).not.toHaveBeenCalled();
 });
 
+it("refuses more names than a message holds before adding a group's missing people", async () => {
+  const add = vi.fn(async () => {});
+  const g = groupChips(async () => [designGroup([first.pubkey])], { add });
+  g.pick("Look @des");
+  g.h.input().focus();
+  for (let index = 0; index < 32; index++)
+    await g.choose("@Q", {
+      mention: {
+        pubkey: index.toString(16).padStart(64, "d"),
+        name: `Quiet${index}`,
+        quiet: true,
+      },
+    });
+  // Someone left outside is a 33rd name.
+  await g.mention("Oth", second);
+  fireEvent.click(
+    await screen.findByRole("switch", {
+      name: "Add the people in @design when I send",
+    }),
+  );
+  g.h.submit();
+  expect(await screen.findByText(QUIET_LIMIT)).toBeVisible();
+  expect(add).not.toHaveBeenCalled();
+  expect(g.h.messages.send).not.toHaveBeenCalled();
+});
+
+it("says a quiet name may be notified through a group while the draft mentions one", async () => {
+  const g = groupChips(async () => [designGroup([first.pubkey])]);
+  g.h.input().focus();
+  await g.choose("@Qui", {
+    mention: { pubkey: "9".repeat(64), name: "Quinn", quiet: true },
+  });
+  const chip = (says: string) =>
+    within(g.h.input()).getByRole("img", { name: `Person Quinn, ${says}` });
+  expect(chip("won't be notified")).toBeVisible();
+  await g.choose("@des", { groupMention: { id: g.id, handle: "design" } });
+  expect(chip("may be notified through a group")).toBeVisible();
+  await g.h.user.keyboard("{Backspace}{Backspace}");
+  expect(
+    within(g.h.input()).queryByRole("img", { name: "Group @design" }),
+  ).toBeNull();
+  expect(chip("won't be notified")).toBeVisible();
+});
+
 it("refuses a full group plus an agent who hasn't joined a Solo chat before adding the agent", async () => {
   const full = Array.from({ length: 32 }, (_, n) =>
     n.toString(16).padStart(64, "c"),

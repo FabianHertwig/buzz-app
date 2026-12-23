@@ -162,7 +162,9 @@ The message names that key as a reference (section 8), unless it also mentions
 the same key normally; a new conversation's first message and a forward's note
 do too. A draft names at most 32 people this way: a pick or paste past that,
 copied rich text or Markdown links alike, is refused whole. Sending still refuses a quiet name for a DM's other member or a
-toolbar agent, in case the draft predates them. Only a bundled provider may
+toolbar agent, in case the draft predates them. While the draft mentions a
+group, a quiet chip says the person may be notified through a group instead, as
+the sent message does. Only a bundled provider may
 mark a pick quiet. A follow-up draft never carries quiet names.
 
 Copies write a quiet name as `@.Name`: Copy message's plain text and a
