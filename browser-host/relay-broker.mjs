@@ -115,6 +115,7 @@ import {
   activityIntentBody,
   activityReadPath,
   followsReadPath,
+  mentionsReadPath,
   readActivityRequest,
   readActivityResponse,
 } from "./activity-api.mjs";
@@ -1066,6 +1067,7 @@ const ACTIVITY_ROUTES = Object.freeze({
   __proto__: null,
   "/api/relay/activity": "GET",
   "/api/relay/follows": "GET",
+  "/api/relay/mentions": "GET",
   "/api/relay/read-state-intents": "POST",
 });
 const json = (res, code, body) => {
@@ -1726,7 +1728,9 @@ export function relayBrokerPlugin({
             const path = read
               ? route === "/api/relay/follows"
                 ? followsReadPath(url.search)
-                : activityReadPath(url.search)
+                : route === "/api/relay/mentions"
+                  ? mentionsReadPath(url.search)
+                  : activityReadPath(url.search)
               : "/buzz/v1/me/read-state";
             if (!path) return json(res, 400, { error: "Invalid read" });
             let body;

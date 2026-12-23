@@ -98,6 +98,7 @@ fn request_url(community: &str, path: &str, method: &str) -> Result<Url> {
                 || invite_list(path)
                 || activity_read(path)
                 || follows_read(path)
+                || path == UNREAD_MENTIONS
         }
         "POST" => matches!(
             path,
@@ -157,6 +158,9 @@ fn activity_read(path: &str) -> bool {
     !seen.is_empty() && since_alone
 }
 
+/// The unread mentions read, in the one form this client sends.
+const UNREAD_MENTIONS: &str = "/buzz/v1/me/mentions?unread=true&limit=500";
+
 /// `GET /buzz/v1/me/follows?after=<position>&limit=<1-500>`, the one form this
 /// client sends.
 fn follows_read(path: &str) -> bool {
@@ -189,7 +193,11 @@ fn activity_param(name: &str, value: &str) -> bool {
 /// Whether `relay_http` signs a request: every write, the invite list,
 /// which is an owner/admin-only read, and the viewer's own read state.
 fn signed_http(method: &str, path: &str) -> bool {
-    method == "POST" || invite_list(path) || activity_read(path) || follows_read(path)
+    method == "POST"
+        || invite_list(path)
+        || activity_read(path)
+        || follows_read(path)
+        || path == UNREAD_MENTIONS
 }
 
 fn workflow_uuid(value: &str) -> bool {
@@ -704,7 +712,7 @@ const CANCELLED_READ: u16 = 499;
 fn cancellable_read(method: &str, path: &str) -> bool {
     match method {
         "POST" => matches!(path, "/query" | "/profiles/search" | "/gifs/search"),
-        "GET" => activity_read(path) || follows_read(path),
+        "GET" => activity_read(path) || follows_read(path) || path == UNREAD_MENTIONS,
         _ => false,
     }
 }

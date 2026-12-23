@@ -2697,3 +2697,70 @@ test("a failed IndexedDB open keeps the legacy list and retries, and a purge rem
   );
   expect(ls.has(`buzz-activity-flags-v1:${scope}`)).toBe(false);
 });
+
+test("unread mentions are read only when the relay names one not held, and marks drop them", async () => {
+  const relay = scriptedRelay();
+  const store = createTestStore({
+    host: relay.host,
+    storage: memoryStorage(),
+    carried: true,
+    nipRsSettled: true,
+    loadMentions: true,
+  });
+  const mention = (id: string, channel: string, root?: string) => ({
+    kind: "mention",
+    id: hex(id),
+    channel_id: channel,
+    ...(root && { root_id: root }),
+  });
+  const since = (...ids: string[]) => ({
+    rows: [],
+    totals: totals({ mention: ids.length }),
+    marker: "101.0",
+    unread_mentions: { ids: ids.map(hex), after: 1 },
+  });
+  const held = () => [...(store.snapshot().mentions?.keys() ?? [])];
+  const feedReads = () =>
+    relay.reads().filter(({ path }) => path.startsWith("/me/mentions")).length;
+
+  relay.read(
+    firstPage([conversationRow(CHANNEL), threadRow(ROOT, CHANNEL)], {
+      totals: totals({ channel: 1, thread: 1, mention: 2 }),
+    }),
+  );
+  relay.read({
+    rows: [mention("1", CHANNEL), mention("2", CHANNEL, ROOT)],
+    next: null,
+  });
+  await store.sync();
+  expect(held()).toEqual([hex("1"), hex("2")]);
+
+  // Another device read one: no feed read.
+  relay.read(since("2"));
+  await store.sync();
+  expect(held()).toEqual([hex("2")]);
+  expect(feedReads()).toBe(1);
+
+  // A new one, whose feed read fails, is asked for again by the next read.
+  relay.read(since("3", "2"));
+  relay.read({}, { status: 503 });
+  await store.sync();
+  expect(store.snapshot().mentions).toBeUndefined();
+  relay.read({ rows: [], totals: null, marker: "102.0" });
+  relay.read({
+    rows: [mention("3", CHANNEL), mention("2", CHANNEL, ROOT)],
+    next: null,
+  });
+  await store.sync();
+  expect(held()).toEqual([hex("3"), hex("2")]);
+
+  // Marking the thread read drops its mention at once, not the channel's.
+  void store.send([
+    {
+      type: "mark_through",
+      target: { channelId: CHANNEL, rootId: ROOT },
+      messageId: hex("b"),
+    },
+  ]);
+  expect(held()).toEqual([hex("3")]);
+});

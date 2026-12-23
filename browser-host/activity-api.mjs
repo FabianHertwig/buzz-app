@@ -6,6 +6,7 @@ import {
   CURSOR,
   intentBody,
   MARKER,
+  UNREAD_MENTIONS_QUERY,
 } from "../src/features/relay/activity-api.ts";
 
 /** Room for 100 intents with ids and targets, far below what a page needs. */
@@ -52,6 +53,12 @@ export function followsReadPath(search) {
   const limit = /^\?after=[0-9]{1,16}&limit=([0-9]{1,3})$/.exec(search)?.[1];
   if (!limit || !ACTIVITY_PARAMS.limit(limit)) return;
   return `/buzz/v1/me/follows${search}`;
+}
+
+/** The unread mentions read, in the one form the app sends. */
+export function mentionsReadPath(search) {
+  const path = `/me/mentions${search}`;
+  return path === UNREAD_MENTIONS_QUERY ? `/buzz/v1${path}` : undefined;
 }
 
 /** The body to sign for `POST /me/read-state` (`intentBody`), as text.

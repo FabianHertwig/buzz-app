@@ -60,6 +60,7 @@ fn activity_api_routes_are_bounded_and_signed() {
         "/buzz/v1/me/activity?limit=1",
         "/buzz/v1/me/follows?after=0&limit=500",
         "/buzz/v1/me/follows?after=9007199254740991&limit=1",
+        "/buzz/v1/me/mentions?unread=true&limit=500",
         "/buzz/v1/me/activity?before=MTc5Njc0MS4x-_&limit=20",
         "/buzz/v1/me/activity?since=0.1796741518774179",
         cursor.as_str(),
@@ -92,6 +93,7 @@ fn activity_api_routes_are_bounded_and_signed() {
         "/buzz/v1/me/activity?limit",
         "/buzz/v1/me/activity/../query?limit=5",
         "/buzz/v1/me/mentions?limit=5",
+        "/buzz/v1/me/mentions?unread=true&limit=500&before=A",
         long_cursor.as_str(),
     ] {
         assert_eq!(
@@ -112,10 +114,11 @@ fn activity_api_routes_are_bounded_and_signed() {
     let cancels = (
         cancel("GET", "/buzz/v1/me/activity?limit=500"),
         cancel("GET", "/buzz/v1/me/follows?after=0&limit=500"),
+        cancel("GET", "/buzz/v1/me/mentions?unread=true&limit=500"),
         cancel("POST", write),
         allowed("POST", "/buzz/v1/me/read-state?x=1"),
     );
-    assert_eq!(cancels, (true, true, false, false));
+    assert_eq!(cancels, (true, true, true, false, false));
 }
 
 #[test]

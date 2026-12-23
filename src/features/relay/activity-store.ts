@@ -18,6 +18,8 @@ import {
   parseActivityPage,
   parseFollowPage,
   parseIntentResponse,
+  parseUnreadMentionPage,
+  UNREAD_MENTIONS_QUERY,
   type ActivityApiHost,
   type ActivityPage,
   type ActivityRow,
@@ -25,6 +27,7 @@ import {
   type ActivityTotals,
   type IntentOutcome,
   type ReadIntent,
+  type UnreadMention,
 } from "./activity-api";
 import type { ActivityFlagStorage, ActivityStorage } from "./activity-storage";
 
@@ -36,6 +39,8 @@ export type ActivityState = Readonly<{
   status: ActivityStatus;
   rows: ReadonlyMap<string, ActivityRow>;
   totals: ActivityTotals | null;
+  /** Unread mentions by id, or undefined while they are not loaded. */
+  mentions?: ReadonlyMap<string, UnreadMention> | undefined;
 }>;
 
 /** The most rows the list holds in memory and in `localStorage` (~2 MB max).
@@ -224,6 +229,8 @@ export type ActivityStoreOptions = Readonly<{
   /** Debounce delay before the post-write `since` read refreshes totals
    * (default `POST_WRITE_SYNC_DEBOUNCE_MS`; 0 reads immediately). */
   postWriteSyncDebounceMs?: number;
+  /** Whether to load the unread mentions the badge counts (default `false`). */
+  loadMentions?: boolean;
 }>;
 
 /** A live message as the contract's client rule reads it. */
@@ -303,6 +310,10 @@ class ActivityList {
   rows: Map<string, ActivityRow>;
   totals: ActivityTotals | null;
   marker: string | null;
+  /** Kept in memory only. Undefined until read. */
+  mentions: ReadonlyMap<string, UnreadMention> | undefined;
+  /** The relay may have an unread mention `mentions` lacks. */
+  mentionsOwed = true;
 
   constructor(page?: ActivityPage) {
     this.rows = new Map(page?.rows.map((row) => [activityRowKey(row), row]));
@@ -366,6 +377,38 @@ class ActivityList {
     if (trim) this.trim();
     if (page.totals) this.totals = page.totals;
     if (page.marker) this.marker = page.marker;
+    if (page.totals) this.nameMentions(page.unreadMentions);
+  }
+
+  /** Keeps the mentions the relay names as unread. One it names that is not
+   * held, or an older relay that names none, needs them read again. */
+  private nameMentions(ids: ActivityPage["unreadMentions"]) {
+    if (ids === null) return;
+    const held = this.mentions;
+    this.mentions =
+      ids &&
+      new Map(
+        ids.flatMap((id) => {
+          const mention = held?.get(id);
+          return mention ? [[id, mention] as const] : [];
+        }),
+      );
+    this.mentionsOwed = !ids || this.mentions?.size !== ids.length;
+  }
+
+  /** Drops the mentions `read` accepts, until the next read confirms it. */
+  private dropMentions(read: (mention: UnreadMention, id: string) => boolean) {
+    if (!this.mentions?.size) return;
+    this.mentions = new Map(
+      [...this.mentions].filter(([id, mention]) => !read(mention, id)),
+    );
+  }
+
+  /** Reading a row reads the mentions in its timeline or thread. */
+  private dropRowMentions({ channelId, rootId }: ActivityRow) {
+    this.dropMentions(
+      (mention) => mention.channelId === channelId && mention.rootId === rootId,
+    );
   }
 
   conversationKey(channelId: string) {
@@ -386,6 +429,9 @@ class ActivityList {
     const row = key ? this.rows.get(key) : undefined;
     if (!row) return;
     this.put(optimistic(intent, row), true);
+    if (intent.type === "mark_through") this.dropRowMentions(row);
+    else if (intent.type === "mark_read")
+      this.dropMentions((_, id) => id === intent.messageId);
     return row;
   }
 
@@ -421,6 +467,7 @@ class ActivityList {
     view.rows = new Map(this.rows);
     view.totals = this.totals;
     view.marker = this.marker;
+    view.mentions = this.mentions;
     // Per docs/buzz-v1-activity.md, `mark_through` clears an earlier manual
     // `mark_unread` on the same scope; suppress superseded `mark_unread`
     // overlays even when a later preview change (such as another post or a
@@ -478,6 +525,7 @@ class ActivityList {
       : row.unread || !row.muted;
     const next = { ...row, at, preview: { id, pubkey, createdAt }, unread };
     this.put(next, true);
+    if (message.sentHere) this.dropRowMentions(row);
     return next;
   }
 
@@ -532,6 +580,7 @@ export class ActivityStore {
   private readonly now: () => number;
   private readonly random: () => number;
   private readonly postWriteSyncDebounceMs: number;
+  private readonly loadMentions: boolean;
   private list: ActivityList;
   private status: ActivityStatus;
   private failures = 0;
@@ -651,12 +700,14 @@ export class ActivityStore {
     carried,
     nipRsSettled = false,
     postWriteSyncDebounceMs = POST_WRITE_SYNC_DEBOUNCE_MS,
+    loadMentions = false,
   }: ActivityStoreOptions) {
     this.host = host;
     this.storage = storage;
     this.now = now ?? Date.now;
     this.random = random ?? Math.random;
     this.postWriteSyncDebounceMs = Math.max(0, postWriteSyncDebounceMs);
+    this.loadMentions = loadMentions;
     const flags = loadFlags(storage.flags);
     this.carried = carried ?? flags.carried;
     this.mutesMoved = flags.mutesMoved;
@@ -995,6 +1046,7 @@ export class ActivityStore {
         status: this.status,
         rows: overlaid ? overlaid.rows : new Map(this.list.rows),
         totals: (overlaid ?? this.list).totals,
+        mentions: (overlaid ?? this.list).mentions,
       });
     }
     return this.state;
@@ -1349,6 +1401,24 @@ export class ActivityStore {
     }
   }
 
+  /** Reads the unread mentions when the last list read left them owed. A
+   * failure leaves them unloaded until the next list read asks again. */
+  private async readMentions() {
+    const { list } = this;
+    if (!this.loadMentions || !list.mentionsOwed || !list.totals?.mention)
+      return;
+    if (this.closed || this.failures) return;
+    try {
+      list.mentions = parseUnreadMentionPage(
+        await this.request(UNREAD_MENTIONS_QUERY),
+      );
+      list.mentionsOwed = false;
+    } catch {
+      list.mentions = undefined;
+    }
+    this.emit();
+  }
+
   private async run() {
     do {
       this.again = false;
@@ -1358,6 +1428,7 @@ export class ActivityStore {
       this.emit();
       await this.readAndApply(isCheck);
       this.emit();
+      if (!this.again) await this.readMentions();
     } while (this.again && !this.closed);
   }
 

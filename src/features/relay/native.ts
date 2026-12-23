@@ -147,10 +147,11 @@ export const nativeWriteKinds = [
   ...WORKFLOW_KINDS,
 ] as const;
 
-/** The signed list and follows reads, which native also lets a caller cancel. */
+/** The signed list, follows and mentions reads, which native also lets a caller cancel. */
 const ACTIVITY_READS = [
   `${ACTIVITY_API_BASE}/me/activity?`,
   `${ACTIVITY_API_BASE}/me/follows?`,
+  `${ACTIVITY_API_BASE}/me/mentions?`,
 ];
 /** Searches and reads native code may abandon. Mirrors `cancellable_read` in
  * `src-tauri/src/relay.rs`. */

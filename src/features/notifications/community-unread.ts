@@ -22,10 +22,12 @@ export type CommunityUnread = Readonly<{ unread: boolean; attention: number }>;
 
 const LOADED = new Set<ActivityState["status"]>(["ready", "stale"]);
 
+/** Where the relay's mention total stops counting. */
+const MENTION_TOTAL_MAX = 99;
+
 /** A community's unread from the relay's `/buzz/v1` totals, once its list has
- * loaded: attention is DMs, solo chats, thread rows and mentions summed (an
- * interim rule; a reply that tags you counts in both its thread and
- * mentions), and channels alone only make it unread. */
+ * loaded: attention is DMs, solo chats, thread rows and mentions summed, and
+ * channels alone only make it unread. */
 export function relayCommunityUnread(
   state: ActivityState,
 ): CommunityUnread | undefined {
@@ -35,9 +37,33 @@ export function relayCommunityUnread(
   return { unread: attention + totals.channel > 0, attention };
 }
 
+/** The mentions in `channelIds` that no row counts: an unread DM, solo chat or
+ * thread already counts the ones in it. The relay's total still bounds them
+ * until it stops, then they are counted past it. */
+function uncountedMentions(
+  { rows }: ActivityState,
+  mentions: NonNullable<ActivityState["mentions"]>,
+  channelIds: ReadonlyMap<string, unknown>,
+  hidden: ReadonlySet<string>,
+  total: number,
+): number {
+  if (!mentions.size) return 0;
+  const counted = new Set<string>();
+  for (const { unread, kind, id } of rows.values())
+    if (unread && kind !== "channel") counted.add(id);
+  let count = 0;
+  for (const { channelId, rootId } of mentions.values())
+    if (
+      channelIds.has(channelId) &&
+      !hidden.has(channelId) &&
+      !counted.has(rootId ?? channelId)
+    )
+      count++;
+  return total < MENTION_TOTAL_MAX ? Math.min(count, total) : count;
+}
+
 /** The relay's totals for `channelIds` alone, counted from its rows. Its
- * mention total names no conversation, so mentions show only as their
- * unread rows. */
+ * mention total names no conversation, so it is left out. */
 function totalsWithin(
   rows: ActivityState["rows"],
   channelIds: ReadonlyMap<string, unknown>,
@@ -131,7 +157,8 @@ export function observeCommunityUnread(
   let current = false;
   // Whether a gate leaves out a conversation the relay's totals include.
   let gated = false;
-  // Every watch hears each relay change, so one count serves them all.
+  // Every watch hears each relay change, so one count serves them all. Reset
+  // when `gated` or `hidden` changes.
   let relayCount:
     | {
         state: ActivityState;
@@ -145,16 +172,25 @@ export function observeCommunityUnread(
       : undefined;
   let hidden = new Set(visibility?.snapshot().hidden);
   const countRelay = (state: ActivityState) => {
-    if (!gated || !state.totals) return relayCommunityUnread(state);
-    if (relayCount?.state !== state || relayCount.watches !== watches)
+    const { totals, mentions } = state;
+    // Until the mentions load, one also counts in its own unread row.
+    if (!totals || (!gated && !mentions)) return relayCommunityUnread(state);
+    if (relayCount?.state !== state || relayCount.watches !== watches) {
+      const within = gated
+        ? totalsWithin(state.rows, channels, hidden, totals)
+        : totals;
+      const mention = mentions
+        ? uncountedMentions(state, mentions, channels, hidden, totals.mention)
+        : within.mention;
       relayCount = {
         state,
         watches,
         value: relayCommunityUnread({
           ...state,
-          totals: totalsWithin(state.rows, channels, hidden, state.totals),
+          totals: { ...within, mention },
         }),
       };
+    }
     return relayCount.value;
   };
   const recount = (watch: Watch) => {
@@ -301,6 +337,7 @@ export function observeCommunityUnread(
         membership = true;
       }
     if (membership) watches = [...channels.values()];
+    if (gated !== wasGated) relayCount = undefined;
     if (membership || dmsChanged || gated !== wasGated || !current) changed();
   };
   const stopVisibility = visibility?.subscribe(() => {
@@ -308,7 +345,7 @@ export function observeCommunityUnread(
     if (ids.length === hidden.size && ids.every((id) => hidden.has(id))) return;
     hidden = new Set(ids);
     relayCount = undefined;
-    if (gated && !current) changed();
+    if (!current) changed();
   });
   const stopPreferences = session.sidebarPreferences.subscribe(changed);
   const stopRoster = session.channels.subscribeList(roster, { traffic: false });

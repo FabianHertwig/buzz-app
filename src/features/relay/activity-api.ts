@@ -101,7 +101,13 @@ export type ActivityPage = Readonly<{
   next: string | null;
   marker: string | null;
   reset: boolean;
+  /** Every mention unread now, by id. Null when nothing changed; undefined
+   * when the relay sent none this client can read. */
+  unreadMentions?: readonly string[] | null | undefined;
 }>;
+
+/** Where an unread mention is: its conversation, and its thread if in one. */
+export type UnreadMention = Readonly<{ channelId: string; rootId?: string }>;
 
 const HEX = /^[0-9a-f]{64}$/;
 const CHANNEL = /^[a-zA-Z0-9_-]{1,128}$/;
@@ -288,6 +294,15 @@ function removedEntry(value: unknown): { kind: ActivityRowKind; id: string }[] {
   return [{ kind, id }];
 }
 
+/** `unread_mentions.ids`. It only says when to read the mentions again, so an
+ * unreadable one is undefined rather than failing the list. */
+function parseUnreadMentions(raw: unknown): ActivityPage["unreadMentions"] {
+  if (raw === null) return null;
+  const ids = record(raw) ? raw.ids : undefined;
+  if (!Array.isArray(ids) || ids.length > ACTIVITY_PAGE_LIMIT) return;
+  return ids.every((id) => matches(id, HEX)) ? freezeArray(ids) : undefined;
+}
+
 /** A relay page, or a saved list read back as one with `maxRows` its cap. */
 export function parseActivityPage(
   raw: unknown,
@@ -302,7 +317,27 @@ export function parseActivityPage(
     next: token(raw.next, CURSOR),
     marker: token(raw.marker, MARKER),
     reset: flag(raw.reset),
+    unreadMentions: parseUnreadMentions(raw.unread_mentions),
   });
+}
+
+/** The newest unread mentions. One page is enough: it examines as many of the
+ * viewer's mentions as `totals.mention` does. */
+export const UNREAD_MENTIONS_QUERY = `/me/mentions?unread=true&limit=${ACTIVITY_PAGE_LIMIT}`;
+
+/** One `UNREAD_MENTIONS_QUERY` page, by mention id. */
+export function parseUnreadMentionPage(
+  raw: unknown,
+): ReadonlyMap<string, UnreadMention> {
+  if (!record(raw) || !Array.isArray(raw.rows)) throw malformed();
+  if (raw.rows.length > ACTIVITY_PAGE_LIMIT) throw malformed();
+  const mentions = new Map<string, UnreadMention>();
+  for (const row of raw.rows) {
+    const target = wireTarget(row);
+    if (!target || !matches(row.id, HEX)) throw malformed();
+    mentions.set(row.id, target);
+  }
+  return mentions;
 }
 
 export type ActivityTarget = Readonly<{ channelId: string; rootId?: string }>;

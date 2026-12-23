@@ -1,6 +1,9 @@
 import { expect, test } from "vitest";
-import { followsQuery } from "../src/features/relay/activity-api.ts";
-import { followsReadPath } from "./activity-api.mjs";
+import {
+  followsQuery,
+  UNREAD_MENTIONS_QUERY,
+} from "../src/features/relay/activity-api.ts";
+import { followsReadPath, mentionsReadPath } from "./activity-api.mjs";
 
 test("the follows read is signed only in the form the app sends", () => {
   const search = followsQuery(412).slice("/me/follows".length);
@@ -16,4 +19,13 @@ test("the follows read is signed only in the form the app sends", () => {
     "?after=1%2F..&limit=5",
   ])
     expect(followsReadPath(refused)).toBeUndefined();
+});
+
+test("the mentions read is signed only in the form the app sends", () => {
+  const search = UNREAD_MENTIONS_QUERY.slice("/me/mentions".length);
+  expect(mentionsReadPath(search)).toBe(
+    "/buzz/v1/me/mentions?unread=true&limit=500",
+  );
+  for (const refused of ["", "?limit=500", `${search}&before=A`])
+    expect(mentionsReadPath(refused)).toBeUndefined();
 });

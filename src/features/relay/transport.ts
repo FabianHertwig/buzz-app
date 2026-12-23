@@ -1754,7 +1754,7 @@ const signedAdmissions = createHostAdmission();
  * query; the write has none. */
 function brokerActivityPath(endpoint: string, path: string) {
   if (path === "/me/read-state") return `${endpoint}/read-state-intents`;
-  const read = /^\/me\/(activity|follows)\?/.exec(path)?.[1];
+  const read = /^\/me\/(activity|follows|mentions)\?/.exec(path)?.[1];
   if (!read) throw new Error("Invalid relay read state path");
   return `${endpoint}/${read}${path.slice(`/me/${read}`.length)}`;
 }

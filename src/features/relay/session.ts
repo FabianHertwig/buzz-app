@@ -2467,6 +2467,7 @@ export function createRelaySession(
       ? createActivityStore({
           host: transport.activityApi,
           storage: options.activityStorage ?? browserActivityStorage(readScope),
+          loadMentions: activityMode === "on",
         })
       : undefined;
   if (relayActivity) {

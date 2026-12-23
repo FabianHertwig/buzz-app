@@ -972,3 +972,59 @@ it("a session in shadow mode keeps publishing the NIP-RS badge", () => {
   fake.set("a", { observedCount: 2, attentionCount: 1 });
   expect(published()).toEqual({ unread: true, attention: 1 });
 });
+
+// Each tag counts once, as the NIP-RS badge counts it: under its own unread
+// DM, solo chat or thread, or by itself when no such row counts it.
+it.each<{
+  tag: string;
+  focus: boolean;
+  row: Partial<ActivityRow> & Pick<ActivityRow, "kind">;
+  attention: number;
+}>([
+  { tag: "a DM", focus: false, row: { kind: "dm" }, attention: 1 },
+  { tag: "a solo chat", focus: false, row: { kind: "solo" }, attention: 1 },
+  {
+    tag: "a thread reply",
+    focus: false,
+    row: { kind: "thread", rootId: "root" },
+    attention: 1,
+  },
+  { tag: "a channel", focus: true, row: { kind: "channel" }, attention: 1 },
+  {
+    tag: "a muted channel",
+    focus: true,
+    row: { kind: "channel", unread: false, muted: true },
+    attention: 1,
+  },
+  {
+    tag: "a blocked channel",
+    focus: true,
+    row: { kind: "channel", channelId: "blocked" },
+    attention: 0,
+  },
+])(
+  "on /buzz/v1, a tag in $tag counts $attention (focus: $focus)",
+  ({ focus, row, attention }) => {
+    const fake = fakeSession();
+    const channelId = row.channelId ?? "here";
+    const { rootId, kind, unread = true } = row;
+    const id = rootId ?? channelId;
+    const state: ActivityState = {
+      ...relayState(relayTotals({ [kind]: Number(unread), mention: 1 })),
+      rows: new Map([
+        [`${kind}:${id}`, { ...row, id, channelId, unread } as ActivityRow],
+      ]),
+      mentions: new Map([["tag", { channelId, ...(rootId && { rootId }) }]]),
+    };
+    Object.assign(fake.session, {
+      relayActivity: {
+        mode: "on",
+        snapshot: () => state,
+        subscribe: signal().subscribe,
+      },
+    });
+    const published = observe(fake, (id) => !focus || id !== "blocked");
+    fake.join("here", "blocked");
+    expect(published()).toEqual({ unread: attention > 0, attention });
+  },
+);
