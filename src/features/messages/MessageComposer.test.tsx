@@ -25694,6 +25694,65 @@ describe("the card about clearing keeping agents", () => {
       await screen.findByRole("region", { name: "Message box updates" }),
     ).findByText("Your agents stay tagged again.");
 
+  it.each(["list", "latest-message", "thread", "single"] as const)(
+    "Undo follows the current automatic tags after clearing a %s suggestion",
+    async (source) => {
+      harnessTours = fakeTours().tours;
+      const viewer = "e".repeat(64);
+      const message = (id: string, pubkey: string) =>
+        editableMessage({
+          id: id.repeat(64),
+          authorId: viewer,
+          mentions: [pubkey],
+        });
+      const honey = message("1", first.pubkey);
+      const h = mount(
+        {
+          threadRootId: "channel-id",
+          threadSeed:
+            source === "thread" || source === "latest-message"
+              ? honey
+              : undefined,
+        },
+        undefined,
+        viewer,
+      );
+      h.setProfiles(
+        new Map([
+          ...honeyAgent,
+          [second.pubkey, { name: "Bea", isAgent: true }],
+        ]),
+      );
+      if (source === "single") h.setWorkspaceDefault(first.pubkey);
+      if (source === "list") h.setWorkspaceDefault([first.pubkey]);
+      if (source === "latest-message") h.setWorkspaceDefault({ source });
+      expect(h.input()).toHaveValue("@Honey ");
+      act(() => {
+        h.input().focus();
+        h.input().setSelectionRange(7, 7);
+        h.commands().insertText("hello");
+      });
+      await clear(h);
+      fireEvent.click(screen.getByRole("button", { name: "Use the old way" }));
+      act(() => h.input().blur());
+      if (source === "latest-message") h.setWorkspaceDefault([second.pubkey]);
+      expect(h.input()).toHaveValue("");
+      fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
+      await switchedBack();
+      const changed = source === "latest-message";
+      expect(h.input()).toHaveValue(changed ? "@Bea " : "@Honey ");
+      act(() => h.input().blur());
+      expect(
+        readView("scope", "draft:channel:thread:channel-id", null),
+      ).toEqual(emptied);
+      const bea = message("3", second.pubkey);
+      if (source === "thread") h.retarget({ threadSeed: bea });
+      else if (source === "single") h.setWorkspaceDefault(second.pubkey);
+      else h.setWorkspaceDefault([changed ? first.pubkey : second.pubkey]);
+      expect(h.input()).toHaveValue(changed ? "@Honey " : "@Bea ");
+    },
+  );
+
   it("shows once a clear keeps an agent, and Keep it leaves the new way on", async () => {
     const h = mountWith(fakeTours().tours);
     expect(card()).toBeNull();

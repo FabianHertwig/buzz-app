@@ -3356,6 +3356,8 @@ function Composer({
       !beforeEdit.current && clearedTo.current === clearedEditor(now)
         ? now.recipients
         : [];
+    const wasPrefill =
+      removed.length > 0 && automaticTag.current === JSON.stringify(now);
     if (removed.length) input.current?.replaceRecipients([]);
     notice.show("Back to the old way.", "info", {
       label: "Undo",
@@ -3365,6 +3367,7 @@ function Composer({
         input.current?.focus();
         // Read live: the toast outlives the render it was shown from.
         if (beforeEdit.current || messageNumber.current !== from) return;
+        if (wasPrefill && restorePrefill()) return;
         const tagged = (pubkey: string) =>
           valueRef.current.recipients.some((tag) => tag.pubkey === pubkey);
         // One chip per place: an agent, or a saved team with all its members.
@@ -3385,9 +3388,8 @@ function Composer({
     range?: CompletionQuery,
     /** A saved team's name: the members go in as one chip for it. */
     team?: string,
-    /** Join the leading tags and leave the caret where it is, as solo chats
-     * always do. */
-    leading = solo,
+    /** Only Undo restores the composer's own tags ahead of newer prose. */
+    restoring = false,
   ) {
     if (
       !Array.isArray(recipients) ||
@@ -3404,7 +3406,12 @@ function Composer({
       return false;
     const unique = [
       ...new Map(
-        recipients.map((person) => [person.pubkey, editorMention(person)]),
+        recipients.map((person) => [
+          person.pubkey,
+          restoring && person.automatic
+            ? { ...editorMention(person), automatic: true as const }
+            : editorMention(person),
+        ]),
       ).values(),
     ];
     if (unique.length > 32) {
@@ -3442,7 +3449,7 @@ function Composer({
         : `@${name} `;
     const chips = name === undefined ? unique : { name, members: unique };
     if (
-      !(leading && !range
+      !((solo || restoring) && !range
         ? keepProseCaret(
             (at) =>
               !!input.current?.insertText(text, chips, at, undefined, false),
@@ -4123,6 +4130,31 @@ function Composer({
     const latest = latestSeed();
     if (latest) seedApplied.current = seedKey(latest);
   };
+  function keepPrefill(next: MentionDraft) {
+    saveDraft(next, "editor", mentionDraft(""));
+    adoptPrefill(valueRef.current);
+    // A default's prefill keeps following its answers.
+    if (recipientSet) recipientSetActive.current = true;
+    if (seedMention && pluginSeeds) {
+      pluginTag.current = automaticTag.current;
+      workspaceTag.current = !!workspaceDefaults;
+    }
+    completion.observe(true);
+  }
+  const { restorePrefill } = useLatestCallbacks({
+    restorePrefill() {
+      const current = valueRef.current;
+      if (!untouchedDraft(current) || attachments.items.length) return false;
+      // Release the manual clear before the seed effects read storage.
+      // Let the current default or remembered message fill the empty editor
+      // again, even if it was already applied before the clear.
+      keepPrefill(current);
+      flushDraft();
+      autoTagged.current = undefined;
+      seedApplied.current = undefined;
+      return true;
+    },
+  });
   /** Whether a clear left only agents Buzz tags here itself: nothing the
    * viewer picked, and nothing else in the draft. */
   const keptPrefill = (next: MentionDraft) => {
@@ -6211,15 +6243,7 @@ function Composer({
                   // composer's own prefill again, as after a send: nothing is
                   // saved, and they come back when it is shown again.
                   if (keptAgents && keptPrefill(next)) {
-                    saveDraft(next, "editor", mentionDraft(""));
-                    adoptPrefill(valueRef.current);
-                    // A default's prefill keeps following its answers.
-                    if (recipientSet) recipientSetActive.current = true;
-                    if (seedMention && pluginSeeds) {
-                      pluginTag.current = automaticTag.current;
-                      workspaceTag.current = !!workspaceDefaults;
-                    }
-                    completion.observe(true);
+                    keepPrefill(next);
                     return;
                   }
                   const textChanged = next.text !== valueRef.current.text;
