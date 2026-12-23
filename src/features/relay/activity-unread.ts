@@ -123,6 +123,29 @@ export function indexRows(rows: ReadonlyMap<string, ActivityRow>): RowIndex {
   return index;
 }
 
+/** Relay-known anchor for `mark_through`: the live preview, otherwise the
+ * previous read anchor (still accepted after every message is deleted, and
+ * guaranteed to belong to the row's timeline). */
+const relayRowAnchor = (row: ActivityRow | undefined) =>
+  row?.preview?.id ?? row?.readThrough;
+
+/** Whether a listed conversation row has a message that `mark_through` can
+ * later clear: a live relay preview, an earlier read anchor, or a locally
+ * loaded message (such as an agents-only message the relay never previews). */
+const canClearRow = (row: ActivityRow, base: UnreadSnapshot) =>
+  !!(relayRowAnchor(row) ?? base.latestMessage?.id);
+
+/** Whether a relay-listed channel target has no clearable message yet. */
+function unmarkableRelayChannel(
+  rows: RelayRows,
+  base: UnreadCapability,
+  target: ReadTarget,
+) {
+  if (target.kind !== "channel" || !rows.hasList()) return false;
+  const row = rows.row(target);
+  return !!row && !canClearRow(row, base.snapshot(target));
+}
+
 /** A channel's unread from its relay row, in its top-level fields and its
  * sidebar row alike, so every caller (the row, Mark as read or unread,
  * Escape, archived DMs) agrees. Message counts stay local; the relay decides
@@ -146,6 +169,7 @@ function channelSnapshot(
     observedCount: observed,
     attentionCount: attention,
     manual: kept ? base.manual : "none",
+    ...(canClearRow(row, base) ? {} : { canMarkUnread: false as const }),
     row: Object.freeze({
       observedCount: observed,
       attentionCount: attention,
@@ -482,11 +506,13 @@ class ActivityIntents {
       }));
   }
 
-  /** A row read through what it shows: the relay's preview, otherwise the
-   * newest message local evidence holds. */
+  /** A row read through what it shows: the relay's preview, otherwise its
+   * previous read anchor (still accepted when every message was deleted, and
+   * guaranteed to belong to the row's timeline), otherwise the newest message
+   * local evidence holds. */
   throughRow(target: ReadTarget): ReadIntent[] {
     const messageId =
-      this.rows.row(target)?.preview?.id ??
+      relayRowAnchor(this.rows.row(target)) ??
       this.base.snapshot(target).latestMessage?.id;
     return messageId
       ? [{ type: "mark_through", target: activityTarget(target), messageId }]
@@ -1080,11 +1106,16 @@ function rowMarks(
       return added?.result ? [...result, added.result] : result;
     },
     async markUnreadLocal(target: ReadTarget) {
+      const unmarkable = unmarkableRelayChannel(rows, base, target);
+      if (unmarkable && display === "relay" && rows.loaded())
+        throw new Error("Can't mark an empty conversation as unread.");
       if (target.kind !== "message") touchScope(activityTarget(target));
       try {
         const result = await base.markUnreadLocal(target);
         // A message-level mark has no relay equivalent, so it stays here.
-        if (target.kind !== "message")
+        // In shadow mode (`display === "local"`), an empty chat still marks
+        // locally in NIP-RS without sending an unclearable relay mark.
+        if (target.kind !== "message" && !unmarkable)
           send([{ type: "mark_unread", target: activityTarget(target) }]);
         return result;
       } catch (error) {

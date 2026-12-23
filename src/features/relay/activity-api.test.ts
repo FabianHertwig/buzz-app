@@ -3,8 +3,10 @@ import {
   activityApiSupported,
   activityFailure,
   activityQuery,
+  activityRowWire,
   intentWire,
   parseActivityPage,
+  parseActivityRow,
   parseIntentResponse,
   parseIntentWire,
   readStateSignalSupported,
@@ -349,4 +351,28 @@ test("parseActivityPage and parseIntentResponse enforce per-page change bounds",
   expect(
     parseIntentResponse({ outcomes: ["applied"], rows: tooManyRows }, 1).rows,
   ).toHaveLength(1_000);
+});
+
+test("parseActivityRow and activityRowWire preserve read_through.id when present", () => {
+  const base = {
+    kind: "channel",
+    id: channel,
+    channel_id: channel,
+    at: 1796742805,
+    preview: null,
+    unread: false,
+    state: "default",
+  };
+  expect(
+    parseActivityRow({ ...base, read_through: { id: null, at: 1796742805 } })
+      ?.readThrough,
+  ).toBeUndefined();
+  const parsed = parseActivityRow({
+    ...base,
+    read_through: { id: root, at: 1796742805 },
+  });
+  expect(parsed?.readThrough).toBe(root);
+  expect(parsed && parseActivityRow(activityRowWire(parsed))?.readThrough).toBe(
+    root,
+  );
 });

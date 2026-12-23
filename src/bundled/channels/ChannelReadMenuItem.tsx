@@ -36,6 +36,7 @@ export function ChannelReadMenuItem({
   const snapshot = useSyncExternalStore(subscribe, get, get);
   const hasUnread =
     snapshot.manual !== "none" || (snapshot.observedCount ?? 0) > 0;
+  if (!hasUnread && snapshot.canMarkUnread === false) return null;
   return (
     <MenuItem
       closeOnClick={closeOnClick}
