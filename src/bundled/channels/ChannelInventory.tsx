@@ -123,6 +123,7 @@ import {
   MenuItem,
   MenuPopup,
   MenuRoot,
+  MenuSeparator,
   MenuSubmenu,
   MenuSubmenuPopup,
   MenuSubmenuTrigger,
@@ -2120,6 +2121,7 @@ export function ChannelInventory({
             <Menu key={key} session={queries} channelId={channel.id} />
           ))}
         </SoloChatMenuItems>,
+        <MenuSeparator key="after-chat-tools" />,
       );
     }
     if (preferences.starWritable && !regions.managed.has(channel.id))

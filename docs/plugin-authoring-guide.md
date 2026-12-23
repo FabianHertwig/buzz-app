@@ -1039,8 +1039,9 @@ Among active matching contributions, the lowest contribution key
 make other messages eligible. Thread-title lines show the badge and use the
 kind title in their accessible label in both **Compact rows** and the expanded gutter tray.
 
-When **Minimized messages** is set to **Gutter marks** (the default) in the
-channel menu, single marks and each hover row also show the kind badge.
+In the conversation menu, **Minimized messages** defaults to **Compact rows**
+in Solo chats and **Gutter marks** elsewhere. With **Gutter marks**, single
+marks and each hover row also show the kind badge.
 A plain click or Enter expands any mark. `open` runs when the viewer clicks
 a hover row or a title line in the expanded tray, or Command/Control-clicks
 a single mark. In **Compact rows**, it runs only for plain Solo titles

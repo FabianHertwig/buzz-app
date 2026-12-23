@@ -1753,19 +1753,19 @@ it("offers the header's chat actions from the sidebar row, plus inline Rename", 
   const f = fixture();
   f.mountWithSidebar();
   const user = userEvent.setup();
-  const items = async (trigger: string) => {
+  const openMenu = async (trigger: string) => {
     await user.click(await screen.findByRole("button", { name: trigger }));
-    const menu = await screen.findByRole("menu", { name: trigger });
-    await within(menu).findByRole("menuitem", { name: "Delete chat" });
-    const names = within(menu)
-      .getAllByRole("menuitem")
-      .map((item) => item.textContent);
-    await user.keyboard("{Escape}");
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    return names;
+    const menu = within(await screen.findByRole("menu", { name: trigger }));
+    await menu.findByRole("menuitem", { name: "Delete chat" });
+    return {
+      actions: menu.getAllByRole("menuitem").map((item) => item.textContent),
+      choice: (name: string) => menu.getByRole("menuitemradio", { name }),
+    };
   };
-  const header = await items("Chat actions");
-  expect(header).toEqual([
+  const chat = await openMenu("Chat actions");
+  expect(chat.choice("Compact rows")).toBeChecked();
+  await user.click(chat.choice("Gutter marks"));
+  expect(chat.actions).toEqual([
     "Chat settings",
     "Move to",
     "Share access",
@@ -1774,7 +1774,11 @@ it("offers the header's chat actions from the sidebar row, plus inline Rename", 
     "Archive chat",
     "Delete chat",
   ]);
-  expect(await items("Actions for Planning")).toEqual(["Rename", ...header]);
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  const sidebar = await openMenu("Actions for Planning");
+  expect(sidebar.choice("Gutter marks")).toBeChecked();
+  expect(sidebar.actions).toEqual(["Rename", ...chat.actions]);
 });
 
 it("runs the header's own chat actions and returns focus to Chat actions", async () => {

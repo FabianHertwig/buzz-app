@@ -351,11 +351,11 @@ if that desktop app is up and running.
 - **Minimize a message.** On your own top-level channel message, choose
   **… → Minimize** to show it as a thread title for everyone. Choose
   **… → Show in full** on the title to restore the message.
-- **Minimized messages.** In a channel or conversation **…**
-  menu, choose **Gutter marks** (the default) or **Compact rows** for
-  thread titles, verified agent relays and supported plugin cards, including
-  relays and cards in first-level thread replies. This choice is local to your
-  device and channel.
+- **Minimized messages.** In the **…** menu for a chat or channel, choose
+  how thread titles, verified agent relays and supported plugin cards appear,
+  including relays and cards in first-level thread replies. Solo chats default
+  to **Compact rows**. Other conversations default to **Gutter marks**.
+  Buzz remembers your choice for each conversation on this device.
   Click a thread title in a row or preview to open its thread. In Solo, a
   title without replies expands in place so you can see attachments and
   respond. Titles with replies still open their threads. Click a relay or

@@ -10,28 +10,30 @@ afterEach(() => {
   cleanup();
   localStorage.clear();
 });
-it("keeps title presentation local to the viewer, community and channel", () => {
-  const first = renderHook(() =>
-    useThreadTitlePresentation("community:viewer", "one"),
-  );
-  const peer = renderHook(() =>
-    useThreadTitlePresentation("community:viewer", "one"),
-  );
-  const elsewhere = renderHook(() => [
-    useThreadTitlePresentation("community:other-viewer", "one"),
-    useThreadTitlePresentation("other-community:viewer", "one"),
-    useThreadTitlePresentation("community:viewer", "two"),
-  ]);
-  expect(first.result.current).toBe("gutter");
-  act(() => {
-    setThreadTitlePresentation("community:viewer", "one", "rows");
-  });
-  expect(first.result.current).toBe("rows");
-  expect(peer.result.current).toBe("rows");
-  expect(elsewhere.result.current).toEqual(["gutter", "gutter", "gutter"]);
-  first.unmount();
-  const reopened = renderHook(() =>
-    useThreadTitlePresentation("community:viewer", "one"),
-  );
-  expect(reopened.result.current).toBe("rows");
-});
+it.each([
+  ["channel", "gutter", "rows"],
+  ["solo", "rows", "gutter"],
+] as const)(
+  "keeps %s presentation local to the viewer, community and channel",
+  (kind, initial, choice) => {
+    const usePresentation = () =>
+      useThreadTitlePresentation("community:viewer", "one", kind);
+    const first = renderHook(usePresentation);
+    const peer = renderHook(usePresentation);
+    const elsewhere = renderHook(() => [
+      useThreadTitlePresentation("community:other-viewer", "one", kind),
+      useThreadTitlePresentation("other-community:viewer", "one", kind),
+      useThreadTitlePresentation("community:viewer", "two", kind),
+    ]);
+    expect(first.result.current).toBe(initial);
+    act(() => {
+      setThreadTitlePresentation("community:viewer", "one", choice);
+    });
+    expect(first.result.current).toBe(choice);
+    expect(peer.result.current).toBe(choice);
+    expect(elsewhere.result.current).toEqual([initial, initial, initial]);
+    first.unmount();
+    const reopened = renderHook(usePresentation);
+    expect(reopened.result.current).toBe(choice);
+  },
+);
