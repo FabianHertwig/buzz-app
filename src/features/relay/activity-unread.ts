@@ -648,9 +648,9 @@ type MessageMark = {
   /** The row's read position, just before this message, when the relay gave
    * the message as `unreadFrom`. */
   namedAt?: number | undefined;
-  /** This window's last save of the message's mark: another window may have
-   * saved a newer one. */
-  revision?: number | undefined;
+  /** This window's last save of the message's mark, or `opened` for one a
+   * restart left: another window may have saved a newer one. */
+  revision?: number | "opened" | undefined;
 };
 
 /** Messages marked unread. The visit that marked one never reads its scope on
@@ -726,6 +726,7 @@ class MessageMarks {
         visits: new Set(),
         through: undefined,
         namedAt: row.readAt,
+        revision: "opened",
       });
     }
   }
@@ -1385,7 +1386,7 @@ function rowMarks(
         };
       }
     },
-    async clearUnreadLocal(target: ReadTarget, revision?: number) {
+    async clearUnreadLocal(target: ReadTarget, revision?: number | "opened") {
       if (target.kind !== "message") touchScope(activityTarget(target));
       const sent = target.kind !== "message" ? intents.throughRow(target) : [];
       const captured = captureRowPreviews(rows, sent);

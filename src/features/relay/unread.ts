@@ -435,10 +435,11 @@ export interface UnreadCapability {
   undoMessageRead(
     target: Extract<ReadTarget, { kind: "message" }>,
   ): Promise<ReadMutationResult>;
-  /** With `revision`, from saving the mark, a newer mark is left alone. */
+  /** With `revision`, from saving the mark, or `opened` for one saved before
+   * this window opened, a newer mark is left alone. */
   clearUnreadLocal(
     target: ReadTarget,
-    revision?: number,
+    revision?: number | "opened",
   ): Promise<ReadMutationResult>;
   readonly syncedManualUnread: false;
 }
@@ -5183,7 +5184,9 @@ export function createUnread({
       const key = targetKey(target);
       const channelValid = channelIntentValid(target.channelId);
       const valid = (saved = reads.localUnread(key)) => {
-        if (!channelValid() || (saved ?? 0) > revision) return false;
+        const latest =
+          revision === "opened" ? reads.openedRevision() : revision;
+        if (!channelValid() || (saved ?? 0) > latest) return false;
         // A message's own mark can go before the message has loaded.
         if (target.kind === "thread") requireMessage(target, target.rootId);
         return true;
