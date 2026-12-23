@@ -93,8 +93,8 @@ export const MAX_SEND_ATTEMPTS = 8;
 /** Debounce delay for the post-write `since` read that refreshes totals after a
  * write batch settles, coalescing bursts into one `GET /me/activity?since=...`. */
 export const POST_WRITE_SYNC_DEBOUNCE_MS = 1_000;
-/** Longest wait before an own-message-from-elsewhere check fires during a
- * stream, as a multiple of `postWriteSyncDebounceMs`. */
+/** Longest wait before a live-message check fires during a stream, as a
+ * multiple of `postWriteSyncDebounceMs`. */
 const CHECK_MAX_WAIT_FACTOR = 1.5;
 /** Signals of this client's latest writes it remembers, so it can tell them
  * from another device's; forgetting one costs one extra read. */
@@ -1433,8 +1433,8 @@ export class ActivityStore {
    * read, plus one more after it when asked meanwhile. Waits out a backoff. */
   sync = (): Promise<void> => this.startSync(false);
 
-  /** `sync()` in place of the read scheduled after a write, unless your own
-   * message from elsewhere still needs time to settle on the relay. */
+  /** `sync()` in place of the read scheduled after a write, unless a
+   * live message still needs time to settle on the relay. */
   syncNow = (): Promise<void> => {
     if (this.checkSettleAt <= this.now()) this.clearPendingSyncTimer();
     return this.sync();
@@ -1579,7 +1579,7 @@ export class ActivityStore {
     this.armSyncTimer(epoch, now + this.postWriteSyncDebounceMs);
   }
 
-  /** Asks the relay whether your own message from elsewhere read its row.
+  /** Asks the relay what a live message changed beyond its listed rows.
    * Short bursts coalesce into one read within the bounded wait; a stream
    * keeps reading at the bound and schedules a trailing read only when the
    * latest post still needs time to settle. */
@@ -2037,10 +2037,9 @@ export class ActivityStore {
   }
 
   /** Applies a live message to its rows (the contract's rule), until the
-   * next `since` read corrects them. Only the relay knows whether your own
-   * message from elsewhere read its row, so if the row shows unread, ask. A
-   * reply for people to your message lists its thread, so if it is not listed,
-   * ask. */
+   * next `since` read corrects them. Only the relay knows all that your own
+   * message read or listed, so ask after each one. A reply for people to your
+   * message, or in a DM, lists its thread, so if it is not listed, ask. */
   observe(message: LiveActivityMessage) {
     if (this.closed) return;
     const at = Math.floor(this.now() / 1000);
@@ -2075,21 +2074,18 @@ export class ActivityStore {
         else if (message.sentHere) update.definite = { state: "read" };
       }
     }
-    if (
-      message.answersYou &&
-      !message.agents &&
-      !this.list.rows.has(`thread:${message.rootId}`)
-    )
-      this.scheduleCheck();
-    const rows = this.list.observe(message, at);
-    if (!rows.length) return;
-    for (const entry of covering)
-      Object.assign(entry, capturePreview(this.list.rowFor(entry.intent)));
-    this.emit();
-    if (!elsewhere) return;
-    const shown = this.snapshot().rows;
-    if (rows.some((row) => shown.get(activityRowKey(row))?.unread))
-      this.scheduleCheck();
+    if (this.list.observe(message, at).length) {
+      for (const entry of covering)
+        Object.assign(entry, capturePreview(this.list.rowFor(entry.intent)));
+      this.emit();
+    }
+    if (message.agents) return;
+    const { rootId, channelId } = message;
+    const listsThread =
+      !!rootId &&
+      !this.list.rows.has(`thread:${rootId}`) &&
+      (message.answersYou || this.list.rows.has(`dm:${channelId}`));
+    if (message.own || listsThread) this.scheduleCheck();
   }
 
   private stopTimers() {
