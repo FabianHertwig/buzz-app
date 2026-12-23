@@ -89,17 +89,28 @@ function liveObserver(
   };
 }
 
-/** Calls `gained` with the member channels just added. */
+/** Calls `gained` with the member channels just added, or `lost` when a
+ * confirmed member channel leaves and none were added. */
 function joinWatcher(
   source: CarryoverSource,
   gained: (channels: readonly CarryoverChannel[]) => void,
+  lost: () => void,
 ) {
-  let members = new Set(source.channels().map((channel) => channel.id));
+  let members = new Map(
+    source.channels().map((channel) => [channel.id, Boolean(channel.pending)]),
+  );
   return () => {
     const channels = source.channels();
+    const next = new Map(
+      channels.map((channel) => [channel.id, Boolean(channel.pending)]),
+    );
     const added = channels.filter((channel) => !members.has(channel.id));
-    members = new Set(channels.map((channel) => channel.id));
+    const removed = [...members].some(
+      ([id, pending]) => !pending && !next.has(id),
+    );
+    members = next;
     if (added.length) gained(added);
+    else if (removed) lost();
   };
 }
 
@@ -227,6 +238,8 @@ export function bindRelayActivity({
   /** A reconnect's read of the follows is due after its wait, unless another
    * one runs meanwhile. */
   let reconnected = false;
+  /** Whether a reconnect backoff clear is pending for the next timer fire. */
+  let reconnectPending = false;
   /** With the channels known, so a later one is a join. */
   const followsReady = () =>
     store.relayStatus === "ready" && source.confirmed();
@@ -259,6 +272,10 @@ export function bindRelayActivity({
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(
       () => {
+        if (reconnectPending) {
+          reconnectPending = false;
+          store.reconnect();
+        }
         const covered = store.coveringRead > readsBefore;
         const readList = covered ? store.whenRead : store.sync;
         if (reconnected) catchUp(readList);
@@ -302,13 +319,17 @@ export function bindRelayActivity({
       void carryover.run().then(checkMutesReady);
     });
   };
-  const joined = joinWatcher(source, (added) => {
-    // A Solo chat started here has no earlier follows to read.
-    const joins = added.filter((channel) => !channel.pending);
-    if (!joins.length) return sync();
-    followRelay.joined(new Set(joins.map((channel) => channel.id)));
-    catchUp();
-  });
+  const joined = joinWatcher(
+    source,
+    (added) => {
+      // A Solo chat started here has no earlier follows to read.
+      const joins = added.filter((channel) => !channel.pending);
+      if (!joins.length) return sync();
+      followRelay.joined(new Set(joins.map((channel) => channel.id)));
+      catchUp();
+    },
+    sync,
+  );
   const stops = [
     store.subscribe(() => {
       readFollows();
@@ -348,10 +369,14 @@ export function bindRelayActivity({
      * renewal, which keeps them, does neither. */
     interrupted() {
       routesSettled = false;
+      reconnectPending = false;
+      clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
     },
     reconnect() {
       routesSettled = true;
       reconnected = true;
+      reconnectPending = true;
       signals?.connected();
       syncSoon();
     },
