@@ -80,6 +80,8 @@ export type ReadSyncSnapshot = Readonly<{
 }>;
 export type ReadMutationResult = Readonly<{
   operationId: string;
+  /** The saved journal's revision, for a single save. */
+  revision?: number;
   durability: "saved";
   sync: "pending" | "local-only";
   /** Conditional device-local inverse; coverage depends on `undoScope`.
@@ -776,6 +778,7 @@ export function createReadState({
     armUpkeep();
     if (changed) emit();
   }
+  let openedRevision = Number.POSITIVE_INFINITY;
   const ready = queue(async () => {
     try {
       await save(
@@ -787,6 +790,7 @@ export function createReadState({
         }),
         false,
       );
+      if (journal) openedRevision = journal.revision;
       if (!closed)
         health({
           status:
@@ -1539,6 +1543,7 @@ export function createReadState({
         );
         return {
           operationId: `${saved.slot}:${saved.revision}`,
+          revision: saved.revision,
           durability: "saved",
           sync:
             capability === "frontier-sync" && synced ? "pending" : "local-only",
@@ -2084,6 +2089,8 @@ export function createReadState({
     unreadSet: (key: string) =>
       ownValue(journal?.state.overrides, key)?.set ?? 0,
     revision: () => journal?.revision ?? 0,
+    /** The revision this window loaded: anything saved since is newer. */
+    openedRevision: () => openedRevision,
     /** `revision`, less quiet saves from any window: they change no unread
      * state, so a reader's entry evidence outlives them. */
     intentRevision: () => (journal?.revision ?? 0) - (journal?.quiet ?? 0),

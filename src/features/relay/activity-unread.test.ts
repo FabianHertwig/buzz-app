@@ -88,6 +88,7 @@ function nipRs() {
       return snapshot;
     },
     subscribe: () => () => {},
+    attention: () => ({ unread: false }),
     activity: (channelId: string) => ({
       channelId,
       coverage: "observed",
@@ -425,20 +426,34 @@ test("mark all read in one workspace leaves the other workspaces unread and unwr
   ]);
 });
 
-test("single-message Mark as unread stays on this device and sends nothing to the relay", async () => {
+test("Mark as unread on a message is sent from that message, in the place it was marked", async () => {
+  const root = message(peer, CHANNEL, "root", 4);
   const reply = message(peer, CHANNEL, "reply", 5, [
-    ["e", ROOT_A, "", "root"],
-    ["e", ROOT_A, "", "reply"],
+    ["e", root.id, "", "reply"],
   ]);
-  const h = await setup([reply]);
+  const both = message(peer, CHANNEL, "reply sent to the channel too", 6, [
+    ["e", root.id, "", "reply"],
+    ["broadcast", "1"],
+  ]);
+  const h = await setup([root, reply, both]);
   await h.loaded();
-  await h.unread.markUnreadLocal({
-    kind: "message",
-    channelId: CHANNEL,
-    messageId: reply.id,
-  });
-  expect(h.sent).toEqual([]);
-  expect(h.base.markUnreadLocal).toHaveBeenCalled();
+  const channel = { channelId: CHANNEL };
+  const thread = { channelId: CHANNEL, rootId: root.id };
+  let writes = 0;
+  for (const [{ id: messageId }, viewRoot, target] of [
+    [root, undefined, channel],
+    [root, root.id, thread],
+    [both, undefined, channel],
+    [both, root.id, thread],
+    [reply, undefined, thread],
+  ] as const) {
+    await h.unread.markUnreadLocal(
+      { kind: "message", channelId: CHANNEL, messageId },
+      viewRoot,
+    );
+    await h.written(++writes);
+    expect(h.sent.at(-1)).toEqual([{ type: "mark_unread", target, messageId }]);
+  }
 });
 
 test("Mark as unread on a channel is sent to the relay", async () => {

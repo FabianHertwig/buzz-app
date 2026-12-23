@@ -140,7 +140,7 @@ it("gives a bundled tool alone the team insert, until the tool goes", () => {
   expect(insertTeam).toHaveBeenCalledOnce();
 });
 
-it("moves a tool that offers a menu row into the folded toolbar's menu, and keeps one that doesn't", async () => {
+it("moves our tool to its own menu row, and keeps an installed one mounted with a row the host draws", async () => {
   const chosen: string[] = [];
   const listed = [
     {
@@ -155,6 +155,7 @@ it("moves a tool that offers a menu row into the folded toolbar's menu, and keep
     },
     tool("example.stickers", "Stickers"),
   ];
+  bundledContribution(listed[0] as object);
   const host = {
     ...props,
     registry: { snapshot: () => listed as never, subscribe: () => () => {} },
@@ -170,12 +171,19 @@ it("moves a tool that offers a menu row into the folded toolbar's menu, and keep
   render(
     <MenuRoot open>
       <MenuPopup>
-        <ComposerTools {...host} hidden={hidden} menu />
+        <ComposerTools
+          {...host}
+          hidden={hidden}
+          menu
+          installedRow={(key, title) => (
+            <MenuItem>{`${title} (${key})`}</MenuItem>
+          )}
+        />
       </MenuPopup>
     </MenuRoot>,
   );
   expect(screen.getAllByRole("menuitem").map((row) => row.textContent)).toEqual(
-    ["Insert snippet"],
+    ["Insert snippet", "Stickers (example.stickers/Stickers)"],
   );
   fireEvent.click(screen.getByRole("menuitem", { name: "Insert snippet" }));
   await waitFor(() => expect(chosen).toEqual(["snippet"]));
@@ -239,6 +247,7 @@ it("draws tools and host controls by order, leaves out each hidden tool alone, a
     },
     { ...tool("example.mentions", "Mentions"), order: -100 },
   ];
+  for (const item of listed) bundledContribution(item);
   const host = {
     ...props,
     registry: { snapshot: () => listed as never, subscribe: () => () => {} },
@@ -335,6 +344,7 @@ it("lets go of a tool's forgotten holds when it is turned off or leaves", () => 
       },
     },
   ];
+  bundledContribution(listed[0] as object);
   const view = (disabled: boolean) => (
     <MenuRoot open>
       <MenuPopup>

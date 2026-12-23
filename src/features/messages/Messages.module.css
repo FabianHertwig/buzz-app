@@ -1217,6 +1217,18 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
 .foldSlot {
   display: contents;
 }
+/* A folded tool of an installed plugin: out of sight, focus and the row, but
+ * not `display: none`, so its own shortcut still finds its button there.
+ * `collapse` hides like `hidden`, which it leaves for what the tool hides
+ * itself; see `drawn` in useInstalledTools.ts. */
+.foldSlot[data-fold-parked] {
+  display: block;
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+  visibility: collapse;
+}
 .foldSlot > * {
   flex-shrink: 0;
 }
@@ -1254,7 +1266,7 @@ html[data-keyboard-navigation] .attachmentImage:focus-visible {
   gap: var(--space-2);
 }
 /* The safety net: when all that can fold has and the row still doesn't fit
- * (tools that can't fold fill it), it wraps, with Send at the end of the
+ * (what stays fills it), it wraps, with Send at the end of the
  * last line. */
 .composer:not([data-chat-presentation])
 .composerActions[data-wraps]:not([data-measuring]) {

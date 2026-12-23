@@ -42,6 +42,10 @@ export function conversationRow(
     },
     unread: fields.unread ?? true,
     state: fields.muted ? "muted" : "default",
+    read_through: {
+      id: fields.unread === false ? (fields.preview ?? hex("a")) : null,
+      at: 1796742805,
+    },
   };
 }
 
@@ -63,6 +67,10 @@ export function threadRow(
     },
     unread: fields.unread ?? true,
     state: "default",
+    read_through: {
+      id: fields.unread === false ? (fields.preview ?? hex("b")) : null,
+      at: 1796742805,
+    },
   };
 }
 

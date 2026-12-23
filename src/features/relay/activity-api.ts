@@ -83,9 +83,13 @@ export type ActivityRow = Readonly<{
   preview: Readonly<{ id: string; pubkey: string; createdAt: number }> | null;
   unread: boolean;
   muted: boolean;
+  /** The message the relay lists the row as marked unread from. */
+  unreadFrom?: string | undefined;
   /** The message you last read the row through; absent when the relay does not
-   * know it, as when nothing has been read or a mark unread moved back. */
+   * know it, as after a mark unread moved the position back. */
   readThrough?: string | undefined;
+  /** Your read position: the relay arrival time, in whole seconds. */
+  readAt?: number | undefined;
 }>;
 /** Unread rows of each kind over the whole list; `mention` stops at 99. */
 export type ActivityTotals = Readonly<{
@@ -104,6 +108,9 @@ export type ActivityPage = Readonly<{
   next: string | null;
   marker: string | null;
   reset: boolean;
+  /** Every mention unread now, by id. Null when nothing changed; undefined
+   * when the relay sent none this client can read. */
+  unreadMentions?: readonly string[] | null | undefined;
 }>;
 
 const HEX = /^[0-9a-f]{64}$/;
@@ -204,8 +211,12 @@ export function parseActivityRow(raw: unknown): ActivityRow | undefined {
     at: raw.at,
     preview,
     ...status,
+    ...(matches(raw.unread_from, HEX) ? { unreadFrom: raw.unread_from } : {}),
     ...(record(raw.read_through) && matches(raw.read_through.id, HEX)
       ? { readThrough: raw.read_through.id }
+      : {}),
+    ...(record(raw.read_through) && Number.isSafeInteger(raw.read_through.at)
+      ? { readAt: raw.read_through.at as number }
       : {}),
   });
 }
@@ -226,7 +237,10 @@ export function activityRowWire(row: ActivityRow) {
     },
     unread: row.unread,
     state: row.muted ? "muted" : "default",
-    ...(row.readThrough ? { read_through: { id: row.readThrough } } : {}),
+    ...(row.unreadFrom ? { unread_from: row.unreadFrom } : {}),
+    ...(row.readThrough || row.readAt !== undefined
+      ? { read_through: { id: row.readThrough ?? null, at: row.readAt } }
+      : {}),
   };
 }
 
@@ -300,6 +314,15 @@ function removedEntry(value: unknown): { kind: ActivityRowKind; id: string }[] {
   return [{ kind, id }];
 }
 
+/** `unread_mentions.ids`. The badge only refines its count with it, so an
+ * unreadable one is undefined rather than failing the list. */
+function parseUnreadMentions(raw: unknown): ActivityPage["unreadMentions"] {
+  if (raw === null) return null;
+  const ids = record(raw) ? raw.ids : undefined;
+  if (!Array.isArray(ids) || ids.length > ACTIVITY_PAGE_LIMIT) return;
+  return ids.every((id) => matches(id, HEX)) ? freezeArray(ids) : undefined;
+}
+
 /** A relay page, or a saved list read back as one with `maxRows` its cap. */
 export function parseActivityPage(
   raw: unknown,
@@ -314,6 +337,7 @@ export function parseActivityPage(
     next: token(raw.next, CURSOR),
     marker: token(raw.marker, MARKER),
     reset: flag(raw.reset),
+    unreadMentions: parseUnreadMentions(raw.unread_mentions),
   });
 }
 

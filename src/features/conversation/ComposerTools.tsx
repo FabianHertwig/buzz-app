@@ -75,7 +75,8 @@ function useTools(
 }
 
 /** The tools of a placement in toolbar order, past the recipients' group:
- * each one's key, `order`, and whether it has a menu row to fold into. */
+ * each one's key, `order`, whether it can fold into the menu, and whether an
+ * installed plugin draws it, so the host's own row stands in for it there. */
 export function useComposerToolOrder(
   registry: ContributionReader<ComposerTool> | undefined,
   placement?: "send",
@@ -87,7 +88,8 @@ export function useComposerToolOrder(
         .map((tool) => ({
           key: tool.key,
           order: order(tool),
-          folds: !!tool.menuComponent,
+          installed: !isBundledContribution(tool),
+          folds: !isBundledContribution(tool) || !!tool.menuComponent,
         }))
         // Only the tool row has a recipients' group to leave out.
         .filter((tool) => placement === "send" || tool.order > leadingOrder)
@@ -105,6 +107,7 @@ export const ComposerTools = memo(function ComposerTools({
   compact = false,
   host,
   slot,
+  installedRow,
   ...props
 }: Omit<HostToolProps, "compact"> & {
   registry: ContributionReader<ComposerTool>;
@@ -113,7 +116,8 @@ export const ComposerTools = memo(function ComposerTools({
   /** The tools this instance draws: the tool row's, or those placed beside Send. */
   placement?: "send" | undefined;
   /** Keys of the tools whose menu row stands in for them: on the toolbar
-   * they leave, and in the menu only they draw. */
+   * they leave, and in the menu only they draw. An installed plugin's tool
+   * stays mounted on the toolbar, for `slot` to hide. */
   hidden?: ReadonlySet<string> | undefined;
   /** Draws the menu rows of the `hidden` tools, inside the host's menu. */
   menu?: boolean;
@@ -124,6 +128,8 @@ export const ComposerTools = memo(function ComposerTools({
   /** Wraps each tool, on the toolbar or as a menu row, by key, as the
    * host's fold reads it. */
   slot?: ((key: string, node: ReactNode) => ReactNode) | undefined;
+  /** Draws the menu row of an installed plugin's tool. */
+  installedRow?: ((key: string, title: string) => ReactNode) | undefined;
 }) {
   const tools = useTools(registry, placement);
   // Activation/re-enable order must not shuffle the visual or keyboard order.
@@ -132,8 +138,13 @@ export const ComposerTools = memo(function ComposerTools({
       tools
         .filter((tool) =>
           menu
-            ? !!tool.menuComponent && !!hidden?.has(tool.key)
-            : !(tool.menuComponent && hidden?.has(tool.key)),
+            ? !!hidden?.has(tool.key) &&
+              (!isBundledContribution(tool) || !!tool.menuComponent)
+            : !(
+                isBundledContribution(tool) &&
+                tool.menuComponent &&
+                hidden?.has(tool.key)
+              ),
         )
         .map((tool) => ({ tool, key: tool.key, order: order(tool) }))
         .sort(byOrder),
@@ -148,28 +159,30 @@ export const ComposerTools = memo(function ComposerTools({
   }, [audience]);
   const render = (tool: Contribution<ComposerTool>) => {
     const bundled = isBundledContribution(tool);
-    const node = (
-      <ContributionBoundary
-        key={contributionKey(tool)}
-        // A broken menu row is left out rather than drawn as a status.
-        fallback={
-          menu ? null : <span role="status">{tool.title} unavailable</span>
-        }
-      >
-        <OwnedTool
-          tool={tool}
-          registry={registry}
-          menu={menu}
-          {...props}
-          audience={bundled ? audience : sharedAudience}
-          {...(bundled && compact && !menu && { compact: true as const })}
-        />
-      </ContributionBoundary>
-    );
-    return slot ? (
-      <Fragment key={contributionKey(tool)}>{slot(tool.key, node)}</Fragment>
-    ) : (
-      node
+    const node =
+      menu && !bundled ? (
+        installedRow?.(tool.key, tool.title)
+      ) : (
+        <ContributionBoundary
+          // A broken menu row is left out rather than drawn as a status.
+          fallback={
+            menu ? null : <span role="status">{tool.title} unavailable</span>
+          }
+        >
+          <OwnedTool
+            tool={tool}
+            registry={registry}
+            menu={menu}
+            {...props}
+            audience={bundled ? audience : sharedAudience}
+            {...(bundled && compact && !menu && { compact: true as const })}
+          />
+        </ContributionBoundary>
+      );
+    return (
+      <Fragment key={contributionKey(tool)}>
+        {slot ? slot(tool.key, node) : node}
+      </Fragment>
     );
   };
   const leading = renderLeading && !menu;

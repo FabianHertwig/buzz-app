@@ -6,6 +6,7 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
+import { drawsButton, type InstalledButton } from "./useInstalledTools";
 
 /** Something a toolbar can fold, in the order it leaves: a control that moves
  * into the menu, or a step that redraws something on the row more compactly,
@@ -24,17 +25,17 @@ export type FoldState = Readonly<{
         id: string;
         natural: number;
         taken: boolean;
-        /** Controls that came back with it, their width not known yet. */
-        guessed: readonly string[];
+        /** Controls that came back with it, with the width assumed for each. */
+        guessed: Readonly<Record<string, number>>;
       }>
     | undefined;
-  /** The fold before the last change, at this width, so a wrong guess
-   * settles instead of going back and forth, and what the row held at the
-   * first read after it: once that changes, the guess is open again. */
+  /** Folds already visited during this settle, at this width, so a wrong guess
+   * settles instead of cycling, and what the row held at the first read after
+   * it: once that changes, the guess is open again. */
   trail?:
     | Readonly<{
         available: number;
-        hidden: readonly string[];
+        seen: readonly (readonly string[])[];
         holds?: string | undefined;
       }>
     | undefined;
@@ -70,6 +71,8 @@ export type FoldRead = Readonly<{
   /** The row's text scale, such as its font size: every width learned at
    * another scale is wrong. */
   scale?: number | undefined;
+  /** A tool from the menu is in use on the row, so the menu keeps even one. */
+  kept?: boolean | undefined;
 }>;
 
 const same = (a: readonly string[], b: readonly string[]) =>
@@ -111,8 +114,8 @@ export function solveFold(
   const widths: Record<string, number> = { ...state.widths, ...read.live };
   if (state.expect) {
     const { id, taken, guessed } = state.expect;
-    const expected = guessed.reduce(
-      (sum, control) => sum + (read.live[control] ?? 0),
+    const expected = Object.entries(guessed).reduce(
+      (sum, [control, assumed]) => sum + (read.live[control] ?? 0) - assumed,
       // On the first fold the menu can appear with the step. Its width
       // was unknown then, so don't charge it against what the step freed.
       state.expect.natural +
@@ -139,23 +142,27 @@ export function solveFold(
   const counts = (slot: FoldSlot) =>
     slot.kind === "step" ||
     (!stuck.has(slot.id) &&
-      (hidden.has(slot.id) || (widths[slot.id] ?? 0) > 0));
+      (widths[slot.id] ?? (hidden.has(slot.id) ? 1 : 0)) > 0);
+  // The menu's button takes the first control's place, so two leave together,
+  // unless it is there already for a tool in use.
+  const first = read.kept ? 1 : 2;
   const groups: (readonly string[])[] = [];
   const pair: string[] = [];
   const waiting: string[] = [];
   const kinds = new Map(slots.map((slot) => [slot.id, slot.kind]));
   for (const slot of slots) {
     if (!counts(slot)) continue;
-    if (pair.length === 2) groups.push([slot.id]);
+    if (pair.length === first) groups.push([slot.id]);
     else if (slot.kind === "step") waiting.push(slot.id);
-    else if (pair.push(slot.id) === 2) {
+    else if (pair.push(slot.id) === first) {
       groups.push(pair);
       for (const id of waiting) groups.push([id]);
     }
   }
-  // Fewer than two controls: they stay, and only the steps can be taken.
-  if (pair.length < 2) for (const id of waiting) groups.push([id]);
-  const menu = pair.length === 2 ? (more ?? 0) : 0;
+  // Too few controls: they stay, and only the steps can be taken.
+  const folds = pair.length === first;
+  if (!folds) for (const id of waiting) groups.push([id]);
+  const menu = folds ? (more ?? 0) : 0;
   const freed = (group: readonly string[]) =>
     group.reduce((sum, id) => sum + (widths[id] ?? 0), 0);
   // A control in the menu can lack one only while it's hidden, which the row
@@ -172,10 +179,12 @@ export function solveFold(
     groups[current]?.every((id) => hidden.has(id))
   )
     current += 1;
-  const menuAt = (count: number) => (count > 0 && pair.length === 2 ? menu : 0);
-  let full = natural - menuAt(current);
-  for (let index = 0; index < current; index += 1)
-    full += freed(groups[index] ?? []);
+  const menuAt = (count: number) => (count > 0 && folds ? menu : 0);
+  // Everything unfolded, from what is hidden now: a tool back from the menu,
+  // or on its way there again, leaves others hidden out of order.
+  let full = natural - (read.more ?? menuAt(current));
+  for (const slot of slots)
+    if (hidden.has(slot.id)) full += widths[slot.id] ?? 0;
   const cost = (count: number) => {
     let width = full + menuAt(count);
     for (let index = 0; index < count; index += 1)
@@ -200,20 +209,21 @@ export function solveFold(
     if (slot.kind === "control" && !hidden.has(slot.id)) content -= width;
     if (slot.kind === "step" && hidden.has(slot.id)) content += width;
   }
-  const holds = `${Math.round(content)}|${slots
+  const holds = `${read.kept ? 1 : 0}|${Math.round(content)}|${slots
     .filter((slot) => slot.kind === "control")
     .map((slot) => `${slot.id}:${Math.round(widths[slot.id] ?? 0)}`)
     .join(",")}`;
   const trail = state.trail;
-  // Back to where it just was, at this width and with the same content: a
-  // guess was wrong both ways, so keep the deeper fold rather than flip.
+  const candidate = groups.slice(0, target).flat();
+  // Back to a fold already tried at this width and with the same content: a
+  // guess was wrong, so keep the deeper fold rather than cycle.
   const back =
     trail?.available === available &&
     (trail.holds ?? holds) === holds &&
     target !== current &&
-    same(groups.slice(0, target).flat(), trail.hidden);
+    trail.seen.some((prior) => same(candidate, prior));
   if (back) target = Math.max(target, current);
-  const next = groups.slice(0, target).flat();
+  const next = back ? groups.slice(0, target).flat() : candidate;
   // A change across one step relearns that step's width from the next read; one
   // across more, the width not known yet, which only one of them can lack.
   const between = groups.slice(
@@ -235,8 +245,13 @@ export function solveFold(
           natural: cost(target) + (taken ? 1 : -1) * (widths[step] ?? 0),
           taken,
           guessed: taken
-            ? []
-            : between.flat().filter((id) => widths[id] === undefined),
+            ? {}
+            : Object.fromEntries(
+                between
+                  .flat()
+                  .filter((id) => kinds.get(id) === "control")
+                  .map((id) => [id, widths[id] ?? 0]),
+              ),
         };
   const changed = !same(next, state.hidden);
   // Only once every slot has folded and each width is known; the row is
@@ -268,13 +283,21 @@ export function solveFold(
     scale === state.scale
   )
     return state;
+  const continuing =
+    trail?.available === available &&
+    (trail.holds === undefined || trail.holds === holds);
+  const seen = continuing
+    ? trail.seen.some((prior) => same(state.hidden, prior))
+      ? trail.seen
+      : [...trail.seen, state.hidden]
+    : [state.hidden];
   return {
     hidden: changed ? next : state.hidden,
     widths,
     more,
     expect,
     trail: changed
-      ? { available, hidden: state.hidden }
+      ? { available, seen }
       : settling
         ? { ...trail, holds }
         : trail,
@@ -339,7 +362,10 @@ function withGap(element: Element, width: number) {
  * The fold holds while `hold` is true, a control in the row has its popup
  * open (`aria-expanded="true"`) or an element in the row asks with
  * `data-fold-hold`, as open formatting does, so folding never closes a picker,
- * menu or mode someone is using; it settles once that ends.
+ * menu or mode someone is using; it settles once that ends. What `data-fold-out`
+ * marks doesn't hold it: that is an installed plugin's tool in use, which is
+ * not among `slots`, so the rest make room for it (`kept`; see
+ * `useInstalledTools`).
  *
  * A control whose width on the row follows what it shows says so on its menu
  * row, as `data-fold-shows`; when that changes, its last width is forgotten.
@@ -353,12 +379,23 @@ export function useToolbarFold(
   hold: boolean,
   refocus: (hidden: ReadonlySet<string>) => void,
   menu?: HTMLElement | null,
+  kept = false,
+  installedButtons?: ReadonlyMap<string, readonly InstalledButton[]>,
 ): Readonly<{ hidden: ReadonlySet<string>; wraps: boolean }> {
   const [fold, setFold] = useState(unfolded);
   const key = slots.map((slot) => `${slot.kind}:${slot.id}`).join("\n");
-  const state = useRef({ fold, hold, slots, menu, hadFocus: false });
+  const state = useRef({
+    fold,
+    hold,
+    slots,
+    menu,
+    kept,
+    held: false,
+    hadFocus: false,
+  });
   state.current.fold = fold;
   state.current.menu = menu;
+  state.current.kept = kept;
   state.current.hold = hold;
   state.current.slots = slots;
   const measure = useRef<(observed: boolean) => void>(() => {});
@@ -367,9 +404,14 @@ export function useToolbarFold(
   measure.current = (observed) => {
     const element = row.current;
     const current = state.current;
-    if (!element || current.hold || element.hidden) return;
-    if (element.querySelector('[aria-expanded="true"], [data-fold-hold]'))
-      return;
+    if (!element || element.hidden) return;
+    const released = current.held;
+    current.held =
+      current.hold ||
+      [
+        ...element.querySelectorAll('[aria-expanded="true"], [data-fold-hold]'),
+      ].some((open) => !open.closest("[data-fold-out]"));
+    if (current.held) return;
     const available = element.clientWidth;
     if (!available) return;
     const before = current.fold;
@@ -377,9 +419,13 @@ export function useToolbarFold(
     element.setAttribute("data-measuring", "");
     const natural = element.scrollWidth;
     const found = new Map<string, number>();
+    // Installed tools with no button to press from the menu: not foldable.
+    const inert = new Set<string>();
     for (const slot of element.querySelectorAll("[data-fold-slot]")) {
       const id = slot.getAttribute("data-fold-slot");
-      if (id) found.set(id, (found.get(id) ?? 0) + slotWidth(slot));
+      if (id && slot.hasAttribute("data-installed-tool") && !drawsButton(slot))
+        inert.add(id);
+      else if (id) found.set(id, (found.get(id) ?? 0) + slotWidth(slot));
     }
     const button = element.querySelector<HTMLElement>(
       "[data-tool-menu]:not([hidden])",
@@ -394,8 +440,14 @@ export function useToolbarFold(
       if (slot.kind === "control" && !hidden.has(slot.id))
         live[slot.id] = found.get(slot.id) ?? 0;
     // A control in the menu whose row there draws nothing, or says what the
-    // control shows.
+    // control shows. A parked installed tool whose button stopped drawing
+    // comes back through `empty` so it stays on the row if unparking restores
+    // it instead of folding and unfolding forever.
     const empty: string[] = [];
+    for (const id of inert) {
+      if (hidden.has(id)) empty.push(id);
+      else live[id] = 0;
+    }
     const shows: Record<string, string> = {};
     for (const row of current.menu?.querySelectorAll("[data-fold-row]") ?? []) {
       const id = row.getAttribute("data-fold-row");
@@ -406,6 +458,11 @@ export function useToolbarFold(
         ?.getAttribute("data-fold-shows");
       if (id && says != null) shows[id] = says;
     }
+    // Installed tools stay mounted. The buttons they draw can change
+    // while folded, even with the menu closed.
+    for (const [id, actions] of installedButtons ?? [])
+      if (hidden.has(id) && actions.length)
+        shows[id] = JSON.stringify(actions.map((action) => action.name));
     const next = solveFold(before, current.slots, {
       natural,
       available,
@@ -413,13 +470,20 @@ export function useToolbarFold(
       ...(more ? { more } : {}),
       ...(empty.length ? { empty } : {}),
       shows,
+      kept: current.kept,
       scale: Number.parseFloat(getComputedStyle(element).fontSize) || 1,
     });
     if (next === before) return;
     current.fold = next;
     if (!same(next.hidden, before.hidden)) {
       const active = document.activeElement;
-      current.hadFocus ||= !!active && active !== document.body;
+      // A popup that held the fold may still own focus in its portal,
+      // or WebKit may already have blurred its input. If its trigger
+      // leaves on release, recover only after the popup's own return.
+      current.hadFocus ||=
+        element.contains(active) ||
+        !!current.menu?.contains(active) ||
+        (released && !active?.closest('[aria-modal="true"]'));
     }
     if (observed) flushSync(() => setFold(next));
     else setFold(next);
@@ -429,9 +493,14 @@ export function useToolbarFold(
   // The same array while what's hidden stays the same.
   const hidden = useMemo(() => new Set(fold.hidden), [fold.hidden]);
   // Each change reads again once it has rendered, still before paint, as do
-  // a released hold and a change in what can fold.
+  // a released hold and a change in what can fold. The installed tools
+  // already watch their buttons' visibility. Read when that list changes
+  // instead of measuring every style change in an animation.
   // biome-ignore lint/correctness/useExhaustiveDependencies: these re-read.
-  useLayoutEffect(() => measure.current(false), [fold, hold, key]);
+  useLayoutEffect(
+    () => measure.current(false),
+    [fold, hold, key, installedButtons],
+  );
   useLayoutEffect(() => {
     const current = state.current;
     if (!current.hadFocus) return;
@@ -442,10 +511,17 @@ export function useToolbarFold(
     const frame = requestAnimationFrame(() => {
       current.hadFocus = false;
       const active = document.activeElement;
-      if (!active || active === document.body) refocusLatest.current(hidden);
+      // Chromium can still report the button a dialog just focused for
+      // one frame after this toolbar folded it away and made it inert.
+      if (
+        !active ||
+        active === document.body ||
+        row.current?.contains(active.closest("[data-fold-parked]"))
+      )
+        refocusLatest.current(hidden);
     });
     return () => cancelAnimationFrame(frame);
-  }, [hidden]);
+  }, [hidden, row]);
   useLayoutEffect(() => {
     const element = row.current;
     if (!element) return;

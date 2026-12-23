@@ -1029,6 +1029,24 @@ export function createMessages(
         row.attachmentSourceId,
       );
       if (!decision.content.trim()) throw new Error("Message is empty");
+      // Recheck after the relay reads. A newer title would supersede even
+      // a refused edit, because Retry sends the same signed event.
+      if (
+        outbox
+          .snapshot()
+          .some(
+            ({ event, delivery }) =>
+              event.kind === 40003 &&
+              delivery !== "accepted" &&
+              delivery !== "seen" &&
+              event.tags.some(
+                ([name, id]) => name === "e" && id === original.id,
+              ),
+          )
+      )
+        throw new Error(
+          "Finish or discard the pending edit before changing the message display.",
+        );
       return outbox.send({
         kind: 40003,
         content: decision.content,

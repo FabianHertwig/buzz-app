@@ -13,7 +13,11 @@ import {
   type UnreadGates,
 } from "./community-unread";
 import { soloConversation } from "../../bundled/focus/status";
-import type { ActivityRow, ActivityTotals } from "../relay/activity-api";
+import type {
+  ActivityRow,
+  ActivityTarget,
+  ActivityTotals,
+} from "../relay/activity-api";
 import type { ActivityState } from "../relay/activity-store";
 
 const viewer = "a".repeat(64);
@@ -1006,4 +1010,163 @@ it("counts manual unread on unmuted DM and Solo chats as attention, but not mute
 
   fake.membership({ id: "solo", members: [viewer], channelType: "stream" });
   expect(state()).toEqual({ unread: true, attention: 0 });
+});
+
+// Each tag counts once, as the NIP-RS badge counts it: under its own unread
+// DM, solo chat or thread, or by itself when no such row counts it.
+it.each<{
+  tag: string;
+  focus: boolean;
+  /** Whether this session holds the tag's message. */
+  held?: boolean;
+  row: Partial<ActivityRow> & Pick<ActivityRow, "kind">;
+  /** An unread row left in the list that the relay no longer counts. */
+  old?: Pick<ActivityRow, "kind" | "id">;
+  attention: number;
+}>([
+  { tag: "a DM", focus: false, row: { kind: "dm" }, attention: 1 },
+  { tag: "a solo chat", focus: false, row: { kind: "solo" }, attention: 1 },
+  {
+    tag: "a thread reply",
+    focus: false,
+    row: { kind: "thread", rootId: "root" },
+    attention: 1,
+  },
+  {
+    tag: "a thread reply, beside an old thread,",
+    focus: false,
+    row: { kind: "thread", rootId: "root" },
+    old: { kind: "thread", id: "old" },
+    attention: 1,
+  },
+  { tag: "a channel", focus: true, row: { kind: "channel" }, attention: 1 },
+  {
+    tag: "a channel that was a solo chat",
+    focus: true,
+    row: { kind: "channel" },
+    old: { kind: "solo", id: "here" },
+    attention: 1,
+  },
+  {
+    tag: "a muted channel",
+    focus: true,
+    row: { kind: "channel", unread: false, muted: true },
+    attention: 1,
+  },
+  {
+    tag: "a blocked channel",
+    focus: true,
+    row: { kind: "channel", channelId: "blocked" },
+    attention: 0,
+  },
+  {
+    tag: "a thread read up to an earlier message",
+    focus: false,
+    row: { kind: "thread", rootId: "root", unread: false },
+    attention: 1,
+  },
+  {
+    tag: "a muted channel, its message not held,",
+    focus: false,
+    held: false,
+    row: { kind: "channel", unread: false, muted: true },
+    attention: 1,
+  },
+])(
+  "on /buzz/v1, a tag in $tag counts $attention (focus: $focus)",
+  ({ focus, held = true, row, old, attention }) => {
+    const fake = fakeSession();
+    const channelId = row.channelId ?? "here";
+    const { rootId, kind, unread = true } = row;
+    const id = rootId ?? channelId;
+    const state: ActivityState = {
+      ...relayState(relayTotals({ [kind]: Number(unread), mention: 1 })),
+      rows: new Map(
+        [
+          { ...row, id, unread },
+          ...(old ? [{ ...old, unread: true }] : []),
+        ].map((row) => [
+          `${row.kind}:${row.id}`,
+          { ...row, channelId } as ActivityRow,
+        ]),
+      ),
+      mentions: ["tag"],
+    };
+    Object.assign(fake.session, {
+      relayActivity: {
+        mode: "on",
+        snapshot: () => state,
+        subscribe: signal().subscribe,
+        messageScope: () => (held ? { channelId, rootId } : undefined),
+        eventsRevision: () => 0,
+      },
+    });
+    const published = observe(fake, (id) => !focus || id !== "blocked");
+    fake.join("here", "blocked");
+    expect(published()).toEqual({ unread: attention > 0, attention });
+  },
+);
+
+it("on /buzz/v1, a tag is placed when its message arrives, DM tags only when hidden DMs explain the relay's total, and tags past 99 by id", () => {
+  const fake = fakeSession();
+  const changes = signal();
+  const visibility = signal();
+  let hidden: string[] = [];
+  let revision = 0;
+  const scopes = new Map<string, ActivityTarget>();
+  const dm = { kind: "dm", id: "dm", channelId: "dm", unread: true };
+  let state: ActivityState = {
+    ...relayState(relayTotals({ dm: 1, mention: 1 })),
+    rows: new Map([["dm:dm", dm as ActivityRow]]),
+    mentions: ["tag0"],
+  };
+  Object.assign(fake.session, {
+    channelLifecycle: {
+      snapshot: () => ({ hidden }),
+      subscribe: visibility.subscribe,
+    },
+    relayActivity: {
+      mode: "on",
+      snapshot: () => state,
+      subscribe: changes.subscribe,
+      messageScope: (id: string) => scopes.get(id),
+      eventsRevision: () => revision,
+    },
+  });
+  const published = observe(fake, () => true);
+  fake.channelType("dm", "dm");
+  expect(published()).toEqual({ unread: true, attention: 2 });
+
+  scopes.set("tag0", { channelId: "dm" });
+  revision++;
+  fake.set("dm", {});
+  expect(published()).toEqual({ unread: true, attention: 1 });
+
+  // The relay leaves one tag out of its total. That could be the DM's, hidden on
+  // another device, until this session can tell which one it is.
+  state = { ...state, mentions: ["tag0", "tag1"] };
+  changes.emit();
+  expect(published()).toEqual({ unread: true, attention: 2 });
+  scopes.set("tag1", { channelId: "away" });
+  hidden = ["away"];
+  visibility.emit();
+  expect(published()).toEqual({ unread: true, attention: 1 });
+
+  // The relay's total stops at 99: 99 tags in one thread, 3 in its channel.
+  fake.channelType("team", "stream");
+  const thread = { kind: "thread", id: "root", channelId: "team" };
+  const mentions = Array.from({ length: 102 }, (_, i) => `tag${i}`);
+  mentions.forEach((id, i) => {
+    scopes.set(id, { channelId: "team", ...(i < 99 && { rootId: "root" }) });
+  });
+  state = {
+    ...state,
+    totals: relayTotals({ thread: 1, mention: 99 }),
+    rows: new Map([
+      ["thread:root", { ...thread, unread: true } as ActivityRow],
+    ]),
+    mentions,
+  };
+  changes.emit();
+  expect(published()).toEqual({ unread: true, attention: 4 });
 });

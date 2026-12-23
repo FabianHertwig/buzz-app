@@ -21,6 +21,7 @@ import { setRememberAgentsPreference } from "./mention-preferences";
 import { type SheetReveal, SheetRevealContext } from "./sheet-reveal";
 import { useMissingThreadRoot } from "./missing-thread-roots";
 import { selectNewestMessage } from "./message-selection";
+import { useShownThread } from "./MessageEditScope";
 import type { MessageRowProps } from "./MessageRow";
 import type { MessageComposerProps } from "./MessageComposer";
 import { createAgentLibrary } from "../agents/library";
@@ -71,7 +72,11 @@ vi.mock("./MessageRow", () => ({
     onOpenMediaReview,
     branchSummary,
   }: MessageRowProps & { branchSummary?: ReactNode }) => (
-    <article data-message-id={row.id} data-scope={scope}>
+    <article
+      data-message-id={row.id}
+      data-scope={scope}
+      data-shown-thread={useShownThread()}
+    >
       <span>{row.content}</span>
       <button type="button" onClick={() => onReply?.(row.id)}>
         Reply to {row.content}
@@ -227,9 +232,16 @@ function messagesHarness(
   const ensure = vi.fn(async () => {});
   const profiles = new Map();
   const agents = { snapshot: readyAgentChoices([]) };
+  let incoming: Parameters<RelaySession["subscribeIncoming"]>[0] | undefined;
   const session = {
     viewer,
     thread,
+    subscribeIncoming(listener: typeof incoming) {
+      incoming = listener;
+      return () => {
+        incoming = undefined;
+      };
+    },
     profiles: { ensure, snapshot: () => profiles, subscribe: () => () => {} },
     agentChoices: {
       ...createAgentLibrary(undefined).queries,
@@ -318,11 +330,23 @@ function messagesHarness(
     get element() {
       return element;
     },
-    render(strict = false) {
+    render(strict = false, live?: ChannelMessage) {
       act(() => {
         published = { ...snapshot };
         for (const view of views)
           for (const listener of view.listeners) listener();
+        if (live)
+          incoming?.([
+            {
+              channelId: live.channelId,
+              threadRootId: live.threadRootId ?? row.id,
+              messageId: live.id,
+              authorId: live.authorId,
+              createdAt: live.createdAt,
+              previewContent: live.content,
+              ...(live.relayedFrom && { relayedFrom: live.relayedFrom.agent }),
+            },
+          ]);
       });
       if (!mounted) {
         const panel = tree();
@@ -923,6 +947,19 @@ it("confirms a root missing only when the relay answered without it", () => {
   } finally {
     missing.unmount();
   }
+});
+it("tells its messages their thread when opened at a reply", () => {
+  const h = messagesHarness();
+  h.props.messageId = "reply";
+  h.snapshot.replies = [
+    { ...row, id: "reply", content: "reply", threadRootId: row.id },
+  ];
+  h.render();
+  for (const text of ["root", "reply"])
+    expect(screen.getByText(text).closest("article")).toHaveAttribute(
+      "data-shown-thread",
+      row.id,
+    );
 });
 it("scopes its reading leases to its thread while the original is unavailable", () => {
   const h = messagesHarness();
@@ -5192,6 +5229,11 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
   localStorage.clear();
   setThreadTitlePresentation("scope", "channel", "gutter");
   const h = messagesHarness();
+  // jsdom doesn't display native popovers.
+  const showPopover = HTMLElement.prototype.showPopover;
+  HTMLElement.prototype.showPopover = function () {
+    this.style.display = "block";
+  };
   try {
     const topRelay1 = {
       ...threadReply("1", row.id),
@@ -5238,14 +5280,53 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
       content: "Nested branch relay",
       relayedFrom: { agent: "nova", verified: true },
     };
-    h.snapshot.replies = [topRelay1, topRelay2, branchParent, nestedRelay];
-    h.render();
+    const earlier = { ...threadReply("0", row.id), createdAt: 1 };
+    function renderRelays(relays: ChannelMessage[], live?: ChannelMessage) {
+      h.snapshot.replies = [earlier, ...relays, branchParent, nestedRelay];
+      h.render(false, live);
+    }
+    renderRelays([]);
+    // A reconnect can fill a gap without changing the thread's ready status.
+    renderRelays([topRelay1]);
+    expect(screen.queryByText(/First relayed reply/)).toBeNull();
 
-    // First-level replyless relays fold into ONE gutter mark while reply-bearing and nested relays stay visible inline.
-    const mark = screen.getByRole("button", { name: "2 updates" });
+    // Verification folds an existing reply silently.
+    const pending = {
+      ...topRelay2,
+      id: "6".repeat(64),
+      content: "Pending report",
+      relayedFrom: { agent: "nova", verified: false },
+    };
+    renderRelays([topRelay1, pending], pending);
+    expect(screen.getByText("Pending report")).toBeVisible();
+    const verified = {
+      ...pending,
+      relayedFrom: { agent: "nova", verified: true },
+    };
+    renderRelays([topRelay1, verified]);
+    expect(screen.queryByText("Pending report")).toBeNull();
+
+    const newest = { ...topRelay2, createdAt: 4 };
+    renderRelays([topRelay1, verified, newest], newest);
+    const arrival = screen.getByRole("button", {
+      name: /Show message: .*Second relayed reply/,
+    });
+    expect(arrival).toBeVisible();
+
+    // The next live update can be timestamped before the previous one.
+    const delayed = {
+      ...topRelay2,
+      id: "7".repeat(64),
+      content: "Delayed report",
+    };
+    renderRelays([topRelay1, verified, delayed, newest], delayed);
+    expect(
+      screen.getByRole("button", { name: /Show message: .*Delayed report/ }),
+    ).toBeVisible();
+    expect(arrival).toBeVisible();
+    const mark = screen.getByRole("button", { name: "4 updates" });
     expect(mark).toBeVisible();
     expect(screen.queryByText(/First relayed reply/)).toBeNull();
-    expect(screen.queryByText(/Second relayed reply/)).toBeNull();
     // Reply-bearing top-level relay remains visible inline.
     expect(screen.getByText("Relayed parent with child")).toBeVisible();
     // Expanding the branch shows the nested relay inline (never a nested gutter mark).
@@ -5255,11 +5336,12 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
       1,
     );
 
-    // Expanding the gutter mark reveals the two relays inside the tray;
+    // Expanding the gutter mark reveals the relays inside the tray;
     // pressing Escape inside the tray collapses it without closing the thread.
     fireEvent.click(mark);
+    expect(arrival).not.toBeInTheDocument();
     expect(mark).toHaveAttribute("aria-expanded", "true");
-    const tray = screen.getByRole("region", { name: "2 updates" });
+    const tray = screen.getByRole("region", { name: "4 updates" });
     const replyButton = within(tray).getByRole("button", {
       name: /Reply to .*First relayed reply/,
     });
@@ -5273,7 +5355,43 @@ it("folds first-level verified relays into gutter marks in thread gutter mode wh
     fireEvent.keyDown(replyButton, { key: "Escape" });
     expect(mark).toHaveAttribute("aria-expanded", "false");
     expect(screen.getByText("Relayed parent with child")).toBeVisible();
+
+    // Closing the tray can leave a scrollable thread at the bottom without
+    // another scroll event before the next delivery.
+    expect(h.element.scrollTop).toBeGreaterThan(0);
+    expect(h.element.scrollTop + h.element.clientHeight).toBe(
+      h.element.scrollHeight,
+    );
+    const afterClose = {
+      ...topRelay2,
+      id: "8".repeat(64),
+      createdAt: 5,
+      content: "Report after closing",
+    };
+    h.snapshot.replies = [...h.snapshot.replies, afterClose];
+    h.render(false, afterClose);
+    const preview = screen.getByRole("button", {
+      name: /Show message: .*Report after closing/,
+    });
+    expect(preview).toBeVisible();
+    act(() => preview.focus());
+    expect(preview).toHaveFocus();
+    h.scroll(1000);
+    expect(preview).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /Report after closing/ }),
+    ).toHaveFocus();
+    const whileReading = {
+      ...topRelay2,
+      id: "5".repeat(64),
+      createdAt: 6,
+      content: "Newer report",
+    };
+    h.snapshot.replies = [...h.snapshot.replies, whileReading];
+    h.render(false, whileReading);
+    expect(screen.queryByText("Newer report")).toBeNull();
   } finally {
+    HTMLElement.prototype.showPopover = showPopover;
     h.unmount();
     localStorage.clear();
   }

@@ -679,8 +679,6 @@ export type AgentHandle = Readonly<{
   threadsApart?(channel: string): boolean | undefined;
   /** Whether `root` in `channel` is a saved routed-subthread anchor for this agent. */
   isRoutedSubthread?(channel: string, root: string): boolean;
-  /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
-  isTaskThread?(channel: string, root: string): boolean;
   /** On a run's handle only: as `BuzzClient.quietOwnerMentions`. */
   quietOwnerMentions?(
     channel: string,
@@ -1745,6 +1743,9 @@ export type AgentsSnapshot = Readonly<{
   /** Whether the selected community's config channels are up, so a new team
    * made there syncs. What `teamHere` says of a new team changes with it. */
   syncsTeams?: boolean;
+  /** Whether the viewer's agent records in the selected community have been
+   * read. Until then `agents` may lack hosted ones and ones on other devices. */
+  agentsRead?: boolean;
   error?: string;
 }>;
 export type { Carry, Team };

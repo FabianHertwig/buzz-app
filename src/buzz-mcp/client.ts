@@ -105,8 +105,14 @@ export type ThreadTabs = Readonly<{
   /** False when the thread already has a tab there. */
   open(channel: string, root: string): boolean;
   close(channel: string, root: string): "closed" | "missing" | "shown";
-  /** An empty name restores the automatic title; false when it has no tab. */
-  rename(channel: string, root: string, name: string): boolean;
+  /** An empty name restores the automatic title. "loading" when its only
+   * tab is a link's whose thread hasn't loaded, so it takes no name yet;
+   * "unsaved" when the name can't be saved, so the tab keeps its old one. */
+  rename(
+    channel: string,
+    root: string,
+    name: string,
+  ): "renamed" | "missing" | "loading" | "unsaved";
 }>;
 export type Memory = Readonly<{
   slug: string;
@@ -169,8 +175,6 @@ export interface BuzzClient {
   threadsApart?(channel: string): boolean | undefined;
   /** An exact, saved routed-subthread anchor for this agent. */
   isRoutedSubthread?(channel: string, root: string): boolean;
-  /** @deprecated Use `isRoutedSubthread`; kept for plugins written against older hosts. */
-  isTaskThread?(channel: string, root: string): boolean;
   /** Whether a mention of the agent's owner in this conversation (`root`
    * names its thread as the message's own tags do, or the message itself; a
    * top-level post has none; the host resolves it further through the

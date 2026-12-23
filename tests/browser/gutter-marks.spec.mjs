@@ -38,7 +38,11 @@ for (const density of ["default", "compact"]) {
     browserName,
     page,
   }) => {
-    if (density === "compact") await page.clock.install();
+    const tab =
+      browserName === "webkit" && process.platform === "darwin"
+        ? "Alt+Tab"
+        : "Tab";
+    await page.clock.install();
     await page.setViewportSize({ width: 860, height: 700 });
     await page.goto(`/tests/fixtures/activity-groups.html?thread-title&gutter`);
     await page
@@ -74,20 +78,52 @@ for (const density of ["default", "compact"]) {
       // Crossing from the mark into the card must keep the row actionable.
       await previewRow.hover();
       if (width === 860) {
+        // Stay on the row through the hover grace period, then hold time
+        // still so a quick keyboard return races the pointer leaving.
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
         await previewRow.click();
         await expect(mark).toBeFocused();
         await expect(page.locator("output")).toHaveText(
           `Opened thread ${density === "compact" ? "2".repeat(64) : "activity-3"}`,
         );
         await page.mouse.move(0, 0);
+        // The fixture records the open but never returns focus. A user can
+        // still Tab back into the preview before any automatic handoff.
+        await page.keyboard.press(`Shift+${tab}`);
+        await page.keyboard.press(tab);
+        // Let the previous hover's delayed close fire after keyboard entry.
+        await page.clock.runFor(100);
+        await page.clock.resume();
+        await expect(mark).toBeFocused();
+        await expect(previewRow).toBeVisible();
+        await page.keyboard.press(tab);
+        await expect(previewRows.first()).toBeFocused();
+        await page.keyboard.press("Escape");
+        await expect(previewRows).toHaveCount(0);
         // The fixture's output moves history. Finish that reflow before
         // starting a fresh hover rest on the mark at its new position.
         await virtuaIdle(page, history);
+        await expect(mark).toBeFocused();
         await hoverRow(page, mark, history);
         await expect(previewRow).toBeVisible();
+        // Returning focus to the mark alone does not pin a hover preview.
+        await page.mouse.move(0, 0);
+        await expect(previewRows).toHaveCount(0);
+        await hoverRow(page, mark, history);
+        await expect(previewRow).toBeVisible();
+        // Cover leaving just before and just after Tab across the two layouts.
+        await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+        if (density === "default") await page.mouse.move(0, 0);
+        await page.keyboard.press(tab);
+        await expect(previewRows.first()).toBeFocused();
+        if (density === "compact") await page.mouse.move(0, 0);
+        await page.clock.runFor(300);
+        await page.clock.resume();
+        await expect(previewRows.first()).toBeFocused();
       }
       await page.keyboard.press("Escape");
       await expect(previewRows).toHaveCount(0);
+      if (width === 860) await expect(mark).toBeFocused();
       await mark.click();
       await expect(previewRows).toHaveCount(0);
       await expect(
@@ -135,6 +171,26 @@ for (const density of ["default", "compact"]) {
       }
     }
     if (density === "default") {
+      // After collapse, returning by keyboard works without moving the mouse.
+      // Crossing from one preview to the next must keep the new one open.
+      await page.keyboard.press(`Shift+${tab}`);
+      await page.keyboard.press(tab);
+      const left = page.getByRole("button", {
+        name: /^Open thread: Third title/,
+      });
+      await expect(left).toBeVisible();
+      await page.keyboard.press(tab);
+      await expect(left).toBeFocused();
+      await page.keyboard.press(tab);
+      await expect(marks.last()).toBeFocused();
+      await expect(left).toHaveCount(0);
+      await page.keyboard.press(tab);
+      await expect(
+        page.getByRole("button", {
+          name: /^Open thread: Thread title fixture/,
+        }),
+      ).toBeFocused();
+      await page.keyboard.press("Escape");
       await marks.first().click({ modifiers: ["Meta"] });
       await expect(page.getByText("Opened thread activity-3")).toBeVisible();
     }
@@ -164,10 +220,6 @@ for (const density of ["default", "compact"]) {
     const firstTitle = history.getByRole("button", {
       name: /^Thread by .*: Thread title fixture\./,
     });
-    const tab =
-      browserName === "webkit" && process.platform === "darwin"
-        ? "Alt+Tab"
-        : "Tab";
     if (density === "default") await page.keyboard.press(tab);
     await page.keyboard.press(tab);
     await expect(firstTitle).toBeFocused();
@@ -747,6 +799,124 @@ for (const reducedMotion of ["no-preference", "reduce"]) {
     expect(preview.y + preview.height).toBeLessThanOrEqual(composer.y);
   });
 }
+
+test("unread replies replace the gutter preview time on hover and keyboard focus", async ({
+  browserName,
+  page,
+}) => {
+  await page.setViewportSize({ width: 360, height: 620 });
+  await page.goto(
+    "/tests/fixtures/activity-groups.html?thread-title&gutter&new-messages=activity-3",
+  );
+  await page.getByRole("button", { name: "Compact", exact: true }).click();
+  const history = page.getByRole("region", { name: "Channel message history" });
+  await virtuaIdle(page, history);
+  const mark = history.locator("[data-gutter-side]").first();
+  const unread = page.getByRole("button", {
+    name: /^Open thread: Thread title fixture/,
+  });
+  const read = page.getByRole("button", {
+    name: /^Open thread: Second thread/,
+  });
+  const time = unread.getByText(/\d+:\d\d/);
+  const count = unread.getByText(/3\+ unread/i);
+  const tab =
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab";
+
+  await hoverRow(page, mark, history);
+  await expect(time).toBeVisible();
+  await expect(count).toBeHidden();
+  await unread.hover();
+  await expect(count).toBeVisible();
+  await expect(time).toBeHidden();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await read.hover();
+  await expect(read.getByText(/\d+:\d\d/)).toBeVisible();
+  await expect(time).toBeVisible();
+  await expect(count).toBeHidden();
+
+  await page.mouse.move(0, 0);
+  await expect(unread).toHaveCount(0);
+  await page.keyboard.press(tab);
+  await mark.focus();
+  await expect(unread).toBeVisible();
+  await page.keyboard.press(tab);
+  await expect(unread).toBeFocused();
+  await expect(count).toBeVisible();
+  await expect(time).toBeHidden();
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await page.keyboard.press(tab);
+  await expect(read).toBeFocused();
+  await expect(time).toBeVisible();
+  await expect(count).toBeHidden();
+});
+
+test("keyboard focus follows the gutter mark when an arrival replaces its preview", async ({
+  browserName,
+  page,
+}) => {
+  await page.goto(
+    "/tests/fixtures/activity-groups.html?thread-title&gutter&end-mark&relayed-neighbor&live-arrivals",
+  );
+  await page.getByRole("button", { name: "Bubbles", exact: true }).click();
+  const history = page.getByRole("region", { name: "Channel message history" });
+  await virtuaIdle(page, history);
+  const mark = history.locator("[data-gutter-side]");
+  const title = page.getByRole("button", {
+    name: /^Open thread: Thread title fixture/,
+  });
+  const arrival = page.locator('[data-gutter-arrival="active"]');
+  const tab =
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab";
+  await page.keyboard.press(tab);
+  await mark.focus();
+  await expect(mark).toHaveAttribute("data-gutter-side", "right");
+  await expect(title).toBeVisible();
+
+  // Deliver without moving focus to the fixture controls. The first arrival
+  // keeps the mark on the right. A verified relay moves the group left.
+  for (const [name, side] of [
+    ["Arrive own", "right"],
+    ["Arrive relay", "left"],
+  ]) {
+    await page.keyboard.press(tab);
+    await expect(title).toBeFocused();
+    await page
+      .getByRole("button", { name })
+      .evaluate((button) => button.click());
+    await expect(arrival).toBeVisible();
+    await expect(mark).toHaveAttribute("data-gutter-side", side);
+    await expect(mark).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(arrival).toHaveCount(0);
+    await expect(title).toHaveCount(0);
+    await expect(mark).toBeFocused();
+
+    await page.keyboard.press(`Shift+${tab}`);
+    await page.keyboard.press(tab);
+    await expect(mark).toBeFocused();
+    await expect(title).toBeVisible();
+  }
+
+  // The preview lives outside the history. Its focused row still owns the run.
+  const second = page.getByRole("button", {
+    name: /^Open thread: Second thread title/,
+  });
+  await page.keyboard.press(tab);
+  await expect(title).toBeFocused();
+  await page.keyboard.press(tab);
+  await expect(second).toBeFocused();
+  await page.mouse.move(400, 300);
+  await wheel(page, -4000, history);
+  await expect(mark).not.toBeInViewport();
+  await expect(second).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(mark).toBeFocused();
+});
 
 test("live gutter arrivals reveal in a clamped seam callout with R1 rim, hover pause, burst coalescing, and scrolled-up silence", async ({
   browserName,

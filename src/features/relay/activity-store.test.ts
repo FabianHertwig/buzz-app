@@ -1,6 +1,7 @@
 import { afterEach, expect, test, vi } from "vitest";
 import { FOCUS_SYNC_FLOOR_MS } from "./activity-binding";
 import {
+  type ActivityStore,
   LIST_MAX_ROWS,
   MAX_HELD_INTENTS,
   MAX_SEND_ATTEMPTS,
@@ -430,6 +431,61 @@ test("a live message follows the contract's rule for each row", async () => {
   const mine = { ...message, id: hex("e"), pubkey: ME, own: true };
   store.observe({ ...mine, sentHere: true });
   expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+});
+
+test("a message you send leaves a row marked unread from a message unread until the relay says", async () => {
+  const mine = {
+    ...message,
+    id: hex("e"),
+    pubkey: ME,
+    own: true,
+    sentHere: true,
+  };
+  const marked = { ...conversationRow(CHANNEL), unread_from: message.id };
+  const page = (unread: boolean) => ({
+    rows: [
+      {
+        ...conversationRow(CHANNEL, { unread, preview: mine.id, author: ME }),
+        unread_from: unread ? message.id : null,
+      },
+    ],
+    totals: totals({ channel: unread ? 1 : 0 }),
+    marker: "100.6",
+  });
+  const unread = (store: ActivityStore) =>
+    row(store, `channel:${CHANNEL}`)?.unread;
+  // The relay can clear the mark and still name its message: then your
+  // message read the row.
+  for (const kept of [true, false]) {
+    const { relay, store } = loaded([marked]);
+    await store.sync();
+    relay.read(page(kept));
+    store.observe(mine);
+    expect(unread(store)).toBe(true);
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(1));
+    expect(unread(store)).toBe(kept);
+  }
+  // Sent while the read that brings another device's mark is under way.
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  const gate = holdReads(relay);
+  relay.read({
+    rows: [marked],
+    totals: totals({ channel: 1 }),
+    marker: "100.6",
+  });
+  relay.read(page(false));
+  void store.sync();
+  await gate.arrived();
+  store.observe(mine);
+  gate.release();
+  await gate.arrived();
+  expect(unread(store)).toBe(true);
+  gate.release();
+  await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(2));
+  expect(unread(store)).toBe(false);
 });
 
 test("your own message from elsewhere leaves its rows as they were, and the relay says whether it read them", async () => {
@@ -2304,17 +2360,23 @@ test("flushHeld does not retry an older unknown mark_through superseded by a lat
 
   await store.send([
     through(CHANNEL, hex("a")),
-    { type: "mark_unread", target: { channelId: CHANNEL } },
+    { type: "mark_read", target: { channelId: CHANNEL }, messageId: hex("a") },
+    {
+      type: "mark_unread",
+      target: { channelId: CHANNEL },
+      messageId: hex("a"),
+    },
   ]);
-  // Opposite-direction writes on the same scope serialize: batch 1 sends mark_through first,
-  // retries if unknown, and only sends mark_unread once mark_through settles.
-  relay.write({ outcomes: ["unknown"], rows: [] });
+  // Opposite-direction writes on the same scope serialize: batch 1 sends the reads first,
+  // retries one left unknown, and only sends mark_unread once they settle.
+  relay.write({ outcomes: ["unknown", "unknown"], rows: [] });
   store.setNipRsSettled(true);
   store.setCarried(true);
   await store.whenFlushed();
-  expect(store.heldCount).toBe(2);
-  expect(intentTypes(relay)).toEqual([["mark_through"]]);
+  expect(store.heldCount).toBe(3);
+  expect(intentTypes(relay)).toEqual([["mark_through", "mark_read"]]);
 
+  relay.write({ outcomes: ["applied", "unknown"], rows: [] });
   relay.write(applied(1));
   relay.write(applied(1, [conversationRow(CHANNEL, { unread: true })]));
   relay.read({ rows: [], totals: null, marker: "100.6" });
@@ -2322,19 +2384,21 @@ test("flushHeld does not retry an older unknown mark_through superseded by a lat
   await store.whenFlushed();
   expect(store.heldCount).toBe(0);
   expect(intentTypes(relay)).toEqual([
-    ["mark_through"],
-    ["mark_through"],
+    ["mark_through", "mark_read"],
+    ["mark_through", "mark_read"],
+    ["mark_read"],
     ["mark_unread"],
   ]);
 
-  // Independent mark_read intents on the same channel batch together and retry unknowns.
+  // Independent intents on the same channel batch together and retry unknowns.
   const writesAfterSerialize = relay.writes().length;
   store.setCarried(false);
   await store.send([
     { type: "mark_read", target: { channelId: CHANNEL }, messageId: hex("a") },
     { type: "mark_read", target: { channelId: CHANNEL }, messageId: hex("b") },
+    { type: "mark_unread", target: { channelId: CHANNEL } },
   ]);
-  relay.write({ outcomes: ["unknown", "applied"], rows: [] });
+  relay.write({ outcomes: ["unknown", "applied", "applied"], rows: [] });
   store.setCarried(true);
   await store.whenFlushed();
   expect(store.heldCount).toBe(1);
@@ -3049,4 +3113,32 @@ test("a failed IndexedDB open keeps the legacy list and retries, and a purge rem
     "idb delete failed",
   );
   expect(ls.has(`buzz-activity-flags-v1:${scope}`)).toBe(false);
+});
+
+test("unread mentions follow the relay's totals and survive a restart", async () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  const store = createTestStore({ host: relay.host, storage });
+  const since = (extra: Record<string, unknown>) =>
+    relay.read({ rows: [], totals: null, marker: "101.0", ...extra });
+
+  // A first page does not name them.
+  relay.read(firstPage([], { totals: totals({ mention: 1 }) }));
+  await store.sync();
+  expect(store.snapshot().mentions).toBeUndefined();
+  since({
+    totals: totals({ mention: 1 }),
+    unread_mentions: { ids: [hex("1")], after: 1 },
+  });
+  await store.sync();
+
+  const restarted = createTestStore({ host: relay.host, storage });
+  since({ unread_mentions: null });
+  await restarted.sync();
+  expect(restarted.snapshot().mentions).toEqual([hex("1")]);
+
+  // An older relay's new totals name none, so the old ids no longer fit.
+  since({ totals: totals({ mention: 2 }) });
+  await restarted.sync();
+  expect(restarted.snapshot().mentions).toBeUndefined();
 });

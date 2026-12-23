@@ -214,8 +214,8 @@ export type ComposerTool = Readonly<{
    * The tool as a row of the menu a narrow composer folds its secondary
    * tools into. Once the tool has folded the host mounts this inside that
    * menu instead of `component`, with the same props and `Row` to draw with;
-   * otherwise it mounts `component`. A tool without it keeps its place on the
-   * folded toolbar, since the host can't act for it.
+   * otherwise it mounts `component`. An installed plugin's tool folds into a
+   * row the host draws instead, which presses the tool's own button.
    *
    * The plugin owns the row's words and whether it shows: render nothing for
    * no row. The host owns layout, focus and keyboard, and keeps rows mounted,

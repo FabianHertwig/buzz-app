@@ -129,8 +129,8 @@ export type UnreadSnapshot = Readonly<{
   coverage: "unknown" | "observed";
   freshness: "unknown" | "observed" | "stale";
   manual: "none" | "local-only" | "remote";
-  /** Messages in this target that this device marked unread (device-only, never
-   * sent anywhere), and how many of them count as attention. Part of the
+  /** Messages in this target that this device marked unread (this saved mark
+   * is device-only), and how many of them count as attention. Part of the
    * snapshot's equality, so a mark alone notifies. Absent when none. */
   marked?: Readonly<{ count: number; attention: number }>;
   /** Channel targets: `false` when the relay lists the channel with no
@@ -377,14 +377,14 @@ export interface UnreadCapability {
    * unread on a later step's target, even one queued behind an earlier step,
    * rejects that step and stops the rest. */
   markReadThrough(
-    steps: readonly Readonly<{ target: ReadTarget; messageId: string }>[],
+    steps: InboxItem["readThrough"],
   ): Promise<readonly ReadMutationResult[]>;
   /** `markReadThrough`'s steps, each saved when its caller runs it, so a
    * caller can check between steps and retry one. The cut is still the
    * preparing call's: running a step again cannot clear a newer Mark as
    * unread on its target. Run them in order. */
   prepareReadThrough(
-    steps: readonly Readonly<{ target: ReadTarget; messageId: string }>[],
+    steps: InboxItem["readThrough"],
   ): readonly (() => Promise<ReadMutationResult>)[];
   /** Explicit read of these verified top-level messages in one save, as the
    * reader's catch-up reads a channel bottom: the channel catch-up mark reads
@@ -445,8 +445,25 @@ export interface UnreadCapability {
   markAllChannelsRead(
     channelIds?: ReadonlySet<string>,
   ): Promise<readonly ReadMutationResult[]>;
-  markUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
-  clearUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
+  /** `viewRoot` names the thread a message was marked in. A thread's first
+   * message, or a reply also sent to the channel, can be marked from either
+   * place, and only that place becomes unread on other devices. */
+  markUnreadLocal(
+    target: ReadTarget,
+    viewRoot?: string,
+  ): Promise<ReadMutationResult>;
+  /** Undoes a read of one message. Unlike `markUnreadLocal`, it stays on this
+   * device: the relay can only mark everything from a message on unread. */
+  undoMessageRead(
+    target: Extract<ReadTarget, { kind: "message" }>,
+  ): Promise<ReadMutationResult>;
+  /** With `revision`, from saving the mark, or `opened` for one saved before
+   * this window opened, a newer mark, or none left to clear, is left alone,
+   * with no result. */
+  clearUnreadLocal(
+    target: ReadTarget,
+    revision?: number | "opened",
+  ): Promise<ReadMutationResult | undefined>;
   readonly syncedManualUnread: false;
 }
 /** How far before the newest event a batch already returned a repair reads
@@ -1798,6 +1815,9 @@ export function createUnread({
     if (closed || !allowed(channelId)) return unknown;
     indexEvidence();
     const event = events.get(messageId);
+    // A mark outlives its message being dropped from memory.
+    if (!event && reads.localUnread(`msg:${messageId}`))
+      return Object.freeze({ ...unknown, marked: true });
     if (!event || channelOf(event) !== channelId || !contentKind(event))
       return unknown;
     const entry = byId.get(messageId);
@@ -2757,8 +2777,9 @@ export function createUnread({
           entries.sort((a, b) => order(a.event, b.event));
           const project = (
             entries: readonly Evidence[],
-            timeline = false,
+            view: "all" | "mentions",
           ): InboxItem | undefined => {
+            const timeline = view === "all" && id === channel.id && session;
             const latest = entries[entries.length - 1];
             if (!latest) return;
             // The row shows its newest message, matching its time; opening
@@ -2807,7 +2828,7 @@ export function createUnread({
                   };
             // A DM reads its channel, and a session's top-level timeline reads
             // with one catch-up (`markTimelineRead`), not a step per message.
-            const readThrough: { target: ReadTarget; messageId: string }[] =
+            const readThrough: InboxItem["readThrough"][number][] =
               dm || timeline
                 ? []
                 : entries
@@ -2832,6 +2853,7 @@ export function createUnread({
                   rootId: lastReply.rootId,
                 },
                 messageId: lastReply.event.id,
+                ...(view === "all" && { wholeItem: true as const }),
               });
             const shownRow = rowsById.get(shown.id);
             return Object.freeze({
@@ -2917,13 +2939,14 @@ export function createUnread({
               ),
             });
           };
-          const item = project(entries, id === channel.id && session);
+          const item = project(entries, "all");
           if (item)
             contribution.push(
               Object.freeze({
                 ...item,
                 mention: project(
                   entries.filter((entry) => category(entry, dm) === "mention"),
+                  "mentions",
                 ),
               }),
             );
@@ -3959,6 +3982,25 @@ export function createUnread({
     }
     if (changed.size) publish(changed);
   }
+  /** Drops a held row; an edit or deletion takes the messages it names. */
+  function drop(event: RelayEvent, affected: Set<string>) {
+    if (!events.delete(event.id)) return;
+    unedited.delete(event.id);
+    bytes -= eventBytes(event);
+    const channel = channelOf(event);
+    if (channel) {
+      affected.add(channel);
+      invalidateChannelFold(channel);
+    }
+    if (contentKind(event)) {
+      if (channel) narrowed.add(channel);
+      return;
+    }
+    for (const id of deletionTargets(event)) {
+      const target = events.get(id);
+      if (target) drop(target, affected);
+    }
+  }
   /** Narrows a full window below the low-water mark, with room for `size` more
    * bytes, instead of emptying it. The channels retaining the most rows give
    * up their oldest first, so a quiet channel keeps its newest unread through a
@@ -3966,74 +4008,70 @@ export function createUnread({
    * so no retained message loses one; the caller then drops deletions and
    * edits left without a target. Batch marks stay: each channel still retains
    * everything newer than its oldest kept row, and reading every batch in full
-   * would only bring the dropped rows back. */
-  function evictOldest(size: number, affected: Set<string>) {
+   * would only bring the dropped rows back. Held rows that a read just
+   * `returned` go last, with everything linked to them by edits and deletions. */
+  function evictOldest(
+    size: number,
+    affected: Set<string>,
+    returned?: ReadonlyMap<string, RelayEvent>,
+  ) {
     const fits = () =>
       events.size < EVIDENCE_LOW_EVENTS && bytes + size <= EVIDENCE_LOW_BYTES;
-    const drop = (event: RelayEvent) => {
-      if (!events.delete(event.id)) return;
-      unedited.delete(event.id);
-      bytes -= eventBytes(event);
-      if (contentKind(event)) {
-        const channel = channelOf(event);
-        if (channel) {
-          narrowed.add(channel);
-          affected.add(channel);
-          invalidateChannelFold(channel);
-        }
-        return;
+    // What the returned rows' edits and deletions rest on: each is dropped once
+    // any message it names is gone.
+    const spared = new Set(returned?.keys());
+    if (returned) {
+      const linked = new Map<string, string[]>();
+      const link = (from: string, to: string) => {
+        const ids = linked.get(from);
+        if (ids) ids.push(to);
+        else linked.set(from, [to]);
+      };
+      for (const event of [...events.values(), ...returned.values()])
+        if (auxiliaryKind(event))
+          for (const target of deletionTargets(event)) {
+            link(event.id, target);
+            link(target, event.id);
+          }
+      // A Set also visits what is added to it on the way.
+      for (const id of spared)
+        for (const other of linked.get(id) ?? []) spared.add(other);
+    }
+    const dropOldest = (rows: RelayEvent[]) => {
+      // Newest first, so each channel's oldest row pops off the end.
+      const byAge = new Map<string, RelayEvent[]>();
+      for (const event of rows.sort((a, b) => order(b, a))) {
+        const channel = channelOf(event) ?? "";
+        const rows = byAge.get(channel) ?? [];
+        rows.push(event);
+        byAge.set(channel, rows);
       }
-      const channel = channelOf(event);
-      if (channel) {
-        affected.add(channel);
-        invalidateChannelFold(channel);
-      }
-      for (const [name, id] of event.tags) {
-        const target = name === "e" && id ? events.get(id) : undefined;
-        if (target) drop(target);
+      while (!fits()) {
+        let busiest: RelayEvent[] | undefined;
+        for (const rows of byAge.values())
+          if (!busiest || rows.length > busiest.length) busiest = rows;
+        const oldest = busiest?.pop();
+        if (!oldest) break;
+        drop(oldest, affected);
       }
     };
-    // Newest first, so each channel's oldest row pops off the end.
-    const byAge = new Map<string, RelayEvent[]>();
-    for (const event of [...events.values()].sort((a, b) => order(b, a))) {
-      const channel = channelOf(event) ?? "";
-      const rows = byAge.get(channel) ?? [];
-      rows.push(event);
-      byAge.set(channel, rows);
-    }
-    while (!fits()) {
-      let busiest: RelayEvent[] | undefined;
-      for (const rows of byAge.values())
-        if (!busiest || rows.length > busiest.length) busiest = rows;
-      const oldest = busiest?.pop();
-      if (!oldest) break;
-      drop(oldest);
-    }
+    if (returned)
+      dropOldest([...events.values()].filter((event) => !spared.has(event.id)));
+    if (!fits()) dropOldest([...events.values()]);
     indexed = false;
   }
-  /** Drops retained deletions and edits whose target is gone, as `purge` does. */
+  /** Drops retained deletions and edits with a target gone, and what else they
+   * name: without them, a deleted message or an old body would show. */
   function dropOrphans(affected: Set<string>) {
-    const retained = new Map(events);
-    const owners = channelOwnership((targetId) => retained.get(targetId));
-    const markReachable = (event: RelayEvent, seen = new Set<string>()) => {
-      if (seen.has(event.id)) return;
-      seen.add(event.id);
-      const channel = channelOf(event);
-      if (channel) {
-        affected.add(channel);
-        invalidateChannelFold(channel);
-      }
-      for (const [name, id] of event.tags) {
-        const target = name === "e" && id ? retained.get(id) : undefined;
-        if (target) markReachable(target, seen);
-      }
-    };
-    for (const [id, event] of retained)
-      if (!owners(event)) {
-        events.delete(id);
-        bytes -= eventBytes(event);
-        markReachable(event);
-      }
+    for (let found = true; found; ) {
+      found = false;
+      const owners = channelOwnership((id) => events.get(id));
+      for (const event of [...events.values()])
+        if (events.has(event.id) && !owners(event)) {
+          found = true;
+          drop(event, affected);
+        }
+    }
   }
   /** Deletions as the relay sent them, by id and by target. The session drops
    * one whose target it does not hold, but a read sent before the deletion, or
@@ -4098,23 +4136,36 @@ export function createUnread({
   function accept(received: readonly RelayEvent[], added?: Set<string>) {
     return admit(withDeletions(received), added);
   }
-  /** Adds exactly `batch`, so a caller can check first that it fits. */
-  function admit(batch: readonly RelayEvent[], added?: Set<string>) {
+  /** Adds exactly `received`, so a caller can check first that it fits. */
+  function admit(received: readonly RelayEvent[], added?: Set<string>) {
     if (closed) return false;
-    retract(batch);
+    retract(received);
     const changed = new Set<string>();
-    const incoming = new Map(batch.map((event) => [event.id, event]));
+    const incoming = new Map(received.map((event) => [event.id, event]));
     const owners = channelOwnership((id) => incoming.get(id) ?? events.get(id));
+    // Only rows this will add count toward making room. Evict before a batch
+    // that overflows, and add its newest rows last, so making room does not
+    // drop the rows it just added.
+    const batch = [...incoming.values()]
+      .filter((event) => {
+        if (!ACCEPTED_KINDS.has(event.kind) || events.has(event.id))
+          return false;
+        const channels = owners(event);
+        return !!channels && [...channels].every(allowed);
+      })
+      .sort(order);
+    let fits =
+      events.size + batch.length <= EVIDENCE_EVENTS &&
+      batch.reduce((total, event) => total + eventBytes(event), bytes) <=
+        EVIDENCE_BYTES;
     let evicted = false;
     let admittedEdits: RelayEvent[] | undefined;
     // Roots of this batch's replies, resolved before an eviction can drop
     // them and recorded as each reply is admitted.
     const pendingRoots = new Map<string, string>();
     for (const [index, event] of batch.entries()) {
-      if (!ACCEPTED_KINDS.has(event.kind) || events.has(event.id)) continue;
       const channels = owners(event);
-      if (!channels || [...channels].some((channel) => !allowed(channel)))
-        continue;
+      if (!channels) continue;
       const size = eventBytes(event);
       if (size > EVIDENCE_BYTES) {
         events.clear();
@@ -4135,16 +4186,23 @@ export function createUnread({
         publish();
         return false;
       }
-      if (events.size >= EVIDENCE_EVENTS || bytes + size > EVIDENCE_BYTES) {
+      if (
+        !fits ||
+        events.size >= EVIDENCE_EVENTS ||
+        bytes + size > EVIDENCE_BYTES
+      ) {
         verifyHeldRoots();
         for (const pending of batch.slice(index)) {
-          if (pendingRoots.has(pending.id) || events.has(pending.id)) continue;
+          if (pendingRoots.has(pending.id)) continue;
           if (!contentKind(pending) || !threadReference(pending)) continue;
           const found = root(pending);
           if (found !== undefined && found !== pending.id)
             pendingRoots.set(pending.id, found);
         }
-        evictOldest(size, changed);
+        // Only the first eviction spares the batch's held rows: sparing the
+        // ones just added would let a huge batch empty the quiet channels.
+        evictOldest(size, changed, fits ? undefined : incoming);
+        fits = true;
         evictions++;
         evicted = true;
       }
@@ -5251,22 +5309,32 @@ export function createUnread({
           .catch(() => undefined);
       return result;
     },
-    async clearUnreadLocal(target) {
+    undoMessageRead: (target) => capability.markUnreadLocal(target),
+    async clearUnreadLocal(target, revision) {
       const key = targetKey(target);
       const channelValid = channelIntentValid(target.channelId);
       const valid = () => {
         if (!channelValid()) return false;
-        if (target.kind !== "channel")
-          requireMessage(
-            target,
-            target.kind === "thread" ? target.rootId : target.messageId,
-          );
+        // A message's own mark can go before the message has loaded.
+        if (target.kind === "thread") requireMessage(target, target.rootId);
         return true;
       };
       if (!valid()) throw new Error("Unread target unavailable");
+      let skip = false;
       return serialize(target.channelId, () =>
-        reads.clearLocalUnread(key, [key], valid),
-      );
+        reads.clearLocalUnread(key, [key], (current) => {
+          if (revision !== undefined) {
+            const latest =
+              revision === "opened" ? reads.openedRevision() : revision;
+            const marked = ownValue(current.localUnread, key);
+            skip = marked === undefined || marked > latest;
+          }
+          return valid() && !skip;
+        }),
+      ).catch((error) => {
+        if (!skip) throw error;
+        return undefined;
+      });
     },
   });
   /** Active whole-thread `thread:` marks in `channelId`: uses the

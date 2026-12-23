@@ -543,6 +543,9 @@ test("nested submenus inherit their parent submenu side while first-level submen
   expect(
     await screen.findByRole("menu", { name: "Default branch" }),
   ).toHaveAttribute("data-side", "right");
+  await waitFor(() =>
+    expect(screen.getByRole("menuitem", { name: "Leaf" })).toHaveFocus(),
+  );
   await user.keyboard("{ArrowLeft}");
 
   const leftTrigger = screen.getByRole("menuitem", { name: "Left branch" });
@@ -559,6 +562,9 @@ test("nested submenus inherit their parent submenu side while first-level submen
   expect(
     await screen.findByRole("menu", { name: "Inherited child" }),
   ).toHaveAttribute("data-side", "left");
+  await waitFor(() =>
+    expect(screen.getByRole("menuitem", { name: "Deep leaf" })).toHaveFocus(),
+  );
   await user.keyboard("{ArrowLeft}");
 
   const explicitTrigger = screen.getByRole("menuitem", {

@@ -707,6 +707,112 @@ it("matches a rebuild when another owner unfollows an automatic follow", async (
   expect(rows()).toBe(0);
 });
 
+it.each([3600, 3800, 3950])(
+  "keeps a large page's newest mentions when %i newer messages are held",
+  async (held) => {
+    const h = await setup();
+    h.accept(
+      ...Array.from({ length: held }, (_, i) =>
+        event(peer, "room", BASE + 1000 + i),
+      ),
+    );
+    const page = Array.from({ length: 500 }, (_, i) =>
+      event(peer, "room", BASE + 500 - i, mention),
+    );
+    h.accept(...page);
+    const shown = new Set(h.same().items.map((item) => item.messageId));
+    expect(page.slice(0, 50).filter(({ id }) => !shown.has(id))).toEqual([]);
+  },
+);
+
+it.each(["newest", "oldest"])(
+  "keeps a page whose %s mentions were already held",
+  async (end) => {
+    const h = await setup();
+    const page = Array.from({ length: 500 }, (_, i) =>
+      event(peer, "room", BASE + i, mention),
+    );
+    h.accept(
+      ...(end === "newest" ? page.slice(-50) : page.slice(0, 50)),
+      ...Array.from({ length: 3850 }, (_, i) =>
+        event(peer, "room", BASE + 1000 + i),
+      ),
+    );
+    h.accept(...page);
+    const shown = new Set(h.same().items.map((item) => item.messageId));
+    expect(page.filter(({ id }) => !shown.has(id))).toEqual([]);
+  },
+);
+
+it("keeps the edits and deletions of a page's held rows", async () => {
+  const h = await setup();
+  const page = Array.from({ length: 500 }, (_, i) =>
+    event(peer, "room", BASE + i, mention),
+  );
+  const [gone, edited, restored] = page.slice(-3) as [
+    RelayEvent,
+    RelayEvent,
+    RelayEvent,
+  ];
+  // The deletions also name a message older than the page.
+  const old = event(peer, "room", BASE - 1);
+  // Made first and at the same time, so it sorts before the edit it deletes.
+  const undo = event(peer, "room", BASE + 602, [], 5);
+  const undone = event(peer, "room", BASE + 602, [["e", restored.id]], 40003);
+  undo.tags.push(["e", undone.id], ["e", old.id]);
+  const edit = event(peer, "room", BASE + 600, [["e", edited.id]], 40003);
+  h.accept(
+    old,
+    gone,
+    edited,
+    restored,
+    undo,
+    undone,
+    event(
+      peer,
+      "room",
+      BASE + 601,
+      [
+        ["e", gone.id],
+        ["e", old.id],
+      ],
+      5,
+    ),
+    edit,
+    ...Array.from({ length: 3850 }, (_, i) =>
+      event(peer, "room", BASE + 1000 + i),
+    ),
+  );
+  h.accept(...page);
+  const { items } = h.same();
+  expect(items.some((item) => item.messageId === gone.id)).toBe(false);
+  expect(items.find((item) => item.messageId === edited.id)).toMatchObject({
+    preview: edit.content,
+  });
+  expect(items.find((item) => item.messageId === restored.id)).toMatchObject({
+    preview: restored.content,
+  });
+});
+
+it("makes no room for messages it will not keep", async () => {
+  const h = await setup();
+  const held = Array.from({ length: 3900 }, (_, i) =>
+    event(peer, "room", BASE + i, mention),
+  );
+  h.accept(...held);
+  const incoming = event(peer, "room", BASE + 5000, mention);
+  h.accept(
+    incoming,
+    // Repeats, and a public channel the viewer can read but has not joined.
+    ...held.slice(0, 250),
+    ...Array.from({ length: 250 }, (_, i) =>
+      event(other, "public", BASE + 5001 + i),
+    ),
+  );
+  const shown = new Set(h.same().items.map((item) => item.messageId));
+  expect([...held, incoming].filter(({ id }) => !shown.has(id))).toEqual([]);
+});
+
 it("keeps Inbox deferral and unaffected channels intact during steady-state 4096-event eviction", async () => {
   vi.useFakeTimers();
   const h = await setup();

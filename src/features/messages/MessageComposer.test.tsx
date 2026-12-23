@@ -48,6 +48,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
+  Activity,
   type ComponentType,
   type ReactNode,
   useEffect,
@@ -102,6 +103,7 @@ import type { Agents, Models } from "../agents/service";
 import { ONLY_AGENTS_JOIN } from "../relay/direct-message-policy";
 import { SETTLE_MS } from "./ComposerLinkPreviews";
 import { MessageComposer, type MessageComposerProps } from "./MessageComposer";
+import { draftMessage } from "./draft-message";
 import { unsavedEditsHeld } from "./unsaved-edits";
 import { FixedDirectMessage } from "./mention-admission";
 import { ThreadPanel } from "./ThreadPanel";
@@ -657,6 +659,7 @@ function mount(
   };
   bindChoices();
   let presented = true;
+  let activity: "visible" | "hidden" = "visible";
   let fixed: string | undefined;
   // A page workspace that holds replies, once a test sets it.
   let held: boolean | undefined;
@@ -729,7 +732,9 @@ function mount(
               />
             ) : (
               <>
-                {holding(<MessageComposer {...props} />)}
+                <Activity mode={activity}>
+                  {holding(<MessageComposer {...props} />)}
+                </Activity>
                 <ComposerCommit />
               </>
             )}
@@ -749,6 +754,11 @@ function mount(
     messages,
     present(active: boolean) {
       presented = active;
+      view.rerender(tree());
+    },
+    /** Hides or shows the composer inside `<Activity>`, as a page does. */
+    setActivity(mode: "visible" | "hidden") {
+      activity = mode;
       view.rerender(tree());
     },
     /** Show the DM `id` as Bestie does, with its members fixed. */
@@ -18544,6 +18554,74 @@ it("holds an automatic restart while a submission draft could not be saved, unti
     text: "Only here, saved",
   });
   expect(unsavedEditsHeld()).toBe(false);
+});
+
+it("sends a saved draft as draftMessage reports it", async () => {
+  const draft = {
+    text: "@Crew ask @Bea",
+    recipients: [{ ...first, team: "Crew", start: 0, end: 5 }],
+    quiet: [
+      {
+        pubkey: second.pubkey,
+        name: "Bea",
+        start: 10,
+        end: 14,
+        quiet: true as const,
+      },
+    ],
+    gifs: ["![Party](https://media.example/party.gif)"],
+  };
+  writeView("scope", "draft:channel", draft);
+  const h = mount();
+  let tags: string[][] = [];
+  h.messages.send.mockImplementation(() => {
+    tags = signedMessageTokenTags();
+    return "channel-id";
+  });
+  await h.user.click(screen.getByRole("button", { name: "Send message" }));
+
+  expect(h.messages.send).toHaveBeenCalledOnce();
+  const [, content = "", mentions, , , references] =
+    h.messages.send.mock.calls[0] ?? [];
+  expect(tags).toEqual([[TEAM_MENTION_TAG, "Crew", first.pubkey]]);
+  expect(content).toContain("party.gif");
+  expect(draftMessage(draft)).toEqual({
+    text: content.trim(),
+    mentions,
+    references,
+    tags,
+  });
+});
+
+it("reports the saved draft a submission composer opens with, and nothing when it is empty", () => {
+  const onDraftRestore = vi.fn();
+  const submission = (draftKey: string) => ({
+    draftKey,
+    locked: false,
+    disabled: false,
+    onDraftRestore,
+    submit: vi.fn(),
+  });
+  mount({ submission: submission("empty-draft") }).unmount();
+  expect(onDraftRestore).not.toHaveBeenCalled();
+
+  writeView("scope", "saved-draft", { text: "Kept answer", recipients: [] });
+  writeView("scope", "next-draft", { text: "Next answer", recipients: [] });
+  const h = mount({ submission: submission("saved-draft") });
+  expect(onDraftRestore).toHaveBeenCalledOnce();
+  expect(onDraftRestore).toHaveBeenLastCalledWith(
+    expect.objectContaining({ text: "Kept answer" }),
+  );
+  // Showing a hidden page reruns effects, when the first draft may be outdated.
+  h.setActivity("hidden");
+  h.setActivity("visible");
+  expect(onDraftRestore).toHaveBeenCalledOnce();
+  // A new key reopens the composer, which reports that key's draft.
+  h.retarget({ submission: submission("next-draft") });
+  expect(onDraftRestore).toHaveBeenCalledTimes(2);
+  expect(onDraftRestore).toHaveBeenLastCalledWith(
+    expect.objectContaining({ text: "Next answer" }),
+  );
 });
 
 it("does not apply ordinary draft reconciliation to submission-owned recovery", () => {

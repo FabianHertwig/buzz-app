@@ -42,6 +42,12 @@ export function messageTokenTags(tokens: readonly ComposerToken[]): string[][] {
   return [[MESSAGE_TOKENS_TAG, json]];
 }
 
+/** The tags a message carries for its chips and teams. */
+export const chipTags = (
+  tokens: readonly ComposerToken[],
+  teams: readonly TeamMention[],
+): string[][] => [...messageTokenTags(tokens), ...teamMentionTags(teams)];
+
 const unsigned = { tokens: [], teams: [] } as const;
 let signing: Readonly<{
   tokens: readonly ComposerToken[];
@@ -69,7 +75,7 @@ export function signMessageTokens<T>(
 export function signedMessageTokenTags() {
   const { tokens, teams } = signing;
   signing = unsigned;
-  return [...messageTokenTags(tokens), ...teamMentionTags(teams)];
+  return chipTags(tokens, teams);
 }
 
 /** Unknown versions are inert. Never recover chips from prose. */

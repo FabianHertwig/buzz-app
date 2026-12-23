@@ -36,6 +36,9 @@ export type ActivityState = Readonly<{
   status: ActivityStatus;
   rows: ReadonlyMap<string, ActivityRow>;
   totals: ActivityTotals | null;
+  /** The unread mentions `totals.mention` counts, by id, plus any in archived
+   * channels and hidden DMs. Undefined until the relay names them. */
+  mentions?: readonly string[] | undefined;
 }>;
 
 /** The most rows the list holds in memory and in `localStorage` (~2 MB max).
@@ -138,6 +141,7 @@ function parseSavedPage(rawValue: unknown): ActivityPage | undefined {
         rows: raw.rows,
         totals: raw.totals,
         marker: raw.marker,
+        unread_mentions: { ids: raw.mentions },
       },
       LIST_MAX_ROWS,
     );
@@ -278,8 +282,10 @@ type HeldIntent = {
 /** The row an intent leaves until the relay answers. */
 function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
   switch (intent.type) {
-    case "mark_through":
-      return { ...row, unread: false };
+    case "mark_through": {
+      const { unreadFrom: _, ...rest } = row;
+      return { ...rest, unread: false, readThrough: intent.messageId };
+    }
     case "mark_unread":
       // A muted row is never unread; the flag shows once it is unmuted.
       return { ...row, unread: !row.muted };
@@ -308,11 +314,13 @@ class ActivityList {
   rows: Map<string, ActivityRow>;
   totals: ActivityTotals | null;
   marker: string | null;
+  mentions: readonly string[] | undefined;
 
   constructor(page?: ActivityPage) {
     this.rows = new Map(page?.rows.map((row) => [activityRowKey(row), row]));
     this.totals = page?.totals ?? null;
     this.marker = page?.marker ?? null;
+    this.mentions = page?.unreadMentions ?? undefined;
   }
 
   put(next: ActivityRow, estimate: boolean) {
@@ -369,7 +377,10 @@ class ActivityList {
     for (const row of page.rows) this.put(row, false);
     this.drop(page.removed);
     if (trim) this.trim();
-    if (page.totals) this.totals = page.totals;
+    if (page.totals) {
+      this.totals = page.totals;
+      if (page.unreadMentions !== null) this.mentions = page.unreadMentions;
+    }
     if (page.marker) this.marker = page.marker;
   }
 
@@ -461,7 +472,8 @@ class ActivityList {
   }
 
   /** Applies a live message and returns the listed rows it changed. Someone
-   * else's makes an unmuted row unread, and one you sent here reads it. Your
+   * else's makes an unmuted row unread, and one you sent here reads it unless
+   * it was marked unread. Your
    * own from elsewhere leaves unread alone: if you posted it on another device
    * it read the row, but if the relay sent it at its scheduled time it did
    * not. */
@@ -479,9 +491,10 @@ class ActivityList {
     if (!row || row.channelId !== message.channelId) return;
     const { id, pubkey, createdAt } = message;
     const unread = message.own
-      ? row.unread && !message.sentHere
+      ? row.unread && (!message.sentHere || !!row.unreadFrom)
       : row.unread || !row.muted;
     const next = { ...row, at, preview: { id, pubkey, createdAt }, unread };
+    if (!unread && (row.unread || readHere.has(row))) readHere.add(next);
     this.put(next, true);
     return next;
   }
@@ -490,6 +503,10 @@ class ActivityList {
     return [...this.rows.values()].map(activityRowWire);
   }
 }
+
+/** Rows a message you sent here reads at once. The relay has not said so, and
+ * still has a row that was marked unread as unread. */
+const readHere = new WeakSet<ActivityRow>();
 
 /** When a failed read may run again: exponential backoff with jitter, or
  * the relay's `Retry-After` when that is longer. */
@@ -526,8 +543,7 @@ type LiveRowUpdate = {
     /** A mark on the row while it showed that message, applied after it. */
     | Readonly<{
         state: "marked";
-        unread: boolean;
-        messageId: string | undefined;
+        row: ActivityRow;
       }>;
 };
 
@@ -602,8 +618,8 @@ export class ActivityStore {
    * the resulting rows when that read applies. */
   private deletedDuringRead: Set<string> | undefined;
   /** Set when an in-flight read discarded a `liveDuringRead` override, exceeded
-   * the per-read deleted ID cap, or had a local `sentHere` read override an
-   * unread relay row (which may be manually unread), forcing a follow-up check. */
+   * the per-read deleted ID cap, or met a `sentHere` message on an unread
+   * relay row (which it may or may not have read), forcing a follow-up check. */
   private recheckDuringRead = false;
   private staleSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private staleSyncAt = 0;
@@ -619,7 +635,9 @@ export class ActivityStore {
    * a slower POST's echoed rows from overwriting a newer `since` read. */
   private readonly rowReadSeq = new Map<string, number>();
   // Only the reading handle retains the marks whose outcomes it needs.
-  private readonly appliedThrough = new WeakSet<ReadIntent>();
+  private readonly appliedMarks = new WeakMap<ReadIntent, number>();
+  /** The `readSeq` of the latest list read applied. */
+  private landedRead = 0;
 
   private ownSignals: readonly string[] = [];
   private sendingFollows: Promise<unknown> = Promise.resolve();
@@ -714,8 +732,35 @@ export class ActivityStore {
     return this.refreshed;
   }
 
-  throughApplied(intent: ReadIntent) {
-    return this.appliedThrough.has(intent);
+  /** Whether the relay applied this `mark_through` or `mark_unread`. */
+  applied(intent: ReadIntent) {
+    return this.appliedMarks.has(intent);
+  }
+
+  /** Whether `intent` is still waiting for the relay's answer. */
+  queued(intent: ReadIntent) {
+    return [...this.heldInFlight, ...this.held].some(
+      (entry) => entry.intent === intent,
+    );
+  }
+
+  /** Whether a list read started after the relay applied `intent` has landed;
+   * for one from before a restart, any list read. */
+  readSince(intent: ReadIntent | undefined) {
+    const applied = intent ? this.appliedMarks.get(intent) : 0;
+    return this.landedRead > (applied ?? Infinity);
+  }
+
+  /** The row as the relay last had it, without the marks still waiting;
+   * undefined while only a message sent here has read it. */
+  confirmedRow(target: ActivityTarget) {
+    const row = this.list.rowFor({ type: "mark_unread", target });
+    return row && !readHere.has(row) ? row : undefined;
+  }
+
+  /** The confirmed rows marked unread from a message. */
+  rowsMarkedUnread() {
+    return [...this.list.rows.values()].filter((row) => row.unreadFrom);
   }
 
   /** Whether a list read, or a write echo of `row`, landed within the last
@@ -1007,6 +1052,7 @@ export class ActivityStore {
         status: this.status,
         rows: overlaid ? overlaid.rows : new Map(this.list.rows),
         totals: (overlaid ?? this.list).totals,
+        mentions: this.list.mentions,
       });
     }
     return this.state;
@@ -1099,6 +1145,7 @@ export class ActivityStore {
         marker: this.list.marker,
         rows: this.list.wire(),
         totals: this.list.totals,
+        mentions: this.list.mentions,
       }),
     ).catch(() => false);
   }
@@ -1139,26 +1186,36 @@ export class ActivityStore {
 
   private mergeRow(pageRow: ActivityRow, update: LiveRowUpdate): ActivityRow {
     const { preview, definite } = update;
-    const marked = definite?.state === "marked";
+    const marked = definite?.state === "marked" ? definite.row : undefined;
     const pageId = pageRow.preview?.id;
     // Under a mark alone, a page row with another message is the newer one.
     if (
       preview
         ? preview.id === pageId && !marked
-        : !marked || definite.messageId !== pageId
+        : !marked || marked.preview?.id !== pageId
     )
       return pageRow;
     let unread = pageRow.unread;
-    if (marked) unread = definite.unread;
+    if (marked) unread = marked.unread;
     else if (definite?.state === "read") {
+      // The relay can clear the flag and still name the message, so ask.
       if (pageRow.unread && !pageRow.muted) this.recheckDuringRead = true;
-      unread = false;
+      if (!pageRow.unreadFrom) unread = false;
     } else if (definite?.state === "unread" && pageId !== definite.messageId)
       unread = true;
-    const merged = { ...pageRow, unread: unread && !pageRow.muted };
+    const { unreadFrom, readThrough, readAt } = marked ?? pageRow;
+    const merged = {
+      ...pageRow,
+      unreadFrom,
+      readThrough,
+      readAt,
+      unread: unread && !pageRow.muted,
+    };
     if (!preview) return merged;
     const { id, pubkey, createdAt, at } = preview;
-    return { ...merged, preview: { id, pubkey, createdAt }, at };
+    const next = { ...merged, preview: { id, pubkey, createdAt }, at };
+    if (pageRow.unread && !next.unread) readHere.add(next);
+    return next;
   }
 
   /** Applies a `since` page beneath any fixed-size per-row live updates
@@ -1329,6 +1386,7 @@ export class ActivityStore {
       this.firstReadyKind ??= page ? "since" : "fill";
       this.list = list;
       this.covering = readSeq;
+      this.landedRead = readSeq;
       for (const [channelId, applied] of this.appliedStates)
         if (readSeq > applied.readSeq) this.appliedStates.delete(channelId);
         else this.restate(applied);
@@ -1672,7 +1730,7 @@ export class ActivityStore {
     const update = live.get(key) ?? { startUnread: previous.unread };
     const messageId = row.preview?.id;
     if (update.preview && update.preview.id !== messageId) return;
-    update.definite = { state: "marked", unread: row.unread, messageId };
+    update.definite = { state: "marked", row };
     live.set(key, update);
   }
 
@@ -1758,8 +1816,11 @@ export class ActivityStore {
               return;
             }
             if (outcome !== "applied") return;
-            if (entry.intent.type === "mark_through")
-              this.appliedThrough.add(entry.intent);
+            if (
+              entry.intent.type === "mark_through" ||
+              entry.intent.type === "mark_unread"
+            )
+              this.appliedMarks.set(entry.intent, this.readSeq);
             const row = this.list.rowFor(entry.intent);
             const newerRead =
               row !== undefined &&
@@ -1820,24 +1881,29 @@ export class ActivityStore {
   }
 
   /** Up to `ACTIVITY_MAX_INTENTS` held marks, stopping before an opposite-
-   * direction change (`mark_through` <-> `mark_unread`) on the same scope so
-   * read position settles before a following unread flag (or vice versa). */
+   * direction change on the same scope so read position settles before a
+   * following unread flag (or vice versa): `mark_through` <-> `mark_unread`,
+   * and `mark_read` <-> `mark_unread` from a message, which undoes it. */
   private batchSize() {
-    const scopeDir = new Map<string, "read" | "unread">();
+    const seen = new Map<string, Set<string>>();
     let take = 0;
     for (const { intent } of this.held) {
       if (take === ACTIVITY_MAX_INTENTS) break;
-      const dir =
-        intent.type === "mark_through"
-          ? "read"
-          : intent.type === "mark_unread"
-            ? "unread"
-            : undefined;
-      if (dir) {
+      const kind =
+        intent.type === "mark_unread" && intent.messageId
+          ? "mark_unread_from"
+          : intent.type;
+      const opposite = {
+        mark_through: ["mark_unread", "mark_unread_from"],
+        mark_read: ["mark_unread_from"],
+        mark_unread: ["mark_through"],
+        mark_unread_from: ["mark_through", "mark_read"],
+      }[kind as string];
+      if (opposite) {
         const key = scopeKeyOf(intent.target);
-        const prev = scopeDir.get(key);
-        if (prev && prev !== dir) break;
-        scopeDir.set(key, dir);
+        const kinds = seen.get(key) ?? new Set();
+        if (opposite.some((other) => kinds.has(other))) break;
+        seen.set(key, kinds.add(kind));
       }
       take++;
     }
@@ -1995,6 +2061,10 @@ export class ActivityStore {
     if (intent.type !== "set_state") return false;
     const previous = this.list.intend(intent);
     if (!previous) return false;
+    // Whether an unmuted row is unread is for the relay to say.
+    const row = this.list.rowFor(intent);
+    if (row && !row.muted && (previous.muted || readHere.has(previous)))
+      readHere.add(row);
     if (previous.muted !== (intent.state === "muted")) {
       applied.rewound = true;
       this.rewoundMarker ??= { marker: applied.marker };
@@ -2030,7 +2100,7 @@ export class ActivityStore {
     const mentions =
       !message.own && !message.agents && !!message.mentionsViewer;
     const targetKeys = this.list.targets(message);
-    const clearsUnread = Boolean(
+    const mayClearUnread = Boolean(
       message.own &&
         message.sentHere &&
         targetKeys.some((key) => this.list.rows.get(key)?.unread),
@@ -2073,7 +2143,7 @@ export class ActivityStore {
     for (const entry of covering)
       Object.assign(entry, capturePreview(this.list.rowFor(entry.intent)));
     this.emit();
-    if (mentions || clearsUnread) {
+    if (mentions || mayClearUnread) {
       this.scheduleCheck();
     } else if (elsewhere) {
       const shown = this.snapshot().rows;
