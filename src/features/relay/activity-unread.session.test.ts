@@ -1030,6 +1030,25 @@ it("another device reading part of the way to a mark leaves it", async () => {
   expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBe(true);
 });
 
+it("a marked message dropped from memory still holds its channel", async () => {
+  const h = markable();
+  await h.unread.ensure();
+  h.relay.write(applied(1));
+  const reading = h.unread.reading(CHANNEL, undefined, {});
+  await h.mark(CHANNEL, h.plain.id);
+  const big = "x".repeat(1_000_000);
+  const newer = Array.from({ length: 9 }, (_, i) =>
+    message(h.peer, CHANNEL, `${i}${big}`, 20 + i),
+  );
+  for (const event of newer)
+    h.receive([event], { phase: "live", channelId: CHANNEL });
+  expect(h.unread.attention(CHANNEL, h.plain.id).status).toBe("unknown");
+  h.relay.write(applied(1));
+  await reading.catchUp(newer.at(-1)?.id ?? "");
+  await new Promise((resolve) => setTimeout(resolve));
+  expect(h.relay.writes()).toHaveLength(1);
+});
+
 it("a list read begun before a mark was applied does not end it", async () => {
   vi.useFakeTimers();
   const h = markable();

@@ -751,19 +751,16 @@ class MessageMarks {
   }
 
   /** Clears each mark the relay shows was read, as on another device, in a list
-   * read started after it took the mark: the row is read, or no longer marked
-   * from that message, which only reading it does. Any other stays until it is
-   * read here. In shadow mode only its hold ends; what this device shows is
+   * read started after it took the mark: the row is read, or it no longer gives
+   * the message as `unreadFrom`, which only a read position that reached the
+   * message ends. Any other stays until it is read here. In shadow mode only its hold ends; what this device shows is
    * not the relay's to change. */
   settle() {
     for (const [key, mark] of this.marks) {
       const { messageId, scope, intent } = mark;
       const row = this.store.confirmedRow(scope);
       if (!row) continue;
-      if (row.unreadFrom === messageId) {
-        mark.named = true;
-        continue;
-      }
+      if (row.unreadFrom) mark.named = row.unreadFrom === messageId;
       if (!this.store.readSince(intent)) continue;
       if (!readOnRelay(row) && !(mark.named && !row.unreadFrom)) continue;
       this.marks.delete(key);

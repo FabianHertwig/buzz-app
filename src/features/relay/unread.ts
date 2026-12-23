@@ -1773,6 +1773,9 @@ export function createUnread({
     if (closed || !allowed(channelId)) return unknown;
     indexEvidence();
     const event = events.get(messageId);
+    // A mark outlives its message being dropped from memory.
+    if (!event && reads.localUnread(`msg:${messageId}`))
+      return Object.freeze({ ...unknown, marked: true });
     if (!event || channelOf(event) !== channelId || !contentKind(event))
       return unknown;
     const entry = byId.get(messageId);
