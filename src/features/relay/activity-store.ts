@@ -1204,7 +1204,7 @@ export class ActivityStore {
         ? new Map(
             page.rows.map((row) => {
               const key = activityRowKey(row);
-              return [key, list.rows.get(key)?.unread ?? false];
+              return [key, list.rows.get(key)?.unread ?? row.unread];
             }),
           )
         : undefined;

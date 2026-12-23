@@ -3191,4 +3191,79 @@ test("a live message arriving during an in-flight read merges onto a newly liste
   expect(store.snapshot().totals).toEqual(
     totals({ channel: 1, dm: 1, thread: 1 }),
   );
+
+  // When a `since` response returns `totals: null` and introduces rows that
+  // were already unread outside the cached window, merging live updates must
+  // baseline off each returned row's unread state rather than `false`.
+  const DM2 = "33333333-3333-4333-8333-333333333333";
+  const DM3 = "44444444-4444-4444-8444-444444444444";
+  const nullRelay = scriptedRelay();
+  nullRelay.read(
+    firstPage([conversationRow(CHANNEL)], {
+      totals: totals({ channel: 1, dm: 2 }),
+    }),
+  );
+  const nullStore = createTestStore({
+    host: nullRelay.host,
+    storage: memoryStorage(),
+    carried: true,
+    nipRsSettled: true,
+  });
+  await nullStore.sync();
+
+  const realNullRequest = nullRelay.host.request;
+  let heldNullRead = false;
+  let releaseNullRead: (() => void) | undefined;
+  nullRelay.host.request = async (path, body, signal) => {
+    if (body === undefined && !heldNullRead) {
+      heldNullRead = true;
+      await new Promise<void>((resolve) => {
+        releaseNullRead = resolve;
+      });
+    }
+    return realNullRequest(path, body, signal);
+  };
+  nullRelay.read({
+    rows: [
+      conversationRow(DM2, { kind: "dm", unread: true, preview: hex("5") }),
+      conversationRow(DM3, { kind: "dm", unread: true, preview: hex("7") }),
+    ],
+    totals: null,
+    marker: "100.6",
+  });
+  nullRelay.read({ rows: [], totals: null, marker: "100.6" });
+
+  const nullSyncing = nullStore.sync();
+  await vi.waitFor(() => expect(releaseNullRead).toBeDefined());
+
+  // Other user's message keeps DM2 unread (delta 0); sentHere clears DM3 (delta -1).
+  nullStore.observe({
+    channelId: DM2,
+    id: hex("6"),
+    pubkey: OTHER,
+    createdAt: 1796742902,
+    broadcast: false,
+    agents: false,
+    own: false,
+  });
+  nullStore.observe({
+    channelId: DM3,
+    id: hex("8"),
+    pubkey: ME,
+    createdAt: 1796742903,
+    broadcast: false,
+    agents: false,
+    own: true,
+    sentHere: true,
+  });
+
+  releaseNullRead?.();
+  await nullSyncing;
+
+  const nullRows = nullStore.snapshot().rows;
+  expect(nullRows.get(`dm:${DM2}`)?.preview?.id).toBe(hex("6"));
+  expect(nullRows.get(`dm:${DM2}`)?.unread).toBe(true);
+  expect(nullRows.get(`dm:${DM3}`)?.preview?.id).toBe(hex("8"));
+  expect(nullRows.get(`dm:${DM3}`)?.unread).toBe(false);
+  expect(nullStore.snapshot().totals).toEqual(totals({ channel: 1, dm: 1 }));
 });
