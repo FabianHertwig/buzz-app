@@ -285,6 +285,11 @@ function useGroupFaces(
     profiles.subscribe,
     profiles.snapshot,
   );
+  // Room for every face in a long list, so later reads don't drop earlier ones.
+  useLayoutEffect(
+    () => (ids.length ? session.profiles.reserve?.(ids.length) : undefined),
+    [session.profiles, ids.length],
+  );
   useEffect(() => {
     ensureProfiles(session.profiles, ids);
   }, [session.profiles, ids]);
@@ -322,12 +327,13 @@ function GroupList({
   const { groups, error, retry } = useGroups(session);
   const facesOf = useGroupFaces(session, groups);
   const viewer = session.viewer;
-  const mine = groups?.filter(
-    (group) => viewer && group.members?.includes(viewer),
-  );
-  const others = groups?.filter(
-    (group) => !viewer || !group.members?.includes(viewer),
-  );
+  // Members that couldn't be read leave it to what discovery knows.
+  const joined = (group: ChannelSummary) =>
+    group.members
+      ? !!viewer && group.members.includes(viewer)
+      : !!group.viewerMembership?.joined;
+  const mine = groups?.filter(joined);
+  const others = groups?.filter((group) => !joined(group));
   const row = (group: ChannelSummary) => {
     const role = group.viewerRole && roleLabel[group.viewerRole];
     return (

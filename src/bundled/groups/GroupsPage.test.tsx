@@ -4,7 +4,8 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
 import type { PageNavigation } from "../../features/navigation/service";
-import type { RelayEvent } from "../../features/relay/events";
+import { PROFILE_CACHE_BASE } from "../../features/relay/budget";
+import type { ReadFilter, RelayEvent } from "../../features/relay/events";
 import { matchesEvent } from "../../features/relay/projection";
 import type { RelayData } from "../../features/relay/service";
 import { createRelaySession } from "../../features/relay/session";
@@ -24,6 +25,8 @@ const ops = "44444444-4444-4444-8444-444444444444";
 const stops: (() => void)[] = [];
 // Events a test adds to the relay after the page first reads.
 const later: RelayEvent[] = [];
+// Whether the relay fails a read.
+let refused: (filters: readonly ReadFilter[]) => boolean = () => false;
 // What the relay stores for each write the page publishes.
 let relayed: (event: RelayEvent) => RelayEvent[] = () => [];
 const published: RelayEvent[] = [];
@@ -52,6 +55,7 @@ afterEach(() => {
   later.length = 0;
   published.length = 0;
   relayed = () => [];
+  refused = () => false;
 });
 
 // The relay's own group events: open, admin_adds, typed `group` first.
@@ -212,6 +216,7 @@ function setup(
       media: () => undefined,
       async query(filters) {
         reads.push(...filters);
+        if (refused(filters)) throw new Error("Relay read failed");
         return current([...events, ...later]).filter((event) =>
           filters.some(({ search, ...filter }) =>
             // The people picker's directory search: profiles by name.
@@ -267,7 +272,7 @@ function setup(
   const { rerender } = render(page(route));
   /** Moves the page to a group's route, or the list without one. */
   const show = (to?: string) => rerender(page(to));
-  return { navigator, reads, show };
+  return { navigator, reads, show, session: owner.session };
 }
 
 it("lists the viewer's groups apart from the community's other groups", async () => {
@@ -764,7 +769,7 @@ it("reads every member's profile in a group past the directory's default budget"
       1_700_000_300,
     ),
   );
-  const { reads } = setup(release);
+  const { reads, session, show } = setup(release);
   await vi.waitFor(
     () => {
       const asked = new Set(
@@ -777,6 +782,50 @@ it("reads every member's profile in a group past the directory's default budget"
       expect(many.filter((key) => !asked.has(key))).toEqual([]);
     },
     { timeout: 5_000 },
+  );
+  // The directory keeps them all while the group is open, not only the last.
+  expect(session.profiles.limit?.()).toBe(PROFILE_CACHE_BASE + 1_102);
+  show();
+  // The list then makes room for the faces it shows.
+  await vi.waitFor(() => {
+    const room = (session.profiles.limit?.() ?? 0) - PROFILE_CACHE_BASE;
+    expect(room).toBeGreaterThan(0);
+    expect(room).toBeLessThan(20);
+  });
+});
+
+it("keeps a group the viewer is in under Your groups when its members can't be read", async () => {
+  // Enough groups that their members take more than one read.
+  for (let n = 0; n < 12; n++)
+    later.push(
+      ...group(
+        `55555555-5555-4555-8555-${String(n).padStart(12, "0")}`,
+        `Extra ${n}`,
+        taylor.pubkey,
+        [],
+        400 + n,
+      ),
+    );
+  // Only a listing's roster read names several groups.
+  refused = (filters) =>
+    filters.some(
+      (filter) =>
+        filter.kinds?.length === 1 &&
+        filter.kinds[0] === 39002 &&
+        !!filter["#t"] &&
+        !!filter["#d"]?.includes(design),
+    );
+  setup();
+  const row = await screen.findByRole("button", { name: /Design reviews/ });
+  await vi.waitFor(() => {
+    expect(row).toHaveTextContent("Owner");
+    expect(row).not.toHaveTextContent(/people|person/);
+  });
+  const yours = screen
+    .getByRole("heading", { name: "Your groups" })
+    .closest(".buzz-content-header")?.parentElement as HTMLElement;
+  expect(within(yours).getByRole("button", { name: /Design reviews/ })).toBe(
+    row,
   );
 });
 
