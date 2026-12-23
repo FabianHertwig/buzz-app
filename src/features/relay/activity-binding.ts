@@ -71,18 +71,25 @@ export type RelayActivityBinding = Readonly<{
 
 const ELIGIBLE_KINDS = new Set(ACTIVITY_ELIGIBLE_KINDS.map(String));
 
-/** Whether a deletion event's `k` tags, when present, include a kind that can
- * produce an unread mention. Used only when the target event is not held
- * locally, so unreactions (`k=7`) and reminder deletions (`k=30300`) do not
- * trigger mention rechecks. */
-function deletionMayTargetEligibleKind(deletion: RelayEvent) {
+/** Whether a deletion targeting an unheld event can represent an unread
+ * mention. Kind 5 deletions with neither `h` nor `k` are skipped (mobile, MCP,
+ * and CLI unreactions carry only `e`); deletions with `k` must name an
+ * eligible kind, while kind 9005 or channel-scoped (`h`) kind 5 without `k`
+ * stay eligible. */
+function deletionMayTargetUnknownMention(deletion: RelayEvent) {
   let sawKind = false;
+  let sawChannel = false;
   for (const [name, value] of deletion.tags) {
-    if (name !== "k" || !value) continue;
-    sawKind = true;
-    if (ELIGIBLE_KINDS.has(value)) return true;
+    if (!value) continue;
+    if (name === "k") {
+      sawKind = true;
+      if (ELIGIBLE_KINDS.has(value)) return true;
+    } else if (name === "h") {
+      sawChannel = true;
+    }
   }
-  return !sawKind;
+  if (sawKind) return false;
+  return deletion.kind === 9005 || sawChannel;
 }
 
 /** Whether `event` is an attention-earning mention of `viewer`. */
@@ -119,14 +126,14 @@ function liveObserver(
     let possibleMention = false;
     for (const item of raw) {
       if (item.kind !== 5 && item.kind !== 9005) continue;
-      const mayBeEligible = deletionMayTargetEligibleKind(item);
+      const mayTargetUnknown = deletionMayTargetUnknownMention(item);
       for (const [name, id] of item.tags) {
         if (name !== "e" || !id) continue;
         targets ??= new Set();
         targets.add(id);
         if (!possibleMention) {
           const target = eventLookup?.(id);
-          if (target ? isViewerMention(target, viewer) : mayBeEligible)
+          if (target ? isViewerMention(target, viewer) : mayTargetUnknown)
             possibleMention = true;
         }
       }

@@ -2489,8 +2489,10 @@ it("deleting a non-preview mention drops totals.mention without focusing, while 
       ?.id,
   ).toBe(newer.id);
 
-  // 2. Deleting a known non-mention (plain) or a non-eligible kind (unreact
-  //    k=7) does not trigger a read even while totals.mention > 0.
+  // 2. Deleting a known non-mention (plain), a non-eligible kind (unreact
+  //    k=7), or a bare kind 5 targeting an unheld event (mobile/MCP/CLI
+  //    unreaction with neither h nor k) does not trigger a read while
+  //    totals.mention > 0.
   h.receive(
     [
       signed(h.peer, {
@@ -2511,41 +2513,52 @@ it("deleting a non-preview mention drops totals.mention without focusing, while 
           ["k", "7"],
         ],
       }),
+      signed(h.peer, {
+        kind: 5,
+        content: "",
+        tags: [["e", hex("e")]],
+      }),
     ],
-    { phase: "live", channelId: CHANNEL },
+    { phase: "live", sourceChannels: [CHANNEL] },
   );
   await vi.advanceTimersByTimeAsync(5_000);
   expect(relay.reads()).toHaveLength(before + 1);
 
-  // 3. Deleting the non-preview mention triggers a jittered since check and
-  //    drops totals.mention to 0 without window focus.
+  // 3. Deleting the known non-preview mention (even with a bare kind 5)
+  //    triggers a jittered since check. In the quiet-account case where since
+  //    returns totals: null, the store falls back to limit=1 and drops
+  //    totals.mention to 0 without window focus.
   relay.read({
     rows: [],
-    totals: totals({ channel: 1, mention: 0 }),
+    totals: null,
     marker: "100.7",
+  });
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: true, preview: newer.id })],
+    totals: totals({ channel: 1, mention: 0 }),
+    marker: "999.9",
   });
   h.receive(
     [
       signed(h.peer, {
         kind: 5,
         content: "",
-        tags: [
-          ["h", CHANNEL],
-          ["e", mention.id],
-          ["k", "9"],
-        ],
+        tags: [["e", mention.id]],
       }),
     ],
-    { phase: "live", channelId: CHANNEL },
+    { phase: "live", sourceChannels: [CHANNEL] },
   );
   await vi.advanceTimersByTimeAsync(1_499);
   expect(relay.reads()).toHaveLength(before + 1);
   await vi.advanceTimersByTimeAsync(1);
-  expect(relay.reads()).toHaveLength(before + 2);
+  expect(relay.reads()).toHaveLength(before + 3);
+  expect(relay.reads()[before + 1]?.path).toBe("/me/activity?since=100.6");
+  expect(relay.reads()[before + 2]?.path).toBe("/me/activity?limit=1");
   expect(h.session.relayActivity?.snapshot().totals?.mention).toBe(0);
 
-  // 4. An unheld message deletion (e.g. offline mention in an unopened
-  //    channel) still reconciles when totals.mention > 0.
+  // 4. An unheld message deletion with channel scope (`h`, no `k`) still
+  //    reconciles when totals.mention > 0, including when since returns
+  //    totals: null.
   const offlineRelay = scriptedRelay();
   const offlineInitial = {
     v: 2,
@@ -2568,20 +2581,34 @@ it("deleting a non-preview mention drops totals.mention without focusing, while 
 
   offlineRelay.read({
     rows: [],
-    totals: totals({ channel: 1, mention: 0 }),
+    totals: null,
     marker: "100.6",
+  });
+  offlineRelay.read({
+    rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+    totals: totals({ channel: 1, mention: 0 }),
+    marker: "999.9",
   });
   offline.receive(
     [
       signed(offline.peer, {
         kind: 5,
         content: "",
-        tags: [["e", hex("d")]],
+        tags: [
+          ["h", CHANNEL],
+          ["e", hex("d")],
+        ],
       }),
     ],
-    { phase: "live", sourceChannels: [CHANNEL] },
+    { phase: "live", channelId: CHANNEL },
   );
   await vi.advanceTimersByTimeAsync(1_500);
-  expect(offlineRelay.reads()).toHaveLength(readsBeforeOfflineDelete + 1);
+  expect(offlineRelay.reads()).toHaveLength(readsBeforeOfflineDelete + 2);
+  expect(offlineRelay.reads()[readsBeforeOfflineDelete]?.path).toBe(
+    "/me/activity?since=100.5",
+  );
+  expect(offlineRelay.reads()[readsBeforeOfflineDelete + 1]?.path).toBe(
+    "/me/activity?limit=1",
+  );
   expect(offline.session.relayActivity?.snapshot().totals?.mention).toBe(0);
 });
