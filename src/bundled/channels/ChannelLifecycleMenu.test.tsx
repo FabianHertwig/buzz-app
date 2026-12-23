@@ -225,21 +225,70 @@ it("fetches a missing owner profile in the background without holding back Leave
     screen.getAllByRole("menuitem").map((item) => item.textContent),
   ).toEqual(["Leave channel", "Archive channel", "Delete channel"]);
 });
-it("fetches an evicted owner profile again instead of dropping owner-agent actions", () => {
+it("keeps owner-agent actions in place, unavailable, while an evicted owner profile is fetched again", () => {
   const host = session(capability(), { [agent]: viewer });
   menu(summary({ viewerRole: "member", owners: [agent] }), host);
   expect(host.profiles.ensure).not.toHaveBeenCalled();
+  const available = () =>
+    screen
+      .getAllByRole("menuitem")
+      .map((item) => [
+        item.textContent,
+        item.getAttribute("aria-disabled") !== "true",
+      ]);
   act(() => host.evict(agent));
-  expect(
-    screen.getAllByRole("menuitem").map((item) => item.textContent),
-  ).toEqual(["Leave channel"]);
+  expect(available()).toEqual([
+    ["Leave channel", true],
+    ["Archive channel", false],
+    ["Delete channel", false],
+  ]);
   expect(host.profiles.ensure).toHaveBeenCalledExactlyOnceWith(
     [agent],
     "background",
   );
   act(() => host.hold(agent, viewer));
-  expect(screen.getAllByRole("menuitem")).toHaveLength(3);
+  expect(available()).toEqual([
+    ["Leave channel", true],
+    ["Archive channel", true],
+    ["Delete channel", true],
+  ]);
 });
+it.each([
+  ["Archive", false],
+  ["Unarchive", true],
+])(
+  "keeps %s in place, unavailable, when the channel changes under an open menu",
+  async (label, archived) => {
+    const user = userEvent.setup();
+    const choose = vi.fn();
+    const host = session();
+    const view = (archived: boolean) => (
+      <ContextMenuRoot open>
+        <MenuPopup>
+          <ChannelLifecycleMenu
+            channel={summary(archived ? { archived: true } : {})}
+            session={host}
+            choose={choose}
+            disabled={false}
+            separator
+          />
+        </MenuPopup>
+      </ContextMenuRoot>
+    );
+    const { rerender } = render(view(archived));
+    const item = screen.getByRole("menuitem", { name: `${label} channel` });
+    expect(item).not.toHaveAttribute("aria-disabled", "true");
+
+    // Someone else archives or restores it. The opposite action isn't the one
+    // the person is reaching for.
+    rerender(view(!archived));
+    expect(screen.getAllByRole("menuitem")[0]).toBe(item);
+    expect(item).toHaveTextContent(`${label} channel`);
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    await user.click(item);
+    expect(choose).not.toHaveBeenCalled();
+  },
+);
 it("fetches an owner profile again after a cache shrink cancels its read", () => {
   const { host } = menu(summary({ viewerRole: "member", owners: [agent] }));
   expect(host.profiles.ensure).toHaveBeenCalledOnce();

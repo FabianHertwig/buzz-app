@@ -29,6 +29,7 @@ import type {
   SoloRowControl,
 } from "./solo-navigation-contract";
 import { headerCreateAction } from "./header-create-action";
+import { HeldHeaderAction, HeldMenuActions } from "./HeldMenuActions";
 import { placeAfterName } from "./place-after-name";
 import { RegionDestinationContext } from "./SoloDestination";
 import { SoloDisclosure } from "./SoloDisclosure";
@@ -323,14 +324,24 @@ export function TeamRowControlMenuItems({
 }) {
   const [group] = useTeamRowGroup(session, channelId);
   const owner = group?.owner;
-  if (!group?.controls || !group.controlSlot || !owner?.activate) return null;
-  return group.controls.map(
-    (shape) =>
-      shape.menuLabel !== undefined && (
-        <MenuItem key={shape.id} onClick={() => owner.activate?.(shape.id)}>
-          {shape.menuLabel}
+  const actions =
+    group?.controlSlot && owner?.activate
+      ? group.controls?.flatMap(({ id, menuLabel }) =>
+          menuLabel === undefined ? [] : [{ id, label: menuLabel }],
+        )
+      : undefined;
+  return (
+    <HeldMenuActions key={channelId} actions={actions}>
+      {(saved, offered) => (
+        <MenuItem
+          key={saved.id}
+          disabled={!offered}
+          onClick={() => offered && owner?.activate?.(offered.id)}
+        >
+          {saved.label}
         </MenuItem>
-      ),
+      )}
+    </HeldMenuActions>
   );
 }
 
@@ -789,74 +800,65 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
                 size="compact"
                 label={`Actions for ${channel.name}`}
                 openDetails={() => void openDetails()}
-                leadingAction={
-                  leading && (
-                    <MenuItem onClick={activateLeading}>
-                      {leading.label}
-                    </MenuItem>
-                  )
-                }
-                startChat={
-                  createAction && (
-                    <MenuItem onClick={() => createAction.onActivate()}>
-                      {createAction.label}
-                    </MenuItem>
-                  )
-                }
-                afterDetails={(close) =>
-                  props.headerMenuActions?.map((action) => {
-                    const item = (
-                      <MenuItem
-                        key={action.id}
-                        label={action.label}
-                        onBlur={(event) => {
-                          // The menu restores focus to itself as the pointer
-                          // leaves the item. Let the hint track that pointer.
-                          if (
-                            action.hint &&
-                            event.relatedTarget ===
-                              event.currentTarget.closest('[role="menu"]')
-                          )
-                            event.preventBaseUIHandler();
-                        }}
-                        onKeyDown={(event) => {
-                          if (
-                            event.key !== "Escape" ||
-                            event.nativeEvent.isComposing ||
-                            !event.currentTarget.hasAttribute(
-                              "aria-describedby",
+                leadingAction={<HeldHeaderAction action={boundLeading} />}
+                startChat={<HeldHeaderAction action={createAction} />}
+                afterDetails={(close) => (
+                  <HeldMenuActions actions={props.headerMenuActions}>
+                    {(action, offered) => {
+                      const item = (
+                        <MenuItem
+                          key={action.id}
+                          label={action.label}
+                          disabled={!offered}
+                          onBlur={(event) => {
+                            // The menu restores focus to itself as the pointer
+                            // leaves the item. Let the hint track that pointer.
+                            if (
+                              action.hint &&
+                              event.relatedTarget ===
+                                event.currentTarget.closest('[role="menu"]')
                             )
-                          )
-                            return;
-                          // The hint would otherwise consume Escape before the menu.
-                          event.preventDefault();
-                          event.stopPropagation();
-                          close();
-                        }}
-                        onClick={() => {
-                          if (eligible(current()))
-                            void context.runAction(() => action.onSelect());
-                        }}
-                      >
-                        {action.icon != null && (
-                          <MenuIcon>{action.icon}</MenuIcon>
-                        )}
-                        {action.label}
-                      </MenuItem>
-                    );
-                    return action.hint ? (
-                      <Tooltip
-                        key={action.id}
-                        content={action.hint}
-                        side="right"
-                      >
-                        {item}
-                      </Tooltip>
-                    ) : (
-                      item
-                    );
-                  })
-                }
+                              event.preventBaseUIHandler();
+                          }}
+                          onKeyDown={(event) => {
+                            if (
+                              event.key !== "Escape" ||
+                              event.nativeEvent.isComposing ||
+                              !event.currentTarget.hasAttribute(
+                                "aria-describedby",
+                              )
+                            )
+                              return;
+                            // The hint would otherwise consume Escape before the menu.
+                            event.preventDefault();
+                            event.stopPropagation();
+                            close();
+                          }}
+                          onClick={() => {
+                            if (offered && eligible(current()))
+                              void context.runAction(() => offered.onSelect());
+                          }}
+                        >
+                          {action.icon != null && (
+                            <MenuIcon>{action.icon}</MenuIcon>
+                          )}
+                          {action.label}
+                        </MenuItem>
+                      );
+                      return action.hint ? (
+                        <Tooltip
+                          key={action.id}
+                          content={action.hint}
+                          side="right"
+                        >
+                          {item}
+                        </Tooltip>
+                      ) : (
+                        item
+                      );
+                    }}
+                  </HeldMenuActions>
+                )}
               />
               {createButton}
             </>

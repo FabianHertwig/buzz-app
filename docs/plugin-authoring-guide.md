@@ -337,6 +337,14 @@ In a Solo channel group, entries follow **View channel details**. An optional
 `icon` supplies decorative artwork and `hint` adds short help on focus or hover.
 The host rechecks the row’s channel membership before calling `onSelect`.
 
+While a menu is open, Buzz keeps your items in place so a click can't land on
+the wrong one. An item you stop offering, or give a new label, becomes
+unavailable and does nothing. An item you add shows the next time the menu
+opens. Other items run the callback from your latest render. This covers
+`menuActions` on `ui.Conversation`, the menu items from `headerMenuActions`,
+`headerLeading` and `headerCreateAction` on `ui.Workspace` and
+`ui.ChannelGroup`, and those from `rowControls` on `ui.ChannelGroup`.
+
 Check `teamRowChannelGroups === true` on the region handle that
 `registerSource` returns before passing `placement: "team-row"` to
 `ui.ChannelGroup`. The group's disclosure, create action and content
