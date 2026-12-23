@@ -1717,6 +1717,105 @@ test("a held since response preserves newer live updates and reconciles totals",
         "/me/activity?since=100.5",
         "/me/activity?limit=1",
       ]);
+
+      // If another refresh (e.g. focus) is already queued while a quiet
+      // mention-deletion `since` is in flight, carry the count check to that
+      // queued pass instead of delaying it behind `limit=1`.
+      const queuedRelay = scriptedRelay();
+      const queuedStore = createTestStore({
+        host: queuedRelay.host,
+        storage: memoryStorage({
+          v: 2,
+          marker: "100.5",
+          rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+          totals: totals({ channel: 1, mention: 1 }),
+        }),
+      });
+      const queuedGate = holdReads(queuedRelay);
+      queuedRelay.read({ rows: [], totals: null, marker: "100.6" });
+      queuedRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: false, preview: hex("b") })],
+        totals: totals({ channel: 0, mention: 0 }),
+        marker: "100.7",
+      });
+      queuedStore.observeDeletions(new Set([hex("a")]), true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await queuedGate.arrived();
+      const focusSync = queuedStore.sync();
+      queuedGate.release();
+      await queuedGate.arrived();
+      queuedGate.release();
+      await focusSync;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(queuedRelay.reads().map((r) => r.path)).toEqual([
+        "/me/activity?since=100.5",
+        "/me/activity?since=100.6",
+      ]);
+      expect(queuedStore.snapshot().totals).toEqual(totals());
+
+      // With three unread mentions (A, B, C), deleting B while A's quiet
+      // `since` is in flight is covered by the upcoming `limit=1` recount (no
+      // redundant second delta/recount), while deleting C after `limit=1`
+      // starts still triggers a follow-up check.
+      const multiRelay = scriptedRelay();
+      const multiStore = createTestStore({
+        host: multiRelay.host,
+        storage: memoryStorage({
+          v: 2,
+          marker: "100.5",
+          rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+          totals: totals({ channel: 1, mention: 3 }),
+        }),
+      });
+      const multiGate = holdReads(multiRelay);
+      multiRelay.read({ rows: [], totals: null, marker: "100.6" });
+      multiRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+        totals: totals({ channel: 1, mention: 1 }),
+        marker: "999.9",
+      });
+      multiStore.observeDeletions(new Set([hex("a")]), true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await multiGate.arrived();
+      multiStore.observeDeletions(new Set([hex("b")]), true);
+      multiGate.release();
+      await multiGate.arrived();
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(multiRelay.reads().map((r) => r.path)).toEqual([
+        "/me/activity?since=100.5",
+        "/me/activity?limit=1",
+      ]);
+      expect(multiStore.snapshot().totals?.mention).toBe(1);
+
+      // Deleting C while `limit=1` is already in flight DOES schedule a
+      // follow-up check once `limit=1` finishes with stale `mention: 1`.
+      multiRelay.read({ rows: [], totals: null, marker: "100.7" });
+      multiRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+        totals: totals({ channel: 1, mention: 1 }),
+        marker: "999.9",
+      });
+      multiRelay.read({ rows: [], totals: null, marker: "100.8" });
+      multiRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+        totals: totals({ channel: 1, mention: 0 }),
+        marker: "999.9",
+      });
+      multiStore.observeDeletions(new Set([hex("9")]), true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await multiGate.arrived();
+      multiGate.release();
+      await multiGate.arrived();
+      multiStore.observeDeletions(new Set([hex("c")]), true);
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await multiGate.arrived();
+      multiGate.release();
+      await multiGate.arrived();
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(multiStore.snapshot().totals?.mention).toBe(0);
     } finally {
       vi.useRealTimers();
     }

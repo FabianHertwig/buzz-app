@@ -1255,15 +1255,26 @@ export class ActivityStore {
             page.totals === null &&
             (list.totals?.mention ?? 0) > 0
           ) {
-            countPage = await this.readPage({ limit: 1 });
-            if (shouldDrop())
-              return {
-                list,
-                sinceSeq,
-                readSeq,
-                page,
-                dropped: true as const,
-              };
+            if (this.again) {
+              // Carry the count check to the already-queued refresh so it runs
+              // first instead of delaying row updates behind `limit=1`.
+              this.pendingMentionTotalsCheck = true;
+            } else {
+              // Consume deletions that arrived during `since` (the recount
+              // starts after them) while keeping `deletedDuringRead` for
+              // preview checks and catching any deletions after `limit=1`
+              // starts.
+              this.pendingMentionTotalsCheck = false;
+              countPage = await this.readPage({ limit: 1 });
+              if (shouldDrop())
+                return {
+                  list,
+                  sinceSeq,
+                  readSeq,
+                  page,
+                  dropped: true as const,
+                };
+            }
           }
           this.applyPageWithLive(list, page, live);
           if (countPage?.totals && list.totals)
@@ -1406,7 +1417,11 @@ export class ActivityStore {
       const checksMention =
         this.pendingMentionTotalsCheck && this.hasUnreadMentions();
       this.pendingMentionTotalsCheck = checksMention;
-      if (this.recheckDuringRead || this.hasPreview(deleted) || checksMention)
+      if (
+        this.recheckDuringRead ||
+        this.hasPreview(deleted) ||
+        (checksMention && !this.again)
+      )
         this.scheduleCheck(deleted.size > 0 ? DELETION_CHECK_JITTER_MS : 0);
       if (this.heldRetryTimer === undefined) this.flushHeld();
     } catch (error) {
