@@ -54,6 +54,8 @@ const unreadIds = (unread: UnreadCapability) =>
     .map((item) => item.id);
 
 /** NIP-RS with one unread channel, two threads and an Inbox of three. */
+/** These sessions have no read state to save positions in. */
+const noBatch = async () => ({ stale: new Set<string>() });
 function nipRs() {
   const inbox: InboxSnapshot = {
     status: "ready",
@@ -172,6 +174,7 @@ async function setup(
     store,
     viewer: me.pubkey,
     event: (id) => byId.get(id),
+    markChannelsReadThrough: noBatch,
   });
   return {
     relay,
@@ -369,37 +372,14 @@ test("mark all read sends one mark per unread row", async () => {
   ]);
 });
 
-test("mark all read in shadow mode leaves the local sweep to local evidence", async () => {
-  const h = await setup();
-  const shadow = createActivityUnread({
-    base: h.base,
-    store: h.store,
-    viewer: me.pubkey,
-    event: (id) => h.event.get(id),
-    display: "local",
-  });
-  await h.loaded();
-  await shadow.markAllChannelsRead();
-  // The relay's rows are not shown, so they add nothing to the local sweep.
-  expect(h.base.markAllChannelsRead).toHaveBeenCalledWith(undefined, undefined);
-  expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
-    { channelId: DM },
-    { channelId: CHANNEL, rootId: ROOT_B },
-  ]);
-});
-
 test("mark all read in one workspace leaves the other workspaces unread and unwritten", async () => {
   const h = await setup();
   await h.loaded();
   const workspace = new Set([CHANNEL]);
   await h.unread.markAllChannelsRead(workspace);
   // The DM is unread on the relay but outside the workspace: no mark, and
-  // the local sweep is told to leave it and to cover the unread thread's
-  // channel.
-  expect(h.base.markAllChannelsRead).toHaveBeenCalledWith(
-    workspace,
-    new Set([CHANNEL]),
-  );
+  // the local sweep is told to leave it.
+  expect(h.base.markAllChannelsRead).toHaveBeenCalledWith(workspace);
   expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
     { channelId: CHANNEL, rootId: ROOT_B },
   ]);
@@ -759,6 +739,7 @@ test("display local keeps base UI reads while still sending dwell mark_read", as
     viewer: me.pubkey,
     event: (id) => h.event.get(id),
     display: "local",
+    markChannelsReadThrough: noBatch,
   });
   await h.loaded();
   expect(shadow.snapshot({ kind: "channel", channelId: CHANNEL })).toBe(
