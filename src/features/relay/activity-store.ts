@@ -167,6 +167,7 @@ type SavedFlags = {
   mutesMoved: boolean;
   carryImport: boolean;
   pendingMutes: Map<string, PendingMute>;
+  preferredMutes?: ReadonlySet<string>;
 };
 
 function loadFlags(storage?: ActivityFlagStorage): SavedFlags {
@@ -198,6 +199,13 @@ function loadFlags(storage?: ActivityFlagStorage): SavedFlags {
           flags.pendingMutes.set(id, { state, origin: "live" });
       }
     }
+    if (Array.isArray(raw.preferredMutes))
+      flags.preferredMutes = new Set(
+        raw.preferredMutes.filter(
+          (id): id is string =>
+            typeof id === "string" && isActivityChannelUuid(id),
+        ),
+      );
   } catch {
     // Unreadable flags read as never set.
   }
@@ -552,6 +560,8 @@ export class ActivityStore {
   private mutesMoved: boolean;
   private carryImport: boolean;
   private readonly _pendingMutes: Map<string, PendingMute>;
+  private _preferredMutes: ReadonlySet<string> | undefined;
+  private preferredMutesOwed = false;
   private readonly clearedPendingMutes = new Map<string, PendingMuteOrigin>();
   private pendingVersion = 0;
   private emitQueued = false;
@@ -652,6 +662,7 @@ export class ActivityStore {
     this.mutesMoved = flags.mutesMoved;
     this.carryImport = flags.carryImport;
     this._pendingMutes = flags.pendingMutes;
+    this._preferredMutes = flags.preferredMutes;
     this.nipRsSettled = nipRsSettled;
     let rawSaved: unknown;
     try {
@@ -784,6 +795,22 @@ export class ActivityStore {
    * must survive restarts until confirmed on the relay. */
   get pendingMutes(): ReadonlyMap<string, PendingMute> {
     return this._pendingMutes;
+  }
+
+  /** The muted preferences the relay was last brought up to date with, kept
+   * across restarts so a change made while the app was closed is noticed. */
+  get preferredMutes(): ReadonlySet<string> | undefined {
+    return this._preferredMutes;
+  }
+
+  savePreferredMutes(muted: ReadonlySet<string>) {
+    if (this.closed) return;
+    const ids = [...muted].filter(isActivityChannelUuid);
+    const saved = this._preferredMutes;
+    if (saved?.size === ids.length && ids.every((id) => saved.has(id))) return;
+    this._preferredMutes = new Set(ids);
+    this.preferredMutesOwed = true;
+    this.persistFlagsSoon();
   }
 
   /** Changes whenever `pendingMutes` does; subscribers hear of it. */
@@ -1020,6 +1047,9 @@ export class ActivityStore {
       saved.pendingMutes.set(id, entry);
     }
     const pendingEntries = [...saved.pendingMutes];
+    const preferredMutes = this.preferredMutesOwed
+      ? this._preferredMutes
+      : saved.preferredMutes;
     const liveEntries = pendingEntries.filter(
       ([, entry]) => entry.origin === "live",
     );
@@ -1039,9 +1069,12 @@ export class ActivityStore {
           }
         : {}),
       ...(carriedIds.length ? { carriedMutes: carriedIds } : {}),
+      ...(preferredMutes ? { preferredMutes: [...preferredMutes] } : {}),
     });
     this.flagsOwed = !ok;
-    if (ok) this.clearedPendingMutes.clear();
+    if (!ok) return;
+    this.clearedPendingMutes.clear();
+    this.preferredMutesOwed = false;
   }
 
   private persist(saveList = true) {

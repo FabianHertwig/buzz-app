@@ -799,7 +799,11 @@ export async function readSidebarPreferences(
           authors: [viewer],
           "#d": [coordinate],
           limit: 1,
-          ...(consistency ? { consistency } : {}),
+          // Mutes are compared with the last session's and sent to the relay,
+          // so a lagging replica would undo one made just before a restart.
+          ...(consistency || coordinate === "channel-mutes"
+            ? { consistency: "strong" as const }
+            : {}),
         })),
         {
           signal,

@@ -210,8 +210,10 @@ it.each([false, true])(
       );
       expect(batches).toHaveLength(fails ? 3 : 2);
       expect(
-        batches[0].body.every((filter) => filter.consistency === undefined),
-      ).toBe(true);
+        batches[0].body
+          .filter((filter) => filter.consistency === "strong")
+          .map((filter) => filter["#d"][0]),
+      ).toEqual(["channel-mutes"]);
       for (const { body } of batches.slice(1))
         expect(body.every((filter) => filter.consistency === "strong")).toBe(
           true,

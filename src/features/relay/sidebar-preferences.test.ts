@@ -18,6 +18,7 @@ import {
 } from "./sidebar-preferences";
 import { keypair, signed, scriptedTransport, flush, roster } from "./testing";
 import type { LiveCallbacks } from "./live";
+import type { ReadFilter } from "./events";
 import { ReadError } from "./errors";
 
 const groups = {
@@ -737,6 +738,22 @@ it("writer reconciliation cannot join an older in-flight preference read", async
     ]),
     { signal, priority: "foreground", fresh: true },
   );
+});
+
+it("reads mutes from the writer, so a lagging replica cannot undo one made before a restart", async () => {
+  const read = vi.fn(async (_filters: readonly ReadFilter[]) => []);
+  const signal = new AbortController().signal;
+  await readSidebarPreferences(
+    { read },
+    "viewer",
+    async () => expected,
+    signal,
+  );
+  expect(
+    read.mock.calls[0]?.[0]
+      .filter((filter) => filter.consistency === "strong")
+      .flatMap((filter) => filter["#d"]),
+  ).toEqual(["channel-mutes"]);
 });
 
 it("admits only the complete bounded sidebar batch beyond the normal reader limit", async () => {

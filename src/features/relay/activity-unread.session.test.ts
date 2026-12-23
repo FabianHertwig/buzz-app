@@ -869,6 +869,7 @@ it("a session runs one-time NIP-RS carryover, opens the hold, persists carried, 
     v: 1,
     carried: true,
     mutesMoved: true,
+    preferredMutes: [],
   });
   expect(relay.writes()[0]?.body).toEqual({
     intents: [{ type: "carry_unread", target: { channel_id: CHANNEL } }],
