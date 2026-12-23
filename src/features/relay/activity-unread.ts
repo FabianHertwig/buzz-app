@@ -966,13 +966,16 @@ function relayReading(
         return read;
       },
       async catchUp(messageId: string, replyRoot?: string) {
-        const read = (await handle.catchUp(messageId, replyRoot)) ?? false;
-        if (!read) return false;
         const root = replyRoot ?? rootId;
         const target: ReadTarget = root
           ? { kind: "thread", channelId, rootId: root }
           : { kind: "channel", channelId };
-        if (marks.holds(activityTarget(target), stay)) return true;
+        const held = () => marks.holds(activityTarget(target), stay);
+        // Leaving while this saves ends the hold, so check before it too.
+        const before = held();
+        const read = (await handle.catchUp(messageId, replyRoot)) ?? false;
+        if (!read) return false;
+        if (before || held()) return true;
         send(
           unsent(
             "mark_through",

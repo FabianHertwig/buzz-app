@@ -749,6 +749,24 @@ it("Mark as read reads the relay's row again only through what was read before t
   await vi.waitFor(() => expect(through()).toEqual([h.plain.id]));
 });
 
+it("a catch-up still saving when its visit leaves does not undo that visit's mark", async () => {
+  const h = markable();
+  await h.unread.ensure();
+  h.relay.write(applied(1));
+  const visit = {};
+  const reading = h.unread.reading(CHANNEL, undefined, visit);
+  await h.mark(CHANNEL, h.plain.id);
+  const next = message(h.peer, CHANNEL, "next", 20);
+  h.receive([next], { phase: "live", channelId: CHANNEL });
+  const caughtUp = reading.catchUp(next.id);
+  h.unread.leave(visit);
+  expect(await caughtUp).toBe(true);
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
+  expect(h.relay.writes()[0]?.body).toMatchObject({
+    intents: [{ type: "mark_unread" }],
+  });
+});
+
 it("a message marked unread here shows read once its row is read on another device", async () => {
   vi.useFakeTimers();
   const h = markable();
