@@ -963,11 +963,14 @@ it.each([
       totals: totals(),
       marker: "200.1",
     });
-    await vi.waitFor(() =>
-      expect(
-        h.session.relayActivity?.snapshot().rows.get(`thread:${h.top.id}`)
-          ?.readThrough,
-      ).toBe(newest),
+    // The first read had no answer: its retry can take a second.
+    await vi.waitFor(
+      () =>
+        expect(
+          h.session.relayActivity?.snapshot().rows.get(`thread:${h.top.id}`)
+            ?.readThrough,
+        ).toBe(newest),
+      { timeout: 2_000 },
     );
     h.relay.write(
       applied(1, [
