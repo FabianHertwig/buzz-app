@@ -1,10 +1,9 @@
-import { eventDto, type RelayEvent } from "./events.ts";
+import type { RelayEvent } from "./events.ts";
 import {
   READ_SNAPSHOT_BYTES,
   READ_SNAPSHOT_EVENTS,
 } from "./read-state-host.ts";
 import { record } from "./read-state-model.ts";
-import { yieldToHost } from "./yield.ts";
 
 export function readSnapshotCommunity(value: unknown): string | undefined {
   if (
@@ -36,11 +35,18 @@ export function isReadSnapshotFilter(raw: unknown, viewer: string): boolean {
     filter.authors[0] === viewer
   );
 }
+/** Use the transport's existing proof verifier and numeric work accounting. */
+type VerifySnapshotEvents = (
+  events: readonly unknown[],
+  signal?: AbortSignal,
+) => Promise<RelayEvent[]>;
+
 /** Complete at the writer's cut only; not a CAS revision, message total or live cursor. */
 export async function parseReadSnapshot(
   raw: unknown,
   viewer: string,
   communityId: string,
+  verifyEvents: VerifySnapshotEvents,
   signal?: AbortSignal,
 ): Promise<RelayEvent[]> {
   if (
@@ -57,11 +63,19 @@ export async function parseReadSnapshot(
       READ_SNAPSHOT_BYTES
   )
     throw new Error("Complete read-state snapshot unavailable or mismatched");
-  const events: RelayEvent[] = [];
-  const coordinates = new Set<string>();
-  for (let i = 0; i < raw.events.length; i++) {
+  signal?.throwIfAborted();
+  let events: RelayEvent[];
+  try {
+    events = await verifyEvents(raw.events, signal);
+  } catch (error) {
     signal?.throwIfAborted();
-    const event = eventDto(raw.events[i]);
+    throw error;
+  }
+  if (events.length !== raw.events.length)
+    throw new Error("Snapshot event verification was incomplete");
+  const coordinates = new Set<string>();
+  for (const event of events) {
+    signal?.throwIfAborted();
     if (event.pubkey !== viewer || event.kind !== 30078)
       throw new Error("Snapshot contains another principal or kind");
     // The envelope promises current events, never two versions of one address.
@@ -69,8 +83,6 @@ export async function parseReadSnapshot(
     if (coordinates.has(coordinate))
       throw new Error("Snapshot contains duplicate coordinates");
     coordinates.add(coordinate);
-    events.push(event);
-    if ((i + 1) % 12 === 0) await yieldToHost();
   }
   signal?.throwIfAborted();
   return events;

@@ -1162,3 +1162,104 @@ it("broker transport chunks /verify-signatures requests, exposes verifyStored, a
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   expect(verifySignal?.aborted).toBe(true);
 });
+
+it("verifies and cancels broker snapshots with the session signature check", async () => {
+  const relay = keypair();
+  const communityId = "11111111-1111-4111-8111-111111111111";
+  const events = Array.from({ length: 13 }, (_, index) =>
+    signed(key, {
+      kind: 30078,
+      content: `fixture-${index}`,
+      tags: [["d", `fixture-${String(index).padStart(3, "0")}`]],
+    }),
+  );
+  const envelope = (snapshotEvents: readonly unknown[]) => ({
+    read_state_snapshot: 1,
+    complete: true,
+    pubkey: key.pubkey,
+    community_id: communityId,
+    snapshot_id: "b".repeat(64),
+    events: snapshotEvents,
+  });
+  let queryReply: unknown = envelope(events);
+  const verifyCalls: { claims: unknown[] }[] = [];
+  let holdVerify = false;
+  let heldSignal: AbortSignal | null | undefined;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/session"))
+        return Response.json({
+          viewer: key.pubkey,
+          relayAuthor: relay.pubkey,
+          readStateCommunity: communityId,
+        });
+      if (url.endsWith("/query")) return Response.json(queryReply);
+      if (url.endsWith("/verify-signatures")) {
+        const claims = (JSON.parse(String(init?.body)) as { claims: unknown[] })
+          .claims;
+        verifyCalls.push({ claims });
+        if (holdVerify) {
+          heldSignal = init?.signal;
+          return new Promise<Response>((_resolve, reject) => {
+            heldSignal?.addEventListener("abort", () =>
+              reject(heldSignal?.reason),
+            );
+          });
+        }
+        return Response.json(nativeSignatureChecks({ claims }));
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }),
+  );
+  const transport = await connectBrokerTransport();
+  assert.exists(transport.readStateSnapshot);
+  const signal = new AbortController().signal;
+  const accepted = await transport.readStateSnapshot(
+    signal,
+    "synthetic",
+    "foreground",
+  );
+  expect(accepted.map((event) => event.id)).toEqual(
+    events.map((event) => event.id),
+  );
+  expect(verifyCalls).toHaveLength(1);
+  expect(verifyCalls[0]?.claims).toHaveLength(events.length);
+
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-warm", "foreground"),
+  ).resolves.toHaveLength(events.length);
+  expect(verifyCalls).toHaveLength(1);
+
+  const first = events[0];
+  assert.exists(first);
+  queryReply = envelope([{ ...first, sig: "0".repeat(128) }]);
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-invalid", "foreground"),
+  ).rejects.toThrow("Relay supplied a malformed or invalidly signed event");
+
+  const foreign = signed(relay, {
+    kind: 30078,
+    content: "fictional foreign principal",
+    tags: [["d", "fixture-foreign"]],
+  });
+  queryReply = envelope([foreign]);
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-scope", "foreground"),
+  ).rejects.toThrow("Snapshot contains another principal or kind");
+
+  holdVerify = true;
+  queryReply = envelope([
+    signed(key, { kind: 30078, content: "held", tags: [["d", "held"]] }),
+  ]);
+  const cancel = new AbortController();
+  const pending = transport.readStateSnapshot(
+    cancel.signal,
+    "synthetic-cancel",
+    "foreground",
+  );
+  await vi.waitFor(() => expect(heldSignal).toBeDefined());
+  cancel.abort(new DOMException("Read cancelled", "AbortError"));
+  expect(heldSignal?.aborted).toBe(true);
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+});

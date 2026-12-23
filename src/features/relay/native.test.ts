@@ -2060,6 +2060,72 @@ it("reads the complete snapshot and activity through the native query route", as
   ).rejects.toThrow("Activity filter rejected");
 });
 
+it("verifies native snapshots with the session signature check", async () => {
+  discovery = {
+    read_state_snapshot: {
+      version: 1,
+      community_id: "11111111-1111-4111-8111-111111111111",
+    },
+  };
+  const transport = await connectNativeTransport(community);
+  assert.exists(transport.readStateSnapshot);
+  const signal = new AbortController().signal;
+  const events = Array.from({ length: 13 }, (_, index) =>
+    signed(viewer, {
+      kind: 30078,
+      content: `fixture-${index}`,
+      tags: [["d", `fixture-${String(index).padStart(3, "0")}`]],
+    }),
+  );
+  const envelope = (snapshotEvents: readonly unknown[]) => ({
+    read_state_snapshot: 1,
+    complete: true,
+    pubkey: viewer.pubkey,
+    community_id: "11111111-1111-4111-8111-111111111111",
+    snapshot_id: "a".repeat(64),
+    events: snapshotEvents,
+  });
+  respond = () => ({ body: envelope(events) });
+  const checks = () =>
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([command]) => command === "relay_verify_signatures");
+  const accepted = await transport.readStateSnapshot(
+    signal,
+    "synthetic",
+    "foreground",
+  );
+  expect(accepted.map((event) => event.id)).toEqual(
+    events.map((event) => event.id),
+  );
+  expect(checks()).toHaveLength(1);
+  const [, sent] = checks()[0] ?? [];
+  expect(sent).toMatchObject({ claims: { length: events.length } });
+
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-warm", "foreground"),
+  ).resolves.toHaveLength(events.length);
+  expect(checks()).toHaveLength(1);
+
+  const first = events[0];
+  assert.exists(first);
+  const forged = { ...first, sig: "0".repeat(128) };
+  respond = () => ({ body: envelope([forged]) });
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-invalid", "foreground"),
+  ).rejects.toThrow("Relay supplied a malformed or invalidly signed event");
+
+  const foreign = signed(keypair(), {
+    kind: 30078,
+    content: "fictional foreign principal",
+    tags: [["d", "fixture-foreign"]],
+  });
+  respond = () => ({ body: envelope([foreign]) });
+  await expect(
+    transport.readStateSnapshot(signal, "synthetic-scope", "foreground"),
+  ).rejects.toThrow("Snapshot contains another principal or kind");
+});
+
 it("prepares HEIC and video in the native upload without dev-broker fetches", async () => {
   const transport = await connectNativeTransport(community);
   assert(transport.uploadAttachment);

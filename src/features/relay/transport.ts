@@ -281,9 +281,12 @@ export interface ReadTransport {
     signal: AbortSignal,
   ): Promise<string | undefined>;
   readonly profiling?: RelayProfiler;
-  /** Verifies events read back from device storage as a relay read does, with
-   * the host's batch check. Rejects on any bad record or host failure. */
-  verifyStored?(values: readonly unknown[]): Promise<RelayEvent[]>;
+  /** Verifies events no relay read has admitted (device storage, state snapshots)
+   * with the host's batch check. Rejects on any bad record or host failure. */
+  verifyStored?(
+    values: readonly unknown[],
+    signal?: AbortSignal,
+  ): Promise<RelayEvent[]>;
   /** Verified incoming traffic. The session owns this subscription and fences late delivery. */
   subscribe?(callbacks: LiveCallbacks): LiveSubscription;
   /** Stable community endpoint identity for durable session partitioning. */
@@ -854,7 +857,7 @@ export async function connectBrokerTransport(
   const scheduledSends = parseScheduledSendLimits(session.scheduledSends);
   return {
     profiling,
-    verifyStored: (values) => parseEvents(values, verify),
+    verifyStored: (values, signal) => parseEvents(values, verify, signal),
     ...(Number.isSafeInteger(session.liveLag)
       ? { liveLag: session.liveLag as number }
       : {}),
@@ -1368,6 +1371,8 @@ export async function connectBrokerTransport(
                 JSON.parse(sized(await readSnapshotText(response))),
                 session.viewer as string,
                 session.readStateCommunity as string,
+                (events, verifySignal) =>
+                  parseEvents(events, verify, verifySignal),
                 signal,
               );
             });
@@ -1791,7 +1796,7 @@ export async function connectSignedTransport(
   const upload = signer.upload?.bind(signer);
   return {
     profiling,
-    verifyStored: (values) => parseEvents(values, verify),
+    verifyStored: (values, signal) => parseEvents(values, verify, signal),
     ...(upload ? { uploadAttachment: hostUpload(upload, httpOrigin) } : {}),
     ...(liveLag !== undefined ? { liveLag } : {}),
     observePresence: presence.observe,
