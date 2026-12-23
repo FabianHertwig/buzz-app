@@ -21,6 +21,7 @@ import { setRememberAgentsPreference } from "./mention-preferences";
 import { type SheetReveal, SheetRevealContext } from "./sheet-reveal";
 import { useMissingThreadRoot } from "./missing-thread-roots";
 import { selectNewestMessage } from "./message-selection";
+import { useShownThread } from "./MessageEditScope";
 import type { MessageRowProps } from "./MessageRow";
 import type { MessageComposerProps } from "./MessageComposer";
 import { createAgentLibrary } from "../agents/library";
@@ -71,7 +72,11 @@ vi.mock("./MessageRow", () => ({
     onOpenMediaReview,
     branchSummary,
   }: MessageRowProps & { branchSummary?: ReactNode }) => (
-    <article data-message-id={row.id} data-scope={scope}>
+    <article
+      data-message-id={row.id}
+      data-scope={scope}
+      data-shown-thread={useShownThread()}
+    >
       <span>{row.content}</span>
       <button type="button" onClick={() => onReply?.(row.id)}>
         Reply to {row.content}
@@ -923,6 +928,19 @@ it("confirms a root missing only when the relay answered without it", () => {
   } finally {
     missing.unmount();
   }
+});
+it("tells its messages their thread when opened at a reply", () => {
+  const h = messagesHarness();
+  h.props.messageId = "reply";
+  h.snapshot.replies = [
+    { ...row, id: "reply", content: "reply", threadRootId: row.id },
+  ];
+  h.render();
+  for (const text of ["root", "reply"])
+    expect(screen.getByText(text).closest("article")).toHaveAttribute(
+      "data-shown-thread",
+      row.id,
+    );
 });
 it("scopes its reading leases to its thread while the original is unavailable", () => {
   const h = messagesHarness();

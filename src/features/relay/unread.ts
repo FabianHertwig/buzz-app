@@ -129,8 +129,8 @@ export type UnreadSnapshot = Readonly<{
   coverage: "unknown" | "observed";
   freshness: "unknown" | "observed" | "stale";
   manual: "none" | "local-only" | "remote";
-  /** Messages in this target that this device marked unread (device-only, never
-   * sent anywhere), and how many of them count as attention. Part of the
+  /** Messages in this target that this device marked unread (this saved mark
+   * is device-only), and how many of them count as attention. Part of the
    * snapshot's equality, so a mark alone notifies. Absent when none. */
   marked?: Readonly<{ count: number; attention: number }>;
   /** Channel targets: `false` when the relay lists the channel with no
@@ -445,8 +445,25 @@ export interface UnreadCapability {
   markAllChannelsRead(
     channelIds?: ReadonlySet<string>,
   ): Promise<readonly ReadMutationResult[]>;
-  markUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
-  clearUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
+  /** `viewRoot` names the thread a message was marked in. A thread's first
+   * message, or a reply also sent to the channel, can be marked from either
+   * place, and only that place becomes unread on other devices. */
+  markUnreadLocal(
+    target: ReadTarget,
+    viewRoot?: string,
+  ): Promise<ReadMutationResult>;
+  /** Undoes a read of one message. Unlike `markUnreadLocal`, it stays on this
+   * device: the relay can only mark everything from a message on unread. */
+  undoMessageRead(
+    target: Extract<ReadTarget, { kind: "message" }>,
+  ): Promise<ReadMutationResult>;
+  /** With `revision`, from saving the mark, or `opened` for one saved before
+   * this window opened, a newer mark, or none left to clear, is left alone,
+   * with no result. */
+  clearUnreadLocal(
+    target: ReadTarget,
+    revision?: number | "opened",
+  ): Promise<ReadMutationResult | undefined>;
   readonly syncedManualUnread: false;
 }
 /** How far before the newest event a batch already returned a repair reads
@@ -1798,6 +1815,9 @@ export function createUnread({
     if (closed || !allowed(channelId)) return unknown;
     indexEvidence();
     const event = events.get(messageId);
+    // A mark outlives its message being dropped from memory.
+    if (!event && reads.localUnread(`msg:${messageId}`))
+      return Object.freeze({ ...unknown, marked: true });
     if (!event || channelOf(event) !== channelId || !contentKind(event))
       return unknown;
     const entry = byId.get(messageId);
@@ -5251,22 +5271,32 @@ export function createUnread({
           .catch(() => undefined);
       return result;
     },
-    async clearUnreadLocal(target) {
+    undoMessageRead: (target) => capability.markUnreadLocal(target),
+    async clearUnreadLocal(target, revision) {
       const key = targetKey(target);
       const channelValid = channelIntentValid(target.channelId);
       const valid = () => {
         if (!channelValid()) return false;
-        if (target.kind !== "channel")
-          requireMessage(
-            target,
-            target.kind === "thread" ? target.rootId : target.messageId,
-          );
+        // A message's own mark can go before the message has loaded.
+        if (target.kind === "thread") requireMessage(target, target.rootId);
         return true;
       };
       if (!valid()) throw new Error("Unread target unavailable");
+      let skip = false;
       return serialize(target.channelId, () =>
-        reads.clearLocalUnread(key, [key], valid),
-      );
+        reads.clearLocalUnread(key, [key], (current) => {
+          if (revision !== undefined) {
+            const latest =
+              revision === "opened" ? reads.openedRevision() : revision;
+            const marked = ownValue(current.localUnread, key);
+            skip = marked === undefined || marked > latest;
+          }
+          return valid() && !skip;
+        }),
+      ).catch((error) => {
+        if (!skip) throw error;
+        return undefined;
+      });
     },
   });
   /** Active whole-thread `thread:` marks in `channelId`: uses the

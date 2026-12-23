@@ -36,7 +36,11 @@ import { PIN_KIND, refusedPinCommand, UNPIN_KIND } from "../relay/pins";
 import { RefusedPin } from "./RefusedPin";
 import { followUpQueue } from "./follow-up-queue";
 import { usePinnedMessages } from "./use-pins";
-import { MessageEditScope, useMessageEditScope } from "./MessageEditScope";
+import {
+  MessageEditScope,
+  useMessageEditScope,
+  useShownThread,
+} from "./MessageEditScope";
 import { useAfterMessageMenuClose } from "./MessageActionBar";
 import { lastEditableMessage, useCloseAfterPaint } from "./useMessageEdit";
 import { readingDocumentActive } from "./use-reading";
@@ -178,6 +182,7 @@ export function useMessageDeletion() {
 export function useMessageKeyActions(session: RelaySession) {
   const management = useContext(Management);
   const editor = useMessageEditScope();
+  const shownThread = useShownThread();
   return useMemo(() => {
     if (!management) return undefined;
     const joined = (row: ChannelMessage) => joinedChannel(row, session);
@@ -203,11 +208,14 @@ export function useMessageKeyActions(session: RelaySession) {
       markUnread(row: ChannelMessage) {
         management.report(undefined);
         void session.unread
-          .markUnreadLocal({
-            kind: "message",
-            channelId: row.channelId,
-            messageId: row.id,
-          })
+          .markUnreadLocal(
+            {
+              kind: "message",
+              channelId: row.channelId,
+              messageId: row.id,
+            },
+            shownThread,
+          )
           .catch((cause) =>
             management.report(
               cause instanceof Error
@@ -217,7 +225,7 @@ export function useMessageKeyActions(session: RelaySession) {
           );
       },
     };
-  }, [management, editor, session]);
+  }, [management, editor, session, shownThread]);
 }
 
 /** Your own messages and coordination between agents are never unread, so
@@ -529,6 +537,7 @@ export function MessageReadStateItem({
   session: RelaySession;
 }) {
   const management = useManagedMessage(row, session);
+  const shownThread = useShownThread();
   const target = {
     kind: "message" as const,
     channelId: row.channelId,
@@ -547,7 +556,7 @@ export function MessageReadStateItem({
         void (
           unread
             ? session.unread.markMessageRead(row.channelId, row.id)
-            : session.unread.markUnreadLocal(target)
+            : session.unread.markUnreadLocal(target, shownThread)
         ).catch((cause) =>
           management.report(
             cause instanceof Error

@@ -1321,11 +1321,15 @@ function InboxList({
     );
   }
   /** Undo outlives the page and the busy guard: unread again on this device
-   * (saved read state is not rewound), on the same local path as Mark unread. */
+   * (saved read state is not rewound). For one message it restores only that
+   * reminder, where Mark unread goes to every device from there on. */
   function undoRead(item: InboxItem) {
     void (async () => {
+      const { target } = item;
       try {
-        await session.unread.markUnreadLocal(item.target);
+        if (target.kind === "message")
+          await session.unread.undoMessageRead(target);
+        else await session.unread.markUnreadLocal(target);
       } catch {
         notify("Couldn't mark unread", "error");
       }

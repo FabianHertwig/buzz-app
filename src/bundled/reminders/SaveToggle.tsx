@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useShownThread } from "../../features/messages/MessageEditScope";
 import type { ChannelMessage } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -29,6 +30,7 @@ export function SaveToggle({
   onSaved?: (id: string) => void;
   markUnread?: boolean;
 }) {
+  const shownThread = useShownThread();
   const [failed, setFailed] = useState<keyof typeof FAILED>();
   const [pending, setPending] = useState(false);
   // What the activation meant, fixed at first run: a write whose confirmation
@@ -67,11 +69,14 @@ export function SaveToggle({
         }
         step = "unread";
         if (markUnread)
-          await session.unread.markUnreadLocal({
-            kind: "message",
-            channelId: message.channelId,
-            messageId: message.id,
-          });
+          await session.unread.markUnreadLocal(
+            {
+              kind: "message",
+              channelId: message.channelId,
+              messageId: message.id,
+            },
+            shownThread,
+          );
       }
       close();
     } catch {

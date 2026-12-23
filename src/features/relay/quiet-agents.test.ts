@@ -739,6 +739,30 @@ it("a thread and a Solo chat marked unread elsewhere show in Activity when your 
   ).toEqual(["room", "solo"]);
 });
 
+it("a quiet thread marked unread from a message elsewhere shows in Activity", async () => {
+  const rows: Record<string, unknown>[] = [];
+  const h = setup({
+    relayPage: firstPage(rows, { totals: totals({ thread: 1 }) }),
+  });
+  const root = message(h.viewer, "room", "question", 10);
+  const tags = [["e", root.id, "", "reply"]];
+  const reply = message(h.person, "room", "answer", 11, tags);
+  const quiet = message(h.agent, "room", "status", 12, tags);
+  rows.push({
+    ...threadRow(root.id, "room", { preview: quiet.id }),
+    unread_from: reply.id,
+  });
+  await h.profiles();
+  h.lists.add("example-ci", [{ channelId: "room", rootId: root.id }]);
+  await h.unread.ensure();
+  h.emit([root, reply, quiet]);
+  await h.unread.markMessageRead("room", reply.id);
+  await flush();
+  expect(
+    h.unread.inbox().items.filter((item) => item.unreadCount),
+  ).toHaveLength(1);
+});
+
 it("a Solo chat's row never shows a quiet agent message", async () => {
   const h = setup();
   await h.profiles();
