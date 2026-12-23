@@ -2363,6 +2363,54 @@ it("keeps the list's error when a group lookup lands after the pass failed", asy
   });
 });
 
+it.each([undefined, "strong"] as const)(
+  "keeps the list's error when the creation read a label listing starts lands after the pass failed (consistency %s)",
+  async (consistency) => {
+    const h = setup({}, { channelIdentity: true });
+    h.channels.ensureList();
+    // A NIP-CL pass reads the viewer's system channels first.
+    (await h.next(39002)).respond([]);
+    await h.rosters(1);
+    await vi.waitFor(() => expect(h.channels.list().status).toBe("ready"));
+    const id = "43000000-0000-4000-8000-000000000002";
+    const creator = keypair().pubkey;
+    const stream = metadata(relay, id, "labeled", 1_700_000_000, [
+      ["public"],
+      ["t", "stream"],
+      ["t", "for-you"],
+      ["P", creator],
+    ]);
+    const done = h.channels.findLabeled?.(
+      { creator, label: "for-you" },
+      consistency && { consistency },
+    );
+    assert.exists(done);
+    const take = async (
+      match: (filter: Record<string, unknown>) => boolean,
+    ) => {
+      await vi.waitFor(() =>
+        expect(h.pending.some((r) => match(r.filters[0] ?? {}))).toBe(true),
+      );
+      const at = h.pending.findIndex((r) => match(r.filters[0] ?? {}));
+      return h.pending.splice(at, 1)[0] as (typeof h.pending)[number];
+    };
+    const lookup = await take((f) => !!f["#P"]);
+    (await take((f) => !f["#P"])).fail(new Error("Relay read failed (500)"));
+    await vi.waitFor(() => expect(h.channels.list().status).toBe("error"));
+    lookup.respond([stream]);
+    (await take((f) => !!f["#d"])).respond([stream]);
+    const creations = await take((f) => (f.kinds as number[]).includes(9007));
+    expect(h.channels.list().status).toBe("error");
+    creations.respond([]);
+    expect((await done).map((channel) => channel.id)).toEqual([id]);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.channels.list()).toMatchObject({
+      status: "error",
+      error: expect.any(String),
+    });
+  },
+);
+
 it("reads one group by its exact id, and reads found rosters ten at a time", async () => {
   const h = setup({}, { groups: true });
   h.channels.ensureList();

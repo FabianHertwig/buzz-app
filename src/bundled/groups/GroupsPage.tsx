@@ -251,7 +251,6 @@ function useGroups(session: RelaySession) {
   return { ...state, retry: () => setAttempt((n) => n + 1) };
 }
 
-/** Each group's first few members, with their profile pictures. */
 /** Reads profiles in the background, each call within what the directory
  * accepts at once. */
 function ensureProfiles(
@@ -265,6 +264,7 @@ function ensureProfiles(
       .catch(() => {});
 }
 
+/** Each group's first few members, with their profile pictures. */
 function useGroupFaces(
   session: RelaySession,
   groups: readonly ChannelSummary[] | undefined,
