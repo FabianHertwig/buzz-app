@@ -972,3 +972,38 @@ it("a session in shadow mode keeps publishing the NIP-RS badge", () => {
   fake.set("a", { observedCount: 2, attentionCount: 1 });
   expect(published()).toEqual({ unread: true, attention: 1 });
 });
+
+it("counts manual unread on unmuted DM and Solo chats as attention, but not muted or stream channels", () => {
+  const fake = fakeSession();
+  const state = observe(fake);
+  fake.join("stream");
+  fake.channelType("dm", "dm");
+  fake.channelType("solo", "solo");
+  expect(state()).toEqual({ unread: false, attention: 0 });
+
+  fake.set("dm", { observedCount: 0, attentionCount: 0, manual: "remote" });
+  expect(state()).toEqual({ unread: true, attention: 1 });
+
+  fake.set("solo", {
+    observedCount: 0,
+    attentionCount: 0,
+    manual: "local-only",
+  });
+  expect(state()).toEqual({ unread: true, attention: 2 });
+
+  fake.set("stream", { observedCount: 0, attentionCount: 0, manual: "remote" });
+  expect(state()).toEqual({ unread: true, attention: 2 });
+
+  fake.set("dm", { observedCount: 2, attentionCount: 2, manual: "remote" });
+  expect(state()).toEqual({ unread: true, attention: 3 });
+
+  fake.set("dm", { observedCount: 0, attentionCount: 0, manual: "remote" });
+  fake.preferences({ status: "ready", data: { muted: ["dm", "solo"] } });
+  expect(state()).toEqual({ unread: true, attention: 0 });
+
+  fake.preferences({ status: "ready", data: { muted: ["dm"] } });
+  expect(state()).toEqual({ unread: true, attention: 1 });
+
+  fake.membership({ id: "solo", members: [viewer], channelType: "stream" });
+  expect(state()).toEqual({ unread: true, attention: 0 });
+});

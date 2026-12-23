@@ -526,30 +526,43 @@ const withState = (
 it("matches a rebuild when another window's mark unread and clear arrive", async () => {
   const h = await setup();
   vi.spyOn(Date, "now").mockReturnValue((BASE + 50) * 1000);
-  const ping = event(peer, "room", BASE + 1, mention);
-  h.accept(ping, event(peer, "side", BASE + 2, mention));
-  const unread = () =>
-    h.same().items.find((item) => item.channelId === "room")?.unreadCount;
-  expect(unread()).toBe(1);
+  const note = event(peer, "dm", BASE + 1);
+  const ping = event(peer, "room", BASE + 2, mention);
+  h.accept(note, ping, event(peer, "side", BASE + 3, mention));
+  const row = (channelId: string) =>
+    h.same().items.find((item) => item.channelId === channelId);
+  expect(row("dm")).toMatchObject({ unreadCount: 1, manual: false });
+  expect(row("room")).toMatchObject({ unreadCount: 1, manual: false });
   await h.syncFromPeer((current) =>
-    withState(current, { frontiers: { room: ping.created_at } }),
+    withState(current, {
+      frontiers: { dm: note.created_at, room: ping.created_at },
+    }),
   );
-  expect(unread()).toBe(0);
+  expect(row("dm")).toMatchObject({ unreadCount: 0, manual: false });
+  expect(row("room")).toMatchObject({ unreadCount: 0, manual: false });
 
   const set = BASE + 50;
   await h.syncFromPeer((current) =>
     withState(current, {
-      overrides: { room: { set, clear: 0, baseline: ping.created_at } },
+      overrides: {
+        dm: { set, clear: 0, baseline: note.created_at },
+        room: { set, clear: 0, baseline: ping.created_at },
+      },
     }),
   );
-  expect(unread()).toBe(1);
+  expect(row("dm")).toMatchObject({ unreadCount: 0, manual: true });
+  expect(row("room")).toMatchObject({ unreadCount: 0, manual: false });
 
   await h.syncFromPeer((current) =>
     withState(current, {
-      overrides: { room: { set, clear: set + 1, baseline: ping.created_at } },
+      overrides: {
+        dm: { set, clear: set + 1, baseline: note.created_at },
+        room: { set, clear: set + 1, baseline: ping.created_at },
+      },
     }),
   );
-  expect(unread()).toBe(0);
+  expect(row("dm")).toMatchObject({ unreadCount: 0, manual: false });
+  expect(row("room")).toMatchObject({ unreadCount: 0, manual: false });
 });
 
 it("matches a rebuild when another window reads a thread whose root is gone", async () => {
@@ -612,54 +625,59 @@ it("matches a rebuild when another window drops a mark unread, and for prototype
   const names = ["toString", "constructor"];
   h.setRoster([
     ...h.roster(),
-    ...names.map((id) => ({ id, name: id, members: [viewer, peer] })),
+    ...names.map((id) => ({
+      id,
+      name: id,
+      channelType: "dm" as const,
+      members: [viewer, peer],
+    })),
   ]);
-  const read = event(peer, "room", BASE + 1, mention);
-  const pings = names.map((id) => event(peer, id, BASE + 1, mention));
-  h.accept(read, ...pings);
+  const read = event(peer, "dm", BASE + 1);
+  const notes = names.map((id) => event(peer, id, BASE + 1));
+  h.accept(read, ...notes);
   const at = BASE + 1;
-  const counts = () =>
+  const manual = () =>
     h
       .same()
-      .items.map((item) => [item.channelId, item.unreadCount] as const)
+      .items.map((item) => [item.channelId, item.manual] as const)
       .sort(([a], [b]) => a.localeCompare(b));
   const marked = Object.fromEntries(
-    ["room", ...names].map((id) => [
+    ["dm", ...names].map((id) => [
       id,
       { set: BASE + 50, clear: 0, baseline: at },
     ]),
   );
   await h.syncFromPeer((current) =>
     withState(current, {
-      frontiers: Object.fromEntries(["room", ...names].map((id) => [id, at])),
+      frontiers: Object.fromEntries(["dm", ...names].map((id) => [id, at])),
       overrides: marked,
     }),
   );
-  expect(counts()).toEqual([
-    ["constructor", 1],
-    ["room", 1],
-    ["toString", 1],
+  expect(manual()).toEqual([
+    ["constructor", true],
+    ["dm", true],
+    ["toString", true],
   ]);
 
   await h.syncFromPeer((current) => withState(current, { overrides: {} }));
-  expect(counts()).toEqual([
-    ["constructor", 0],
-    ["room", 0],
-    ["toString", 0],
+  expect(manual()).toEqual([
+    ["constructor", false],
+    ["dm", false],
+    ["toString", false],
   ]);
 
   await h.syncFromPeer((current) => withState(current, { overrides: marked }));
-  expect(counts()).toEqual([
-    ["constructor", 1],
-    ["room", 1],
-    ["toString", 1],
+  expect(manual()).toEqual([
+    ["constructor", true],
+    ["dm", true],
+    ["toString", true],
   ]);
   clock.mockReturnValue((BASE + 50 + 30 * 24 * 3600 + 700) * 1000);
   await h.reads.upkeep();
-  expect(counts()).toEqual([
-    ["constructor", 0],
-    ["room", 0],
-    ["toString", 0],
+  expect(manual()).toEqual([
+    ["constructor", false],
+    ["dm", false],
+    ["toString", false],
   ]);
 });
 

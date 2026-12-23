@@ -4,7 +4,7 @@ import type { RelayData } from "../relay/service";
 import type { ChannelSummary } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
 import { viewerMember } from "../relay/membership";
-import { rowUnread } from "../relay/unread";
+import { rowAttention, rowUnread } from "../relay/unread";
 import type { ReadTarget } from "../relay/read-state-model";
 import type { OpenTarget } from "../navigation/targets";
 import type { ActivityState } from "../relay/activity-store";
@@ -116,6 +116,7 @@ export function observeCommunityUnread(
   const channels = new Map<string, Watch>();
   let watches: Watch[] = [];
   const dms = new Set<string>();
+  const solos = new Set<string>();
   const scope = { viewer, communityOrigin };
   let mutedList: readonly string[] | undefined;
   let muted: ReadonlySet<string> = new Set();
@@ -161,12 +162,17 @@ export function observeCommunityUnread(
     const snapshot = session.unread.snapshot(watch.target);
     const stale = known && snapshot.freshness === "stale";
     const counted = !stale && (!known || snapshot.coverage === "observed");
+    const isMuted = muted.has(watch.id);
     const unread =
       counted &&
-      !(excludeMuted && muted.has(watch.id)) &&
-      rowUnread(snapshot, dms.has(watch.id), muted.has(watch.id));
+      !(excludeMuted && isMuted) &&
+      rowUnread(snapshot, dms.has(watch.id), isMuted);
     const attention = counted
-      ? ((snapshot.row ?? snapshot).attentionCount ?? 0)
+      ? rowAttention(
+          snapshot,
+          dms.has(watch.id) || solos.has(watch.id),
+          isMuted,
+        )
       : 0;
     const observed = known && counted;
     const unsampled = observed && !snapshot.sampled;
@@ -256,7 +262,7 @@ export function observeCommunityUnread(
   const roster = () => {
     if (closed) return;
     const ids = new Set<string>();
-    let dmsChanged = false;
+    let typesChanged = false;
     const wasGated = gated;
     gated = false;
     for (const channel of session.channels.list().channels) {
@@ -268,9 +274,15 @@ export function observeCommunityUnread(
       if (channel.channelType === "dm") {
         if (!dms.has(channel.id)) {
           dms.add(channel.id);
-          dmsChanged = true;
+          typesChanged = true;
         }
-      } else if (dms.delete(channel.id)) dmsChanged = true;
+      } else if (dms.delete(channel.id)) typesChanged = true;
+      if (channel.channelType === "solo") {
+        if (!solos.has(channel.id)) {
+          solos.add(channel.id);
+          typesChanged = true;
+        }
+      } else if (solos.delete(channel.id)) typesChanged = true;
       ids.add(channel.id);
     }
     let membership = false;
@@ -279,6 +291,8 @@ export function observeCommunityUnread(
       watch.stop();
       uncount(watch);
       channels.delete(id);
+      dms.delete(id);
+      solos.delete(id);
       membership = true;
     }
     for (const channelId of ids)
@@ -301,7 +315,7 @@ export function observeCommunityUnread(
         membership = true;
       }
     if (membership) watches = [...channels.values()];
-    if (membership || dmsChanged || gated !== wasGated || !current) changed();
+    if (membership || typesChanged || gated !== wasGated || !current) changed();
   };
   const stopVisibility = visibility?.subscribe(() => {
     const ids = visibility.snapshot().hidden;
