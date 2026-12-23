@@ -539,6 +539,7 @@ function boundRelay(readStateSignal = false) {
     sentHere: () => false,
     author: () => undefined,
     canParticipate: () => true,
+    followed: () => false,
     subscribeRoster: (listener) => {
       roster = listener;
       return () => {};

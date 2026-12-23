@@ -238,8 +238,8 @@ export type LiveActivityMessage = Readonly<{
   own: boolean;
   /** Your own message, sent from this client. */
   sentHere?: boolean;
-  /** Someone else's direct reply to a message of yours. */
-  answersYou?: boolean;
+  /** Someone else's reply to a message of yours, or in a thread you follow. */
+  listsThread?: boolean;
 }>;
 
 export type CapturedRowPreview = Readonly<{
@@ -2039,7 +2039,8 @@ export class ActivityStore {
   /** Applies a live message to its rows (the contract's rule), until the
    * next `since` read corrects them. Only the relay knows all that your own
    * message read or listed, so ask after each one. A reply for people to your
-   * message, or in a DM, lists its thread, so if it is not listed, ask. */
+   * message, in a thread you follow or in a DM lists its thread, so if it is
+   * not listed, ask. */
   observe(message: LiveActivityMessage) {
     if (this.closed) return;
     const at = Math.floor(this.now() / 1000);
@@ -2081,11 +2082,11 @@ export class ActivityStore {
     }
     if (message.agents) return;
     const { rootId, channelId } = message;
-    const listsThread =
+    const missingThread =
       !!rootId &&
       !this.list.rows.has(`thread:${rootId}`) &&
-      (message.answersYou || this.list.rows.has(`dm:${channelId}`));
-    if (message.own || listsThread) this.scheduleCheck();
+      (message.listsThread || this.list.rows.has(`dm:${channelId}`));
+    if (message.own || missingThread) this.scheduleCheck();
   }
 
   private stopTimers() {

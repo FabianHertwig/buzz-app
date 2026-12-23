@@ -17,6 +17,7 @@ import {
   threadRow,
   totals,
 } from "./activity-relay-fixture";
+import { memoryThreadFollows } from "./thread-follows";
 import { createShadowReportRegistry } from "./activity-shadow";
 import { keypair, message, metadata, roster, signed } from "./testing";
 import {
@@ -125,6 +126,7 @@ function setup(
       readStateFloor: () => 0,
       activityStorage: storage,
       outboxStorage: { load: () => [], save() {} },
+      threadFollows: memoryThreadFollows(),
       ...(flag === "1" || flag === "on" ? { activityMode: "on" as const } : {}),
       readPublisherLock: async (_signal, work) => work(),
       readStateStorage: {
@@ -2017,7 +2019,7 @@ it("your own live message reads its row at once only when you sent it here", asy
   expect(rowUnread(h.snapshot(), false, false)).toBe(false);
 });
 
-it("an untagged reply to your message asks the relay for its unlisted thread", async () => {
+it("an untagged reply to your message or in a thread you follow asks the relay for its unlisted thread", async () => {
   vi.useFakeTimers();
   const h = setup();
   for (let read = 0; read < 8; read++)
@@ -2066,6 +2068,15 @@ it("an untagged reply to your message asks the relay for its unlisted thread", a
   );
   await vi.advanceTimersByTimeAsync(2_000);
   expect(reads()).toBe(before + 1);
+  // So does the first reply to a message you only follow.
+  const quiet = message(h.peer, CHANNEL, "quiet", 26);
+  h.receive([quiet]);
+  await h.session.unread.follow(CHANNEL, quiet.id, true);
+  await vi.advanceTimersByTimeAsync(2_000);
+  const followed = reads();
+  live(answer(h.peer, quiet, quiet, 27));
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(followed + 1);
 });
 
 // The roster reloads after a clear, and a joined channel reads the list.
