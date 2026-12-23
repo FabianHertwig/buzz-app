@@ -1432,6 +1432,63 @@ test("a held since response preserves newer live updates and reconciles totals",
     expect(store.snapshot().totals?.channel).toBe(0);
   }
 
+  // 4e. A second sentHere message arrives while the first send's check is in
+  // flight: overriding the relay's unread row schedules a follow-up check so a
+  // manual unread is still restored.
+  {
+    const { relay, store } = loaded([
+      conversationRow(CHANNEL, { unread: true, preview: hex("a") }),
+    ]);
+    await store.sync();
+    const gate = holdReads(relay);
+    relay.read({
+      rows: [
+        conversationRow(CHANNEL, {
+          unread: true,
+          preview: hex("1"),
+          author: ME,
+        }),
+      ],
+      totals: totals({ channel: 1 }),
+      marker: "100.6",
+    });
+    relay.read({
+      rows: [
+        conversationRow(CHANNEL, {
+          unread: true,
+          preview: hex("2"),
+          author: ME,
+        }),
+      ],
+      totals: totals({ channel: 1 }),
+      marker: "100.7",
+    });
+    store.observe({
+      ...message,
+      id: hex("1"),
+      pubkey: ME,
+      own: true,
+      sentHere: true,
+    });
+    await gate.arrived();
+    store.observe({
+      ...message,
+      id: hex("2"),
+      pubkey: ME,
+      own: true,
+      sentHere: true,
+    });
+    gate.release();
+    await gate.arrived();
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(2));
+    expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
+      unread: true,
+      preview: { id: hex("2") },
+    });
+    expect(store.snapshot().totals?.channel).toBe(1);
+  }
+
   // 5. A write starting during a held own-message check drops that stale check
   // reply and keeps the old marker for the post-write refresh (whether the
   // dropped page omitted the row or still reported it unread).
