@@ -2324,7 +2324,8 @@ it("does not ask for the signal on a relay that does not list it", async () => {
 
 it("live deletions without local target evidence or h-tags, and live mentions in muted channels, reconcile via since", async () => {
   vi.useFakeTimers();
-  vi.spyOn(Math, "random").mockReturnValue(0);
+  const randomSpy = vi.spyOn(Math, "random").mockReturnValue(0);
+  onTestFinished(() => randomSpy.mockRestore());
   const root = hex("d");
   const initial = {
     v: 2,
@@ -2351,8 +2352,16 @@ it("live deletions without local target evidence or h-tags, and live mentions in
 
   // Kind 5 deletion with no h-tag (arriving with sourceChannels) targeting a
   // preview never loaded locally (so visibility drops it from `visible`).
+  // Also mute CHANNEL in the relay answer so the mention check below runs on
+  // an already-muted conversation.
   relay.read({
-    rows: [conversationRow(CHANNEL, { unread: false, preview: hex("0") })],
+    rows: [
+      conversationRow(CHANNEL, {
+        unread: false,
+        muted: true,
+        preview: hex("0"),
+      }),
+    ],
     totals: totals({ thread: 1 }),
     marker: "100.7",
   });
@@ -2391,9 +2400,9 @@ it("live deletions without local target evidence or h-tags, and live mentions in
     h.session.relayActivity?.snapshot().rows.get(`thread:${root}`)?.unread,
   ).toBe(false);
 
-  // Live mention in a muted channel reconciles totals.mention from the relay.
+  // Live mention in the already-muted channel reconciles totals.mention.
   relay.read({
-    rows: [conversationRow(CHANNEL, { unread: false, muted: true })],
+    rows: [],
     totals: totals({ mention: 1 }),
     marker: "100.9",
   });
@@ -2411,8 +2420,10 @@ it("live deletions without local target evidence or h-tags, and live mentions in
     ],
     { phase: "live", channelId: CHANNEL },
   );
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)?.unread,
+  ).toBe(false);
   await vi.advanceTimersByTimeAsync(1_500);
   expect(relay.reads()).toHaveLength(before + 3);
   expect(h.session.relayActivity?.snapshot().totals?.mention).toBe(1);
-  vi.restoreAllMocks();
 });

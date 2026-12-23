@@ -1070,6 +1070,77 @@ test("short bursts of your own messages from elsewhere coalesce into one read, a
   expect(markRelay.reads[1]).toBe(m0 + 1_300);
 });
 
+test("a jittered deletion check coalesces with an earlier mark, yields to an earlier own-message deadline, and retires on syncNow once settled", async () => {
+  vi.useFakeTimers();
+
+  // 1. Mark read at t=0, delete a preview at t=100 ms with 1.9 s jitter:
+  // capped by the mark's max wait (1.5 s) and settles in one read, not three.
+  {
+    const relay = slowRelay();
+    const store = createTestStore({
+      host: relay.host,
+      storage: memoryStorage(),
+      carried: true,
+      nipRsSettled: true,
+      postWriteSyncDebounceMs: POST_WRITE_SYNC_DEBOUNCE_MS,
+      random: () => 0.95,
+    });
+    await store.sync();
+    const t0 = Date.now();
+    const sending = store.send([through(CHANNEL, hex("a"))]);
+    await Promise.resolve();
+    relay.release();
+    await sending;
+    await vi.advanceTimersByTimeAsync(100);
+    store.observeDeletions(new Set([hex("a")]));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(relay.reads).toHaveLength(2);
+    expect(relay.reads[1]).toBe(t0 + 1_500);
+  }
+
+  // 2. A jittered deletion check yields to an earlier own-message deadline.
+  {
+    const relay = slowRelay();
+    const store = createTestStore({
+      host: relay.host,
+      storage: memoryStorage(),
+      carried: true,
+      nipRsSettled: true,
+      postWriteSyncDebounceMs: POST_WRITE_SYNC_DEBOUNCE_MS,
+      random: () => 0.95,
+    });
+    await store.sync();
+    const t0 = Date.now();
+    store.observeDeletions(new Set([hex("a")]));
+    await vi.advanceTimersByTimeAsync(100);
+    store.observe({ ...message, id: hex("1"), pubkey: ME, own: true });
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(relay.reads).toHaveLength(2);
+    expect(relay.reads[1]).toBe(t0 + 1_100);
+  }
+
+  // 3. syncNow() after the deletion's settle window retires the jittered timer.
+  {
+    const relay = slowRelay();
+    const store = createTestStore({
+      host: relay.host,
+      storage: memoryStorage(),
+      carried: true,
+      nipRsSettled: true,
+      postWriteSyncDebounceMs: POST_WRITE_SYNC_DEBOUNCE_MS,
+      random: () => 0.95,
+    });
+    await store.sync();
+    const t0 = Date.now();
+    store.observeDeletions(new Set([hex("a")]));
+    await vi.advanceTimersByTimeAsync(1_200);
+    await store.syncNow();
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(relay.reads).toHaveLength(2);
+    expect(relay.reads[1]).toBe(t0 + 1_200);
+  }
+});
+
 /** Holds every read after this call until `release`. */
 function holdReads(relay: ReturnType<typeof scriptedRelay>) {
   const request = relay.host.request;

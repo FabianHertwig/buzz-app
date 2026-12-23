@@ -1567,22 +1567,30 @@ export class ActivityStore {
       return;
     }
     const now = this.now();
+    const settleAt = now + this.postWriteSyncDebounceMs;
     const jitter = jitterMs > 0 ? Math.floor(this.random() * jitterMs) : 0;
-    this.checkSettleAt = Math.max(
-      this.checkSettleAt,
-      now + this.postWriteSyncDebounceMs + jitter,
-    );
+    this.checkSettleAt = Math.max(this.checkSettleAt, settleAt);
     if (this.postWriteSyncTimer === undefined) {
       this.checkMaxWaitAt = now + this.maxCheckWaitMs() + jitterMs;
-      this.armSyncTimer(this.epoch, this.checkSettleAt);
+      this.armSyncTimer(this.epoch, settleAt + jitter);
       return;
     }
-    if (
-      this.checkSettleAt <= this.checkMaxWaitAt &&
-      this.checkSettleAt !== this.postWriteSyncDueAt
-    ) {
-      this.armSyncTimer(this.epoch, this.checkSettleAt);
+    if (jitterMs === 0) {
+      this.checkMaxWaitAt = Math.min(
+        this.checkMaxWaitAt,
+        now + this.maxCheckWaitMs(),
+      );
+      const dueAt = Math.min(this.checkSettleAt, this.checkMaxWaitAt);
+      if (
+        (this.checkSettleAt <= this.checkMaxWaitAt &&
+          dueAt !== this.postWriteSyncDueAt) ||
+        dueAt < this.postWriteSyncDueAt
+      )
+        this.armSyncTimer(this.epoch, dueAt);
+      return;
     }
+    const dueAt = Math.min(settleAt + jitter, this.checkMaxWaitAt);
+    if (dueAt > this.postWriteSyncDueAt) this.armSyncTimer(this.epoch, dueAt);
   }
 
   /** The relay's outcomes, plus any capped `Retry-After` wait from an HTTP
