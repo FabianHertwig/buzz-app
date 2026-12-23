@@ -28,6 +28,7 @@ export function ActivityDisclosure({
   container,
   interactive = true,
   expandedSummary,
+  previewMessageId,
 }: {
   expanded: boolean;
   onToggle: () => void;
@@ -40,6 +41,9 @@ export function ActivityDisclosure({
   container?: Ref<HTMLDivElement> | undefined;
   interactive?: boolean;
   expandedSummary?: ReactNode;
+  /** The message the collapsed line stands in for, so a reader at the bottom
+   * catches up through it; expanded, that message's own row does. */
+  previewMessageId?: string | undefined;
 }) {
   return (
     <div
@@ -50,6 +54,7 @@ export function ActivityDisclosure({
       <div
         className={styles.activityGroupHeader}
         data-expanded={expanded || undefined}
+        data-preview-message-id={expanded ? undefined : previewMessageId}
       >
         <div
           className={styles.audienceRow}

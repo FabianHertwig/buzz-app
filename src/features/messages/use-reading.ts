@@ -662,6 +662,9 @@ export function useReading({
       childList: true,
       subtree: true,
       characterData: true,
+      // A folded group can take a newer message without its text changing.
+      attributes: true,
+      attributeFilter: ["data-preview-message-id"],
     });
     // A retained pane concealed by an ancestor, even with no transition or
     // focus change, is a departure; layout, focus and blur are not.

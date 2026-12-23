@@ -211,6 +211,7 @@ export const ActivityGroupPreview = memo(function ActivityGroupPreview({
       <ActivityDisclosure
         container={container}
         trigger={disclosure}
+        previewMessageId={row.id}
         expanded={expanded}
         onToggle={onToggle}
         label={`${expanded ? "Collapse" : "Show"} activity history: ${summaryLabel}`}

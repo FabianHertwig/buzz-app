@@ -79,8 +79,8 @@ function setup({
     class {
       constructor(private callback: (records: { target: Node }[]) => void) {}
       observe(_target: Node, options: MutationObserverInit) {
-        if (options.attributes) attributes = this.callback;
-        else mutation = () => this.callback([]);
+        if (options.childList) mutation = () => this.callback([]);
+        else attributes = this.callback;
       }
       disconnect = disconnected;
     },

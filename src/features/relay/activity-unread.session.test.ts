@@ -1301,12 +1301,16 @@ function arrivalSession(first: RelayEvent, peer: ReturnType<typeof keypair>) {
   let through = -1;
   let marker = 0;
   const marks: string[][] = [];
+  let writeTakes = 0;
+  // The relay never counts or previews a message for agents only.
+  const counted = ({ tags }: RelayEvent) =>
+    !tags.some(([name, value]) => name === "audience" && value === "agents");
   /** What the relay holds, whatever this device last read of it. */
-  const relayUnread = () => manual || through < arrived.length - 1;
+  const relayUnread = () => manual || arrived.slice(through + 1).some(counted);
   const row = () =>
     conversationRow(CHANNEL, {
       unread: relayUnread(),
-      preview: (arrived.at(-1) as RelayEvent).id,
+      preview: (arrived.filter(counted).at(-1) as RelayEvent).id,
     });
   const h = setup(
     memoryStorage(undefined, CARRIED_FLAGS),
@@ -1335,6 +1339,8 @@ function arrivalSession(first: RelayEvent, peer: ReturnType<typeof keypair>) {
               through,
               arrived.findIndex(({ id }) => id === i.message_id),
             );
+          if (writeTakes)
+            await new Promise((done) => setTimeout(done, writeTakes));
           return Response.json({
             outcomes: intents.map(() => ({ status: "applied" })),
             rows: [row()],
@@ -1348,6 +1354,9 @@ function arrivalSession(first: RelayEvent, peer: ReturnType<typeof keypair>) {
     arrived,
     marks,
     relayUnread,
+    slowWrites(ms: number) {
+      writeTakes = ms;
+    },
     markUnreadElsewhere() {
       manual = true;
     },
@@ -1436,6 +1445,42 @@ it.each([
     expect(h.marks.slice(sent)).toEqual([[bottom]]);
   },
 );
+
+it("agents-only messages at the bottom send a mark only when the relay may still list the channel unread", async () => {
+  const h = await readAtBottom();
+  const sent = h.marks.length;
+  let at = h.now - 50;
+  const forAgents = async (shown: string[]) => {
+    const note = message(h.peer, CHANNEL, "for agents", ++at, [
+      ["audience", "agents"],
+    ]);
+    h.arrived.push(note);
+    h.receive([note], { phase: "live", channelId: CHANNEL });
+    await h.dwell(note.id, shown);
+    await vi.advanceTimersByTimeAsync(500);
+    return note.id;
+  };
+  await forAgents([h.first.id]);
+  await forAgents([h.first.id]);
+  expect(h.marks).toHaveLength(sent);
+  // A replayed post leaves the row as it was listed, and is not the newest.
+  const missed = message(h.peer, CHANNEL, "missed", h.now - 110);
+  h.arrived.push(missed);
+  h.receive([missed], { phase: "replay", channelId: CHANNEL });
+  const through = await forAgents([h.first.id, missed.id]);
+  expect(h.marks.slice(sent)).toEqual([expect.arrayContaining([through])]);
+  // The row now previews the replayed post, which is marked once by its own id.
+  for (let more = 0; more < 3; more++) await forAgents([h.first.id, missed.id]);
+  expect(h.marks.slice(sent + 1)).toEqual([[missed.id]]);
+  // Another device may have marked it unread since an old list read.
+  await vi.advanceTimersByTimeAsync(30_000);
+  h.slowWrites(1_100);
+  // On a slow link a second mark is queued before the first is applied. Once
+  // it is, later messages need none, though the second is still pending.
+  for (let more = 0; more < 6; more++) await forAgents([h.first.id, missed.id]);
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(h.marks).toHaveLength(sent + 4);
+});
 
 it.each(["after a reconnect", "on the same connection"] as const)(
   "rereading marks a channel marked unread on another device %s",

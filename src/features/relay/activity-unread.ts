@@ -590,6 +590,13 @@ class ActivityIntents {
     return !ref || (ref.parentId === ref.rootId && isBroadcast(event));
   }
 
+  /** Whether a message is for agents only: the relay never counts one as
+   * unread. */
+  forAgents(messageId: string) {
+    const found = this.event(messageId);
+    return !!found && agentAudience(found);
+  }
+
   through(target: ReadTarget, messageId: string): ReadIntent[] {
     return target.kind === "message"
       ? this.messages([target.messageId])
@@ -721,7 +728,14 @@ function relayReading(
 ) {
   type Mark = Extract<ReadIntent, { type: "mark_read" | "mark_through" }>;
   // Retain the exact intent so a partial response only covers the mark it applied.
-  type History = { connection: unknown; marks: Map<string, Mark> };
+  type History = {
+    connection: unknown;
+    marks: Map<string, Mark>;
+    /** The catch-ups sent since a new message for people was shown, and what
+     * their reader was shown. An older one may be applied while a newer one
+     * is pending. */
+    caughtUp?: { marks: Mark[]; shown: ReadonlySet<string> } | undefined;
+  };
   const sent = new Map<string, History>();
   const unsent = (
     type: Mark["type"],
@@ -732,16 +746,31 @@ function relayReading(
     const key = `${type}:${scopeKeyOf(target)}`;
     const now = connection();
     const prior = sent.get(key);
-    const marks =
-      prior && prior.connection === now ? prior.marks : new Map<string, Mark>();
+    const current = prior && prior.connection === now ? prior : undefined;
+    const marks = current?.marks ?? new Map<string, Mark>();
+    let caughtUp = current?.caughtUp;
     const scope = readTarget(target);
     const read = rows.listsRead(scope);
     const row = shown && rows.row(scope);
     const preview = row?.preview?.id;
+    // A row marked unread, or a new message for people, needs a new catch-up.
+    if (
+      row?.unread ||
+      (shown &&
+        ![...shown].every(
+          (id) => caughtUp?.shown.has(id) || intents.forAgents(id),
+        ))
+    )
+      caughtUp = undefined;
+    // The relay applied a catch-up past every message for people shown here,
+    // so one for agents only has nothing left to read.
+    const covered =
+      read && caughtUp?.marks.some((mark) => store.throughApplied(mark));
     const fresh: Mark[] = [];
     for (const [index, messageId] of ids.entries()) {
       const previous = marks.get(messageId);
       if (previous && read) continue;
+      if (covered && intents.forAgents(messageId)) continue;
       // The first anchor is the original cutoff. A delayed unseen preview
       // can keep the row unread even after an extra anchor was applied.
       if (
@@ -755,13 +784,19 @@ function relayReading(
       fresh.push({ type, target, messageId });
     }
     if (!fresh.length) return fresh;
+    const first = fresh[0];
+    if (shown && first && first.messageId === ids[0])
+      caughtUp = {
+        marks: [...(caughtUp?.marks ?? []), first].slice(-SENT_IDS),
+        shown: caughtUp?.shown ?? new Set(shown),
+      };
     for (const mark of fresh) {
       marks.set(mark.messageId, mark);
       if (marks.size > SENT_IDS)
         marks.delete(marks.keys().next().value as string);
     }
     sent.delete(key);
-    sent.set(key, { connection: now, marks });
+    sent.set(key, { connection: now, marks, caughtUp });
     if (sent.size > SENT_ROWS) sent.delete(sent.keys().next().value as string);
     return fresh;
   };
