@@ -24,6 +24,7 @@ import {
   GlobeIcon,
   PlusIcon,
   UserCircleIcon,
+  UserPlusIcon,
   UsersPlusIcon,
 } from "../../shared/design-system/icons/index";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
@@ -182,6 +183,14 @@ export function CommunityPicker({
   );
   const invites = !!onOpenTarget && membershipAvailable;
   const role = useCommunityRole(invites ? session : undefined, client.viewer);
+  // Invite people trusts the role, so each later open re-reads the roster, as
+  // the row's right-click menu does; the role reads it once on mount.
+  const refreshRole = role.refresh;
+  const wasOpen = useRef(switcherOpen);
+  useEffect(() => {
+    if (switcherOpen && !wasOpen.current && invites) void refreshRole();
+    wasOpen.current = switcherOpen;
+  }, [switcherOpen, invites, refreshRole]);
   useEffect(() => communities.retainPresentation(), [communities]);
   const select = (id: string | null) => {
     setSwitcherOpen(false);
@@ -269,6 +278,15 @@ export function CommunityPicker({
   const labels = communitySwitcherLabels(client.memberships);
   const label = (membership: Membership) =>
     labels.get(membership.id) ?? communityName(membership);
+  // The same gate as the row's Invite to community: the Membership card is
+  // installed and the relay roster names the viewer an owner or admin.
+  const inviteScope =
+    active && invites && role.manager && client.viewer
+      ? {
+          viewer: client.viewer,
+          communityOrigin: communityDestination(active.id).url,
+        }
+      : undefined;
   const elsewhere = client.memberships.some(
     (membership) =>
       membership.id !== client.selected && unread.get(membership.id)?.unread,
@@ -482,6 +500,26 @@ export function CommunityPicker({
                       version: 1,
                       kind: "settings",
                       section: "identity",
+                    });
+                  }}
+                />
+              </>
+            )}
+            {inviteScope && active && (
+              <>
+                <hr className="buzz-menu-separator border-0" />
+                <NavigationItem
+                  label={`Invite people to ${label(active)}`}
+                  icon={<UserPlusIcon size={20} />}
+                  onClick={() => {
+                    navigated.current = true;
+                    setSwitcherOpen(false);
+                    onOpenTarget?.({
+                      version: 1,
+                      kind: "settings",
+                      section: MEMBERSHIP_SECTION,
+                      route: { version: 1, params: "invite" },
+                      scope: inviteScope,
                     });
                   }}
                 />
