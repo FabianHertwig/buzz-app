@@ -1144,8 +1144,9 @@ function ActivityBubble({
     >
       <div
         ref={controlsRoot}
-        className={`${messageStyles.activityBubbleControls} ${singleControl ? styles.overlayControls : ""}`}
+        className={messageStyles.activityBubbleControls}
         data-activity-controls=""
+        data-stopping={singleStopping || undefined}
       >
         <PopoverTrigger
           openOnHover={!single && interactive && "preview"}
@@ -1176,7 +1177,7 @@ function ActivityBubble({
               aria-label={activityLabel}
             >
               {singleControl ? (
-                <span className={styles.overlayContent}>
+                <span className={messageStyles.inlineStopContent}>
                   {singleStopping ? (
                     <ShimmerText active>Stopping…</ShimmerText>
                   ) : (
@@ -1192,8 +1193,7 @@ function ActivityBubble({
         {single && singleControl && (
           <span
             ref={restoreFocusOnRemoval}
-            className={styles.inlineStop}
-            data-stopping={singleStopping || undefined}
+            className={messageStyles.inlineStop}
             data-focus-handoff-skip
           >
             {stopAction(single)}
