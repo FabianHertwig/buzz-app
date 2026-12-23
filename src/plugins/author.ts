@@ -314,6 +314,18 @@ export type {
   NavigationToolbar,
 } from "../features/navigation/toolbar";
 export type {
+  RegisteredWorkflowPageView,
+  WorkflowControlParts,
+  WorkflowPageItem,
+  WorkflowPageView,
+  WorkflowPageViewProps,
+  WorkflowPageViews,
+} from "../features/workflows/page-views";
+export type {
+  WorkflowDefinition,
+  WorkflowReference,
+} from "../features/workflows/types";
+export type {
   OpenTarget,
   NavigationScope,
   JsonValue,

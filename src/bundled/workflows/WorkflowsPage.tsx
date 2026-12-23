@@ -9,6 +9,7 @@ import { useWorkflowAgentMentions } from "./useWorkflowAgentMentions";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import type { WorkflowDefinition } from "../../features/workflows/types";
+import type { WorkflowPageViews } from "../../features/workflows/page-views";
 import {
   useChannelRoster,
   useRelayConnection,
@@ -36,17 +37,28 @@ import {
 } from "./WorkflowMessageText";
 import { WorkflowWebhookSecrets } from "./WorkflowWebhookSecrets";
 import { WorkflowLanding, workflowOperationLocked } from "./WorkflowLanding";
+import {
+  useWorkflowPageViews,
+  WorkflowViewSwitcher,
+} from "./WorkflowPageViews";
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
 import { usePanelSplit } from "../../features/panels/usePanelSplit";
 import "./workflows.css";
 
-export function WorkflowsPage({ relay }: { relay: RelayData }) {
+export function WorkflowsPage({
+  relay,
+  pageViews,
+}: {
+  relay: RelayData;
+  pageViews?: WorkflowPageViews | undefined;
+}) {
   const connection = useRelayConnection(relay);
   return connection.status === "ready" ? (
     <WorkflowCommunity
       key={`${connection.scope}:${connection.generation}`}
       session={connection.session}
       viewer={connection.viewer ?? ""}
+      pageViews={pageViews}
     />
   ) : (
     <WorkflowsPanel>
@@ -78,9 +90,11 @@ function WorkflowsPanel({ children }: { children: ReactNode }) {
 export function WorkflowCommunity({
   session,
   viewer,
+  pageViews,
 }: {
   session: RelaySession;
   viewer: string;
+  pageViews?: WorkflowPageViews | undefined;
 }) {
   const capability = session.workflows;
   const channels = useChannelRoster(session.channels);
@@ -114,6 +128,10 @@ export function WorkflowCommunity({
           : { key, name: name ?? (current?.key === key ? current.name : "") },
     );
   }, []);
+  const { views, shown, failed, fail, choose } = useWorkflowPageViews(
+    pageViews,
+    session.scope,
+  );
   // The landing that reconciles the selection unmounts without channels.
   if (detail && !eligible.length) setDetail(undefined);
   const open = !!detail;
@@ -248,7 +266,20 @@ export function WorkflowCommunity({
                 </>
               }
             />
+            {views.length > 0 && eligible.length > 0 && (
+              <WorkflowViewSwitcher
+                views={views}
+                shown={shown}
+                onChoose={choose}
+              />
+            )}
             <div className="workflows-body">
+              {failed && (
+                <p role="status" className="workflow-page-status">
+                  {failed.title} isn't available right now, so this is Buzz's
+                  own list.
+                </p>
+              )}
               {channels.status === "loading" && !eligible.length && (
                 <p role="status">Reading channels…</p>
               )}
@@ -288,6 +319,9 @@ export function WorkflowCommunity({
                   refreshRequest={refreshRequest}
                   saveReadback={saveReadback}
                   viewer={viewer}
+                  view={shown}
+                  onViewFail={fail}
+                  besideViews={views.length > 0}
                 />
               )}
             </div>

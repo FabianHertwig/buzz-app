@@ -24,6 +24,7 @@ import {
   type UnreadGates,
 } from "../features/notifications/community-unread";
 import { NavigationToolbarService } from "../features/navigation/toolbar";
+import { WorkflowPageViewsService } from "../features/workflows/page-views";
 import { provideNavigation } from "../features/navigation/service";
 import { openPluginsForRequest } from "./plugin-request-settings";
 import {
@@ -164,6 +165,7 @@ export function createServices() {
   });
   const navigation = navigationHost.navigation;
   const navigationToolbar = new NavigationToolbarService(ctx);
+  new WorkflowPageViewsService(ctx);
   const browser = new BrowserService(ctx);
   const shortcuts = new ShortcutsService(ctx, undefined, shortcutBindings);
   const commands = new CommandsService(ctx);

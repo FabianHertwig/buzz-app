@@ -867,7 +867,8 @@ Each spoken line posts to the transcript after a second of quiet.
 Workflows are a plugin, off by default. A workflow belongs to a channel and
 runs on a message, reaction, schedule or webhook. It starts disabled, and only
 its author can edit, enable or run it. Your agents follow only workflows that
-you or your agents own.
+you or your agents own. Plugins can add other views of the Workflows page, and
+Buzz remembers which one you pick.
 
 ### Webhook workflows
 
