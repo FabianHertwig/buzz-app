@@ -1,5 +1,5 @@
 import { test, expect } from "./fixture.mjs";
-import { activate, open } from "./timeline.mjs";
+import { activate, hoverRow, open, virtuaIdle } from "./timeline.mjs";
 
 const mediaOrigin = "https://primary.example/media/";
 const releaseImageUrl = `${mediaOrigin}release-320x180.svg`;
@@ -192,3 +192,60 @@ test("authors can collapse attachment-bearing and file-only roots into thread ti
   ).toBeVisible();
   await expect(row(multi).getByText("report.pdf")).toBeVisible();
 });
+
+for (const placement of ["inline", "side"]) {
+  test.describe(placement, () => {
+    test.use({ threadPlacement: placement });
+
+    test("Escape returns to the gutter mark and a fresh Tab reopens its preview", async ({
+      page,
+      app,
+      browserName,
+    }) => {
+      await open(page, app);
+      const history = page.getByRole("region", {
+        name: "Channel message history",
+      });
+      const root = app.append("primary", "alpha", "Weekend plans", true, true);
+      await expect(
+        history.locator(`[data-message-id="${root.id}"]`),
+      ).toBeVisible();
+      await page.evaluate(
+        (id) =>
+          window.fixtureRelay
+            .snapshot()
+            .session.messages.setThreadTitle({ id }, true),
+        root.id,
+      );
+      await page.getByRole("button", { name: "Channel actions" }).click();
+      await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
+      await page.keyboard.press("Escape");
+      const mark = history.locator("[data-gutter-side]");
+      const preview = page.getByRole("button", {
+        name: /^Open thread: Weekend plans/,
+      });
+      const reply = page.getByRole("textbox", {
+        name: "Reply to thread",
+        exact: true,
+      });
+      await virtuaIdle(page, history);
+      await hoverRow(page, mark, history);
+      await preview.click();
+      await expect(reply).toBeFocused();
+      await page.mouse.move(0, 0);
+      await page.keyboard.press("Escape");
+      await expect(reply).toHaveCount(0);
+      await expect(mark).toBeFocused();
+      await expect(preview).toHaveCount(0);
+
+      const tab =
+        browserName === "webkit" && process.platform === "darwin"
+          ? "Alt+Tab"
+          : "Tab";
+      await page.keyboard.press(`Shift+${tab}`);
+      await page.keyboard.press(tab);
+      await expect(mark).toBeFocused();
+      await expect(preview).toBeVisible();
+    });
+  });
+}

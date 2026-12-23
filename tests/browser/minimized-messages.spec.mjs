@@ -5,9 +5,10 @@ test.use({ video: "on", viewport: { width: 740, height: 520 } });
 
 test("a viewer can act on an expanded card and reopen minimized cards from either presentation", async ({
   page,
+  browserName,
 }) => {
   await page.goto(
-    "/tests/fixtures/activity-groups.html?thread-title&gutter&cards",
+    "/tests/fixtures/activity-groups.html?thread-title&gutter&cards&new-messages=activity-3",
   );
   const history = page.getByRole("region", { name: "Channel message history" });
   const button = (name) => page.getByRole("button", { name });
@@ -18,8 +19,25 @@ test("a viewer can act on an expanded card and reopen minimized cards from eithe
   await button("Accept invitation").press("Enter");
   await expect(invite).toBeFocused();
   await virtuaIdle(page, history);
+  // The reply-free invitation stays pointer-only when focus returns to it.
+  await expect(button(/Show message: .*Saturday picnic/)).toHaveCount(0);
   await hoverRow(page, mark, history);
-  await button(/Show message: .*Clear skies/).click();
+  const forecast = button(/Show message: .*Clear skies/);
+  await forecast.hover();
+  await expect(forecast.getByText(/3\+ unread/i)).toBeVisible();
+  await page.mouse.move(0, 0);
+  await expect(forecast).toHaveCount(0);
+  const tab =
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab";
+  await page.keyboard.press(tab);
+  await mark.focus();
+  await expect(forecast).toBeVisible();
+  await page.keyboard.press(tab);
+  await expect(forecast).toBeFocused();
+  await expect(forecast).toHaveAccessibleDescription(/3\+ unread/i);
+  await page.keyboard.press("Enter");
   const line = button(/Forecast by .*Clear skies/);
   await expect(line).toBeFocused();
   await expect(page.getByText(/Sunny from/)).toBeVisible();

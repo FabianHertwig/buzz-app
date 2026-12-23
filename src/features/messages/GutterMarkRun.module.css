@@ -62,7 +62,8 @@
 .face + .face {
   margin-left: calc(-1 * var(--space-2));
 }
-.mark:hover .face + .face {
+/* Keep the anchor steady as the pointer crosses into the preview. */
+.mark:is(:hover, [data-popup-open]) .face + .face {
   margin-left: calc(-1 * var(--space-1));
 }
 .badge {
@@ -238,16 +239,41 @@
   color: var(--text-subtle);
 }
 .previewTitle {
+  text-align: start;
   flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.previewDot {
+  flex: none;
+  width: var(--space-2);
+  height: var(--space-2);
+  border-radius: var(--radius-pill);
+}
+.previewDot[data-unread] {
+  background: var(--text-standard);
 }
 .previewTime {
   @apply text-caption;
   flex: none;
   margin-inline-start: auto;
   color: var(--text-subtle);
+  display: grid;
+  justify-items: end;
+}
+/* Leave room for a short count even when the thread is read. Longer
+   labels share the same grid cell so a reveal never moves the dot. */
+.previewDot + .previewTime {
+  min-inline-size: 9ch;
+}
+.previewClock,
+.previewUnread {
+  grid-area: 1 / 1;
+}
+.previewRow:not(:hover, :focus) .previewUnread,
+.previewRow:is(:hover, :focus) .previewClock:not(:only-child) {
+  visibility: hidden;
 }
 
 :where(html[data-message-density="compact"])
