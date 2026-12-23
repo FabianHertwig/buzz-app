@@ -4253,7 +4253,7 @@ it.each([
         : h.target;
     const held = h.holdSaveStarted();
     const messageRead = unread.markMessageRead("room", row.id);
-    const pending = [messageRead];
+    const pending: Promise<unknown>[] = [messageRead];
     try {
       await held.started;
       pending.push(unread.markUnreadLocal(target));

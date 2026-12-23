@@ -819,8 +819,7 @@ class MessageMarks {
             mark.revision,
           )
           .catch(() => {
-            // The channel may not be readable yet, or another window marked
-            // the message since: the next row tries again.
+            // The channel may not be readable yet: the next row tries again.
             if (!this.marks.has(key)) this.marks.set(key, mark);
           });
     }

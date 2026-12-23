@@ -1251,6 +1251,7 @@ it("a channel read on another device keeps the mark another window made since", 
   await h.unread.ensure();
   const row = conversationRow(CHANNEL, { preview: h.plain.id });
   h.relay.write(applied(1, [{ ...row, unread_from: h.plain.id }]));
+  const reading = h.unread.reading(CHANNEL, undefined, {});
   await h.mark(CHANNEL, h.plain.id);
   await vi.advanceTimersByTimeAsync(0);
   // In the message's thread.
@@ -1264,6 +1265,16 @@ it("a channel read on another device keeps the mark another window made since", 
   expect(
     h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)?.unread,
   ).toBe(false);
+  expect(h.localUnread()).toHaveProperty(`msg:${h.plain.id}`);
+  // This window's mark is over: the channel is read again on arrival.
+  h.relay.write(applied(1));
+  const next = message(h.peer, CHANNEL, "next", 20);
+  h.receive([next], { phase: "live", channelId: CHANNEL });
+  await reading.catchUp(next.id);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.relay.writes()[1]?.body).toMatchObject({
+    intents: [{ type: "mark_through", message_id: next.id }],
+  });
   expect(h.localUnread()).toHaveProperty(`msg:${h.plain.id}`);
 });
 

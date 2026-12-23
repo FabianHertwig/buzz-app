@@ -436,11 +436,11 @@ export interface UnreadCapability {
     target: Extract<ReadTarget, { kind: "message" }>,
   ): Promise<ReadMutationResult>;
   /** With `revision`, from saving the mark, or `opened` for one saved before
-   * this window opened, a newer mark is left alone. */
+   * this window opened, a newer mark is left alone, with no result. */
   clearUnreadLocal(
     target: ReadTarget,
     revision?: number | "opened",
-  ): Promise<ReadMutationResult>;
+  ): Promise<ReadMutationResult | undefined>;
   readonly syncedManualUnread: false;
 }
 /** How far before the newest event a batch already returned a repair reads
@@ -5183,20 +5183,25 @@ export function createUnread({
     async clearUnreadLocal(target, revision = Number.POSITIVE_INFINITY) {
       const key = targetKey(target);
       const channelValid = channelIntentValid(target.channelId);
-      const valid = (saved = reads.localUnread(key)) => {
-        const latest =
-          revision === "opened" ? reads.openedRevision() : revision;
-        if (!channelValid() || (saved ?? 0) > latest) return false;
+      const valid = () => {
+        if (!channelValid()) return false;
         // A message's own mark can go before the message has loaded.
         if (target.kind === "thread") requireMessage(target, target.rootId);
         return true;
       };
       if (!valid()) throw new Error("Unread target unavailable");
+      let newer = false;
       return serialize(target.channelId, () =>
-        reads.clearLocalUnread(key, [key], (current) =>
-          valid(ownValue(current.localUnread, key) ?? 0),
-        ),
-      );
+        reads.clearLocalUnread(key, [key], (current) => {
+          const latest =
+            revision === "opened" ? reads.openedRevision() : revision;
+          newer = (ownValue(current.localUnread, key) ?? 0) > latest;
+          return valid() && !newer;
+        }),
+      ).catch((error) => {
+        if (!newer) throw error;
+        return undefined;
+      });
     },
   });
   /** Active whole-thread `thread:` marks in `channelId`: uses the
