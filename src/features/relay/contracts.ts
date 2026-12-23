@@ -308,7 +308,13 @@ export type ChannelWindow = Readonly<{
  * become known to the viewer's traffic. Rechecks and agents' lookups leave
  * that as it was. */
 export type ChannelReadOptions = ReadOptions &
-  Pick<ReadFilter, "consistency"> & { viewerLookup?: boolean };
+  Pick<ReadFilter, "consistency"> & {
+    viewerLookup?: boolean;
+    /** An agent's read, whoever the channels it finds become known to: what it
+     * applies never changes the channel list's status or error. `viewerLookup:
+     * false` implies it. */
+    agentLookup?: boolean;
+  };
 export type PublicChannelSearch = Readonly<{
   channels: readonly ChannelSummary[];
   /** The metadata read stopped at its bound, so some channels were not checked. */
@@ -466,9 +472,21 @@ export interface ChannelQueries {
         status: "settled" | "transition" | "unknown";
       }>
     | undefined;
+  /** An agent's lookup of these channels begins: each the viewer doesn't know
+   * becomes known for agents alone, before any read of it, so what discovery
+   * then takes is not admitted as the viewer's traffic. Rejects, marking
+   * nothing, if it doesn't know one of them and the channel list isn't ready
+   * (as `resolve` with `viewerLookup: false` does). */
+  beginAgentLookup?(channelIds: readonly string[]): void;
   /** Applies signed channel metadata and rosters a read returned, as a scan
    * does, so a decision then reads what discovery took. */
-  acceptDiscovery?(events: readonly RelayEvent[]): void;
+  acceptDiscovery?(
+    events: readonly RelayEvent[],
+    /** `viewerLookup: false`: an agent's lookup, as for `resolve`. A channel
+     * the session did not know is learned for agents alone, so it is not
+     * admitted as the viewer's traffic. */
+    options?: Pick<ChannelReadOptions, "viewerLookup">,
+  ): void;
   /** The roster discovery holds for a channel: the newest it took, whoever
    * signed it. What a decision reads after a response was applied. */
   appliedRoster?(channelId: string): RelayEvent | undefined;

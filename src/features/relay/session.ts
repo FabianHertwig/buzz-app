@@ -126,6 +126,7 @@ import { agentAudience, detailsBrief, messageAudience } from "./audience";
 import type {
   ChannelList,
   ChannelMessage,
+  ChannelQueries,
   ChannelReadOptions,
   ChannelSummary,
 } from "./contracts";
@@ -1180,10 +1181,16 @@ export function createRelaySession(
       // What only `resolveChannels` looks up is known for agents alone.
       const viewers = filters.every((filter) => resolves(filter, false));
       if (!viewers) for (const id of ids) learnedByAgents(id);
-      await channels.queries.resolve?.(
-        ids,
-        viewers ? { ...settings, viewerLookup: true } : settings,
-      );
+      // Lookups for agents alone are agents' (`viewerLookup: false`), so they
+      // never change the channel list's status.
+      // A read of every channel is an agent's whatever it asks: its applies
+      // never change the list's status, though who it makes a channel known to
+      // stays as `viewers` says.
+      await channels.queries.resolve?.(ids, {
+        ...settings,
+        viewerLookup: viewers,
+        ...(broad ? { agentLookup: true } : {}),
+      });
       // A read of every channel keeps what visibility keeps below.
       if (!broad)
         events = events.filter((event) => {
@@ -1202,6 +1209,8 @@ export function createRelaySession(
       channelTraffic,
       beforeInbox,
       settings?.signal,
+      undefined,
+      broad,
     );
     // Discovery must see signed grants/removals even when their channel is
     // currently denied; only the store interprets roster completeness.
@@ -1307,6 +1316,7 @@ export function createRelaySession(
     beforeInbox?: Parameters<typeof applyEvents>[2],
     signal?: AbortSignal,
     provenance?: LiveProvenance,
+    agentLookup?: boolean,
   ): readonly RelayEvent[] {
     const frame = runtimePerformance.begin("relay.apply");
     try {
@@ -1316,6 +1326,7 @@ export function createRelaySession(
         beforeInbox,
         signal,
         provenance,
+        agentLookup,
       );
     } finally {
       runtimePerformance.end(frame);
@@ -1330,6 +1341,8 @@ export function createRelaySession(
     ) => void,
     signal?: AbortSignal,
     provenance?: LiveProvenance,
+    /** An agent's read: what it applies to discovery leaves the list's status. */
+    agentLookup = false,
   ): readonly RelayEvent[] {
     if (closed) return [];
     const incomingPhase = provenance?.channelId ? provenance.phase : undefined;
@@ -1340,7 +1353,10 @@ export function createRelaySession(
       channelTraffic &&
       events.some((event) => [39000, 39002].includes(event.kind))
     )
-      channels.acceptDiscovery(events);
+      channels.acceptDiscovery(
+        events,
+        agentLookup ? { agentLookup: true } : {},
+      );
     // Ephemeral typing and observer telemetry never enter retained content views.
     const visible = events
       .filter(
@@ -2041,6 +2057,20 @@ export function createRelaySession(
       },
     });
   if (ownMessages) observations.add(ownMessages.receive);
+  /** An agent's lookup of `ids`, which makes each one known for agents alone
+   * if the viewer doesn't know it. That needs a ready list: a lookup may
+   * extend discovery, never stand in for it, and marking earlier could take a
+   * channel the viewer really has for an agents-only one. A channel the
+   * session already knows is never marked, so it passes whatever the list's
+   * status; the lookup's own read still decides access. */
+  const beginAgentLookup = (ids: readonly string[]) => {
+    if (
+      channels.queries.list().status !== "ready" &&
+      !ids.every((id) => channels.queries.get?.(id))
+    )
+      throw new ReadError("unavailable", "Channels are not discovered yet.");
+    for (const id of ids) learnedByAgents(id);
+  };
   const channelQueries = Object.freeze({
     ...channels.queries,
     ...(ownMessages && {
@@ -2048,20 +2078,33 @@ export function createRelaySession(
       subscribeLatestOwn: ownMessages.subscribe,
     }),
     ...(transport && { windowLatencyMs: requests.windowLatencyMs }),
+    // Optional in the type: a session over a store without discovery has none.
+    ...({ beginAgentLookup } as Partial<
+      Pick<ChannelQueries, "beginAgentLookup">
+    >),
     // Viewer surfaces promote their lookups by default. Explicit agent lookups
     // extend discovery without turning watch-only channels into mention targets.
     ...(channels.queries.resolve && {
       resolve: async (ids: readonly string[], options?: ChannelReadOptions) => {
         const viewerLookup = options?.viewerLookup !== false;
-        if (!viewerLookup) {
-          if (channels.queries.list().status !== "ready")
-            throw new ReadError(
-              "unavailable",
-              "Channels are not discovered yet.",
-            );
-          for (const id of ids) learnedByAgents(id);
-        }
+        if (!viewerLookup) beginAgentLookup(ids);
         await channels.queries.resolve?.(ids, { ...options, viewerLookup });
+      },
+    }),
+    ...(channels.queries.acceptDiscovery && {
+      acceptDiscovery: (
+        events: readonly RelayEvent[],
+        options?: Pick<ChannelReadOptions, "viewerLookup">,
+      ) => {
+        // Marked before discovery learns the channel, as `resolve` does.
+        if (options?.viewerLookup === false)
+          beginAgentLookup(
+            events.flatMap((event) => {
+              const id = event.tags.find(([name]) => name === "d")?.[1];
+              return id ? [id] : [];
+            }),
+          );
+        channels.queries.acceptDiscovery?.(events, options);
       },
     }),
     list() {
@@ -2769,9 +2812,12 @@ export function createRelaySession(
           if (!batch.includes(id)) attendReading.delete(id);
         if (!batch.length) return Promise.resolve();
         // In the background lane, so an interactive read never waits behind it.
+        // An agents' watch lookup, not the viewer's: it must not change the
+        // list's status, as the agents' other lookups don't.
         return resolve(batch, {
           signal: lifetime.signal,
           priority: "background",
+          viewerLookup: false,
         })
           .catch(() => {})
           .finally(() => {
@@ -4272,6 +4318,8 @@ export function createRelaySession(
     presence,
     viewer: transport?.viewer,
     relayAuthor: transport?.relayAuthor,
+    /** The relay supports NIP-MA membership authorities. */
+    membershipAuthority: transport?.membershipAuthority,
     /** NIP-AP config artifacts: the relay's own verified answer, never merged
      * with live or local outgoing events or fed to any projection, and a
      * kind-45010 writer when the host has one. Each read starts fresh. */

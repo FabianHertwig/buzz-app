@@ -87,6 +87,7 @@ import type { Mode } from "./agent-start";
 import { channelTemplates } from "../channel-templates/local";
 import { eventDto, type ReadFilter, type RelayEvent } from "../relay/events";
 import { createAgentWorkspaces } from "./agent-workspaces";
+import { DiscoveryState } from "../relay/discovery";
 import { keypair, message, ownedProfile, signed } from "../relay/testing";
 import { createRelayReader } from "../relay/reader";
 import type { LiveBatch } from "../relay/incoming";
@@ -27143,6 +27144,8 @@ const withOwner = { members: [viewer], open: false };
 function workspaceSource(f: Awaited<ReturnType<typeof setup>>) {
   const original = f.session.snapshotRead;
   const authority = f.session.relayAuthor ?? "f".repeat(64);
+  // Each change is a newer signed event, as the relay would serve it.
+  let at = 1000;
   let source = {
     channelType: "solo" as "solo" | "dm" | "stream",
     visibility: "private" as "private" | "public",
@@ -27163,8 +27166,9 @@ function workspaceSource(f: Awaited<ReturnType<typeof setup>>) {
       return [
         ...(source.metadataAvailable
           ? [
-              event("workspace-source-meta", {
+              event(`workspace-source-meta-${at}`, {
                 kind: 39000,
+                created_at: at,
                 pubkey: authority,
                 tags: [
                   d,
@@ -27180,8 +27184,9 @@ function workspaceSource(f: Awaited<ReturnType<typeof setup>>) {
           : []),
         ...(source.rosterAvailable
           ? [
-              event("workspace-source-roster", {
+              event(`workspace-source-roster-${at}`, {
                 kind: 39002,
+                created_at: at,
                 pubkey: authority,
                 tags: [
                   d,
@@ -27198,8 +27203,12 @@ function workspaceSource(f: Awaited<ReturnType<typeof setup>>) {
       ];
     }) satisfies NonNullable<typeof f.session.snapshotRead>,
   });
+  // The source is judged by the roster the viewer's discovery accepts of the
+  // read, so a session without a discovery gets one.
+  if (!f.session.channels?.currentRoster) viewerDiscovery(f, authority);
   return (update: Partial<typeof source>) => {
     source = { ...source, ...update };
+    at++;
   };
 }
 
@@ -27228,7 +27237,9 @@ it("authorizes workspace calls from their current private chat", async () => {
     source({ creator: viewer, visibility: "public" });
     await expect(list(open)).rejects.toThrow("private chat");
     source({ visibility: "private", rosterAvailable: false });
-    await expect(list(open)).rejects.toThrow("private chat");
+    // Metadata without any list is unconfirmed membership, not a "no": the
+    // call is still refused, as discovery's accepted roster requires.
+    await expect(list(open)).rejects.toThrow("membership is changing");
     source({ rosterAvailable: true, metadataAvailable: false });
     await expect(list(open)).rejects.toThrow("private chat");
     source({ metadataAvailable: true, channelType: "stream" });
@@ -27339,6 +27350,7 @@ it("binds run-only placement to the owner, community and just-created confirmed 
     relayAuthor: authority,
     snapshotRead: read,
   });
+  viewerDiscovery(f, authority);
   await f.service.create({ type: "example/echo", name: "Echo" });
   workspaceSource(f);
   const handle = await handleOf(f.run, f.emit);
@@ -27373,10 +27385,17 @@ it("binds run-only placement to the owner, community and just-created confirmed 
     expect(read).toHaveBeenCalledExactlyOnceWith(
       [
         {
-          kinds: [39000, 39002],
+          kinds: [39000],
           authors: [authority],
           "#d": ["new-chat"],
-          limit: 2,
+          limit: 1,
+          consistency: "strong",
+        },
+        {
+          kinds: [39002],
+          authors: [authority],
+          "#d": ["new-chat"],
+          limit: 1,
           consistency: "strong",
         },
       ],
@@ -27437,34 +27456,61 @@ it("lets a local agent find filing while keeping workspace assignments off the w
     { ...metadata("forged", "stream", ["public"]), pubkey: other },
   ];
   const members = new Set([channel, "dm", "regional", "left"]);
+  // The relay's newest list for each channel, as the owner's session reads
+  // it: the agent is on it when `members` says so, the owner unless it left.
+  let at = 1000;
+  const rosterOf = (id: string) =>
+    event(`roster-${id}-${at}`, {
+      kind: 39002,
+      pubkey: authority,
+      created_at: at,
+      tags: [
+        ["d", id],
+        ...(members.has(id) ? [["p", bot]] : []),
+        ...(id === "left" ? [] : [["p", viewer]]),
+      ],
+    });
+  const rosters = () =>
+    discovery
+      .filter(({ pubkey }) => pubkey === authority)
+      .map((row) => rosterOf(row.tags[0]?.[1] ?? ""));
+  const touch = () => {
+    at++;
+  };
   f.native.query.mockImplementation(async (_agent, filters) =>
     filters.flatMap((raw) => {
       const filter = raw as ReadFilter;
-      const rows = filter.kinds?.includes(39000) ? discovery : [];
-      const rosters = filter.kinds?.includes(39002)
-        ? [...members].map((id) =>
-            event(`roster-${id}`, {
-              kind: 39002,
-              pubkey: authority,
-              tags: [
-                ["d", id],
-                ["p", bot],
-                ...(id === "left" ? [] : [["p", viewer]]),
-              ],
-            }),
+      // The relay shows an agent a private channel's metadata only while it
+      // is a member.
+      const rows = filter.kinds?.includes(39000)
+        ? discovery.filter(
+            (row) =>
+              row.tags.some(([k]) => k === "public") ||
+              members.has(row.tags[0]?.[1] ?? ""),
           )
-        : [];
-      return [...rows, ...rosters].filter(
+        : filter.kinds?.includes(39002) && filter["#p"]?.includes(bot)
+          ? rosters().filter((row) =>
+              row.tags.some(([k, v]) => k === "p" && v === bot),
+            )
+          : [];
+      return rows.filter(
         (row) =>
           filter["#d"] === undefined ||
           filter["#d"].includes(row.tags[0]?.[1] ?? ""),
       );
     }),
   );
+  const { state } = viewerDiscovery(f, authority);
+  for (const row of discovery) state.accept(row);
+  for (const row of rosters()) state.accept(row);
   Object.assign(f.session, {
     relayAuthor: authority,
-    snapshotRead: async () => {
-      throw new Error("Conversation lookup must read as the agent");
+    snapshotRead: async (filters: readonly ReadFilter[]) => {
+      const id = filters[0]?.["#d"]?.[0] ?? "";
+      return [
+        ...discovery.filter((row) => row.tags[0]?.[1] === id),
+        ...rosters().filter((row) => row.tags[0]?.[1] === id),
+      ];
     },
     sidebarPreferences: {
       refresh: async () => {},
@@ -27557,6 +27603,7 @@ it("lets a local agent find filing while keeping workspace assignments off the w
     );
 
     members.add("private");
+    touch();
     expect(
       await call("conversation_workspace", { channel: "private" }),
     ).toEqual(workspace);
@@ -27564,6 +27611,7 @@ it("lets a local agent find filing while keeping workspace assignments off the w
       expect.objectContaining({ id: "private" }),
     );
     members.delete("private");
+    touch();
     expect(
       await call("conversation_workspace", { channel: "private" }),
     ).toBeNull();
@@ -27618,6 +27666,7 @@ function workspaceSession(
       assign,
     },
   });
+  viewerDiscovery(f, authority);
   return { assign, kit };
 }
 
@@ -27683,6 +27732,1054 @@ it.each([
     }
   },
 );
+
+/** The viewer's discovery as a session holds it: a real `DiscoveryState` behind
+ * the channel queries a decision reads, so a response counts only as far as
+ * discovery took it. `settleMembership` follows a chain as a read of the next
+ * authority's list that found none. */
+function viewerDiscovery(
+  f: Awaited<ReturnType<typeof setup>>,
+  relay: string,
+  membershipAuthority = false,
+) {
+  const state = new DiscoveryState(
+    viewer,
+    relay,
+    undefined,
+    membershipAuthority,
+  );
+  const settleMembership = vi.fn(async (ids: readonly string[]) => {
+    for (const id of ids)
+      if (state.membership(id).status !== "settled")
+        state.followed(
+          id,
+          state.rosterAuthors(id),
+          true,
+          true,
+          state.snapshot(),
+          [],
+        );
+    return new Map(ids.map((id) => [id, "confirmed" as const]));
+  });
+  const resolve = vi.fn(async () => {});
+  Object.assign(f.session, {
+    membershipAuthority,
+    channels: {
+      ...f.session.channels,
+      acceptDiscovery: (events: readonly RelayEvent[]) => {
+        for (const item of events) state.accept(item);
+      },
+      currentRoster: (id: string) => state.currentRoster(id),
+      appliedRoster: (id: string) => state.rosterVersion(id),
+      membership: (id: string) => state.membership(id),
+      resolve,
+      settleMembership,
+    },
+  });
+  return { state, resolve, settleMembership };
+}
+
+/** What a relay serves of replaceable metadata and lists: each author's
+ * newest per channel. */
+function newestServed(events: readonly RelayEvent[]) {
+  const newest = new Map<string, RelayEvent>();
+  for (const item of events) {
+    const key = `${item.kind}:${item.pubkey}:${item.tags.find(([k]) => k === "d")?.[1]}`;
+    const held = newest.get(key);
+    if (!held || item.created_at > held.created_at) newest.set(key, item);
+  }
+  return [...newest.values()];
+}
+
+/** A relay answering strong reads by kinds, authors and `#d`, from `events`
+ * as they are when asked. */
+function relayHolds(events: RelayEvent[]) {
+  return vi.fn(async (filters: readonly ReadFilter[]) =>
+    newestServed(events).filter((item) =>
+      filters.some(
+        (filter) =>
+          filter.kinds?.includes(item.kind) &&
+          (!filter.authors || filter.authors.includes(item.pubkey)) &&
+          (!filter["#d"] ||
+            filter["#d"].includes(
+              item.tags.find(([k]) => k === "d")?.[1] ?? "",
+            )),
+      ),
+    ),
+  );
+}
+
+/** The agent's own discovery read: what it can see of `events`, by kind, `#d`,
+ * `#p` and author as the relay answers. */
+function agentSees(f: Awaited<ReturnType<typeof setup>>, events: RelayEvent[]) {
+  f.native.query.mockImplementation(async (_agent, filters) =>
+    filters.flatMap((raw) => {
+      const filter = raw as ReadFilter;
+      return newestServed(events).filter(
+        (item) =>
+          filter.kinds?.includes(item.kind) &&
+          (!filter.authors || filter.authors.includes(item.pubkey)) &&
+          (!filter["#p"] ||
+            item.tags.some(
+              ([k, v]) => k === "p" && filter["#p"]?.includes(v ?? ""),
+            )) &&
+          (!filter["#d"] ||
+            filter["#d"].includes(
+              item.tags.find(([k]) => k === "d")?.[1] ?? "",
+            )),
+      );
+    }),
+  );
+}
+
+/** `ids` filed in workspace `work`, which `assign` files into. */
+function fileIn(f: Awaited<ReturnType<typeof setup>>, ids: readonly string[]) {
+  const assign = vi.fn(async () => {});
+  Object.assign(f.session, {
+    sidebarPreferences: {
+      refresh: async () => {},
+      writable: true,
+      snapshot: () => ({
+        status: "ready",
+        data: {
+          sections: [{ id: "work", name: "Work" }],
+          assignments: Object.fromEntries(ids.map((id) => [id, "work"])),
+        },
+      }),
+      assign,
+    },
+  });
+  return { assign };
+}
+
+/** NIP-MA fixtures for a private channel `chat`: the relay's metadata, which
+ * can name an authority, and lists signed by the authority steps. */
+function authorityChannel(id = "chat", relay = keypair()) {
+  const first = keypair(),
+    next = keypair();
+  const T = 1_700_000_000;
+  type Key = ReturnType<typeof keypair>;
+  const meta = (named?: Key, at = T) =>
+    signed(relay, {
+      kind: 39000,
+      content: "",
+      created_at: at,
+      tags: [
+        ["d", id],
+        ["name", id],
+        ["private"],
+        ["t", "stream"],
+        ["P", bot],
+        ...(named ? [["membership_authority", named.pubkey]] : []),
+      ],
+    });
+  const list = (
+    signer: Key,
+    at: number,
+    authority?: Key,
+    members: readonly string[] = [bot, viewer],
+    owners: readonly string[] = [bot],
+  ) =>
+    signed(signer, {
+      kind: 39002,
+      content: "",
+      created_at: at,
+      tags: [
+        ["d", id],
+        ["t", "stream"],
+        ["P", bot],
+        ["valid_until", String(at + 3600)],
+        ...(authority ? [["membership_authority", authority.pubkey]] : []),
+        ...owners.map((key) => ["p", key, "", "owner"]),
+        ...members.map((key) => ["p", key, "", "member"]),
+      ],
+    });
+  return { id, relay, first, next, T, meta, list };
+}
+
+it("moves a private channel its owner is in by the roster discovery accepted from its authority", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  const { assign } = fileIn(f, []);
+  Object.assign(f.session, {
+    relayAuthor: c.relay.pubkey,
+    snapshotRead: relayHolds([c.meta(c.first), c.list(c.first, c.T + 10)]),
+  });
+  viewerDiscovery(f, c.relay.pubkey, true);
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").move(c.id, "work"),
+    ).resolves.toEqual({
+      status: "filed",
+    });
+    expect(assign).toHaveBeenCalledOnce();
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("won't move on a roster no authority discovery accepts signed", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  const { assign } = fileIn(f, []);
+  Object.assign(f.session, {
+    relayAuthor: c.relay.pubkey,
+    // The list naming the owner is a stranger's, not the authority's.
+    snapshotRead: relayHolds([c.meta(c.first), c.list(c.next, c.T + 10)]),
+  });
+  viewerDiscovery(f, c.relay.pubkey, true);
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").move(c.id, "work"),
+    ).rejects.toThrow(/changing/);
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("won't move a channel whose membership authority discovery can't settle", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  const { assign } = fileIn(f, []);
+  // Discovery follows the channel to its first authority; the relay's newest
+  // metadata then names another whose list isn't out, and no read moves it.
+  const read = relayHolds([c.meta(c.first), c.list(c.first, c.T + 10)]);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  read.mockImplementation(async () => [c.meta(c.next, c.T + 30)]);
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").move(c.id, "work"),
+    ).rejects.toThrow(/changing/);
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("settles a channel for an agent without resolving it into the viewer's traffic", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  fileIn(f, [c.id]);
+  const handoff = c.list(c.first, c.T + 20, c.next);
+  const published = c.list(c.next, c.T + 30);
+  agentSees(f, [c.meta(c.next, c.T + 25)]);
+  Object.assign(f.session, {
+    relayAuthor: c.relay.pubkey,
+    snapshotRead: relayHolds([c.meta(c.next, c.T + 25), handoff, published]),
+  });
+  const { state, resolve, settleMembership } = viewerDiscovery(
+    f,
+    c.relay.pubkey,
+    true,
+  );
+  // Discovery holds the channel on its first authority; the settle is the
+  // read of the next authority's list.
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  settleMembership.mockImplementation(async (ids) => {
+    state.accept(published);
+    for (const id of ids)
+      state.followed(
+        id,
+        state.rosterAuthors(id),
+        true,
+        true,
+        state.snapshot(),
+        [],
+      );
+    return new Map(ids.map((id) => [id, "confirmed" as const]));
+  });
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).resolves.toEqual({
+      id: "work",
+      name: "Work",
+    });
+    expect(settleMembership).toHaveBeenCalledWith(
+      [c.id],
+      expect.objectContaining({ consistency: "strong" }),
+    );
+    // A lookup by the viewer's own action would make the channel theirs; this
+    // one is the agent's.
+    expect(resolve).not.toHaveBeenCalled();
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+/** Discovery settled on the next authority, holding the outgoing authority's
+ * handoff as the list that counts until the next one publishes. */
+function retainedHandoff(
+  f: Awaited<ReturnType<typeof setup>>,
+  c: ReturnType<typeof authorityChannel>,
+  read: ReturnType<typeof vi.fn>,
+) {
+  const handoff = c.list(c.first, c.T + 20, c.next);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  state.accept(handoff);
+  state.accept(c.meta(c.next, c.T + 25));
+  state.followed(
+    c.id,
+    state.rosterAuthors(c.id),
+    true,
+    true,
+    state.snapshot(),
+    [],
+  );
+  expect(state.membership(c.id)).toEqual({
+    signer: c.next.pubkey,
+    status: "settled",
+  });
+  expect(state.currentRoster(c.id).roster?.id).toBe(handoff.id);
+  return { state, handoff };
+}
+
+it("locates and moves a channel by the outgoing authority's handoff when no list is cached and the metadata names the next authority", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  const { assign } = fileIn(f, [c.id]);
+  const meta = c.meta(c.next, c.T + 25);
+  const handoff = c.list(c.first, c.T + 20, c.next);
+  agentSees(f, [meta, handoff]);
+  // The next authority hasn't published: the writer serves the handoff alone.
+  // Discovery has never seen the channel, so only the relay is asked for a
+  // list first and the metadata names the next authority: the handoff is
+  // found only by a read of any key's lists.
+  const read = relayHolds([meta, handoff]);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).resolves.toEqual({
+      id: "work",
+      name: "Work",
+    });
+    await expect(
+      handle.workspaces?.("workspace-source").move(c.id, "work"),
+    ).resolves.toEqual({
+      status: "filed",
+    });
+    expect(assign).toHaveBeenCalledOnce();
+    // The one bounded read of any key's lists, made while no list is held.
+    const unfiltered = read.mock.calls.filter(([filters]) =>
+      filters.some(
+        (filter) => filter.kinds?.includes(39002) && !filter.authors,
+      ),
+    );
+    expect(unfiltered).toHaveLength(1);
+    expect(state.currentRoster(c.id).roster?.id).toBe(handoff.id);
+    // Nothing local says the next authority hasn't published since, and its
+    // list could be hidden from the agent's scan: a listing won't confirm it.
+    const listing = await handle
+      .workspaces?.("workspace-source")
+      .conversations("work", false);
+    expect(listing?.conversations).toEqual([]);
+    expect(listing?.complete).toBe(false);
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+/** A listing of a public channel and a private one whose roster scan `fails`
+ * decides: the agent's lists are unreadable. */
+async function listingWithFailingScan(
+  fails: (signal: AbortController) => Error,
+  signal = new AbortController(),
+) {
+  const f = await setup();
+  const c = authorityChannel();
+  fileIn(f, [c.id, "pub"]);
+  const pub = signed(c.relay, {
+    kind: 39000,
+    content: "",
+    created_at: c.T,
+    tags: [["d", "pub"], ["name", "pub"], ["t", "stream"], ["public"]],
+  });
+  agentSees(f, [pub, c.meta(c.first), c.list(c.first, c.T + 10)]);
+  const serve = f.native.query.getMockImplementation();
+  f.native.query.mockImplementation(async (agent, filters) => {
+    if (filters.some((raw) => (raw as ReadFilter).kinds?.includes(39002)))
+      throw fails(signal);
+    return (await serve?.(agent, filters)) ?? [];
+  });
+  Object.assign(f.session, {
+    relayAuthor: c.relay.pubkey,
+    snapshotRead: vi.fn(async () => []),
+  });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  return {
+    f,
+    listing: () =>
+      handle
+        .workspaces?.("workspace-source")
+        .conversations("work", false, signal.signal),
+  };
+}
+
+it("returns what the metadata settled when the agent's roster scan fails, deferring the private channel", async () => {
+  const { f, listing } = await listingWithFailingScan(
+    () => new Error("relay timed out"),
+  );
+  try {
+    const inventory = await listing();
+    expect(inventory?.conversations.map(({ id }) => id)).toEqual(["pub"]);
+    expect(inventory?.complete).toBe(false);
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("still rejects a listing cancelled during the agent's roster scan", async () => {
+  const { f, listing } = await listingWithFailingScan((controller) => {
+    controller.abort(new Error("cancelled"));
+    return new Error("relay timed out");
+  });
+  try {
+    await expect(listing()).rejects.toThrow("cancelled");
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("asks the relay the same requests whichever workspace a private channel is filed in", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  agentSees(f, [c.meta(c.first), c.list(c.first, c.T + 10)]);
+  Object.assign(f.session, {
+    relayAuthor: c.relay.pubkey,
+    snapshotRead: vi.fn(async () => []),
+  });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    const requests = async (ids: string[]) => {
+      fileIn(f, ids);
+      f.native.query.mockClear();
+      await handle
+        .workspaces?.("workspace-source")
+        .conversations("work", false);
+      return JSON.stringify(f.native.query.mock.calls.map(([, q]) => q));
+    };
+    const filed = await requests([c.id]);
+    const unfiled = await requests([]);
+    expect(unfiled).toBe(filed);
+    expect(filed).toContain("39002");
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("files a channel created open without its owner on the roster discovery took from the read", async () => {
+  const f = await setup();
+  const relay = "f".repeat(64);
+  const { assign } = fileIn(f, []);
+  const read = relayHolds([
+    event("meta", {
+      kind: 39000,
+      pubkey: relay,
+      tags: [["d", "chat"], ["t", "stream"], ["public"], ["P", bot]],
+    }),
+    // Only the agent is on the list: a read scoped to the owner returns none.
+    event("roster", {
+      kind: 39002,
+      pubkey: relay,
+      tags: [
+        ["d", "chat"],
+        ["p", bot],
+      ],
+    }),
+  ]);
+  Object.assign(f.session, {
+    channelKit: { refresh: async () => {} },
+    relayAuthor: relay,
+    snapshotRead: read,
+  });
+  viewerDiscovery(f, relay);
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    const file = await handle
+      .workspaces?.("workspace-source")
+      .prepare("work", { members: [], open: true }, "chat");
+    await handle.publish({
+      kind: 9007,
+      content: "",
+      tags: [["h", "chat"]],
+    });
+    await expect(file?.("chat")).resolves.toEqual({ status: "filed" });
+    expect(assign).toHaveBeenCalledOnce();
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("decides the agent and the owner by the one roster the strong read just returned", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  const { assign } = fileIn(f, [c.id]);
+  agentSees(f, [
+    c.meta(c.first),
+    c.list(c.first, c.T + 10),
+    c.list(c.first, c.T + 20, undefined, [bot]),
+  ]);
+  // Discovery still holds the list naming the owner; the relay's newest, from
+  // the same signer, no longer does while the agent stays.
+  const read = relayHolds([
+    c.meta(c.first),
+    c.list(c.first, c.T + 10),
+    c.list(c.first, c.T + 20, undefined, [bot]),
+  ]);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).resolves.toBeNull();
+    await expect(
+      handle.workspaces?.("workspace-source").move(c.id, "work"),
+    ).rejects.toThrow("Your owner can't see");
+    expect(assign).not.toHaveBeenCalled();
+    // What discovery took is what the listing reads from now on.
+    const listing = await handle
+      .workspaces?.("workspace-source")
+      .conversations("work", false);
+    expect(listing?.conversations).toEqual([]);
+    expect(listing?.complete).toBe(true);
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("lists a workspace without reading to settle a filed channel, leaving out one discovery hasn't loaded or is following", async () => {
+  const f = await setup();
+  const c = authorityChannel("known");
+  const moving = authorityChannel("moving", c.relay);
+  const unloaded = "unloaded-chat";
+  const unjoined = "unjoined-chat";
+  const relay = c.relay.pubkey;
+  const meta = (id: string, tags: string[][]) =>
+    signed(c.relay, {
+      kind: 39000,
+      content: "",
+      created_at: c.T,
+      tags: [["d", id], ["name", id], ["t", "stream"], ...tags],
+    });
+  const unloadedMeta = meta(unloaded, [["private"]]);
+  const unjoinedMeta = meta(unjoined, [["public"]]);
+  const known = c.meta(c.first);
+  // The moving channel's metadata names a next authority discovery hasn't
+  // followed.
+  const movingMeta = moving.meta(moving.next, moving.T + 30);
+  agentSees(f, [
+    known,
+    c.list(c.first, c.T + 10),
+    movingMeta,
+    unloadedMeta,
+    unjoinedMeta,
+  ]);
+  fileIn(f, [c.id, moving.id, unloaded, unjoined]);
+  const read = vi.fn(async () => {
+    throw new Error("A listing must not read to settle a filed channel");
+  });
+  Object.assign(f.session, { relayAuthor: relay, snapshotRead: read });
+  const { state, resolve, settleMembership } = viewerDiscovery(f, relay, true);
+  state.accept(known);
+  state.accept(c.list(c.first, c.T + 10));
+  state.accept(moving.meta(moving.first));
+  state.accept(moving.list(moving.first, moving.T + 10));
+  state.accept(movingMeta);
+  expect(state.membership(moving.id).status).toBe("transition");
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    const listing = await handle
+      .workspaces?.("workspace-source")
+      .conversations("work", false);
+    expect(listing?.complete).toBe(false);
+    expect(listing?.conversations.map(({ id }) => id)).toEqual([
+      c.id,
+      unjoined,
+    ]);
+    // Naming the filed channels to the relay would disclose the filing.
+    expect(read).not.toHaveBeenCalled();
+    expect(resolve).not.toHaveBeenCalled();
+    expect(settleMembership).not.toHaveBeenCalled();
+    for (const [, filters] of f.native.query.mock.calls) {
+      const asked = JSON.stringify(filters);
+      for (const id of [c.id, moving.id, unloaded, unjoined])
+        expect(asked).not.toContain(id);
+    }
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("off NIP-MA lists an unlisted open channel its owner filed without joining, by the relay's list naming the agent", async () => {
+  const f = await setup();
+  const relay = "f".repeat(64);
+  const d = ["d", "unjoined"];
+  fileIn(f, ["unjoined"]);
+  const metadata = event("meta", {
+    kind: 39000,
+    pubkey: relay,
+    tags: [d, ["name", "unjoined"], ["t", "stream"], ["public"], ["unlisted"]],
+  });
+  const roster = event("roster", {
+    kind: 39002,
+    pubkey: relay,
+    tags: [d, ["p", bot]],
+  });
+  // The agent's own `#p` scan finds the list; the viewer never opened it.
+  f.native.query.mockImplementation(async (_agent, filters) =>
+    filters.flatMap((raw) => {
+      const filter = raw as ReadFilter;
+      if (filter.kinds?.includes(39000)) return [metadata];
+      if (filter.kinds?.includes(39002) && filter["#p"]?.includes(bot))
+        return [roster];
+      return [];
+    }),
+  );
+  Object.assign(f.session, {
+    relayAuthor: relay,
+    snapshotRead: async () => {
+      throw new Error("A listing must not read as the viewer");
+    },
+  });
+  viewerDiscovery(f, relay);
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    const listing = await handle
+      .workspaces?.("workspace-source")
+      .conversations("work", false);
+    expect(listing?.conversations.map(({ id }) => id)).toEqual(["unjoined"]);
+    expect(listing?.complete).toBe(true);
+    for (const [, filters] of f.native.query.mock.calls)
+      expect(JSON.stringify(filters)).not.toContain("unjoined");
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("won't list a filing from a roster the agent's own lists show is stale", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  fileIn(f, [c.id]);
+  // The owner left and the agent stayed: the agent still sees the metadata and
+  // holds the authority's newer list; the viewer's discovery holds the old one.
+  agentSees(f, [
+    c.meta(c.first),
+    c.list(c.first, c.T + 10),
+    c.list(c.first, c.T + 20, undefined, [bot]),
+  ]);
+  const read = vi.fn(async () => []);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    const listing = await handle
+      .workspaces?.("workspace-source")
+      .conversations("work", false);
+    expect(listing?.conversations).toEqual([]);
+    expect(listing?.complete).toBe(false);
+    // Reconciled from the agent's own scan; no read by id.
+    expect(read).not.toHaveBeenCalled();
+    for (const [, filters] of f.native.query.mock.calls)
+      expect(JSON.stringify(filters)).not.toContain(c.id);
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("defers a retained handoff when the scan carries it and the next authority's list names the agent but not the owner", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  fileIn(f, [c.id]);
+  const handoff = c.list(c.first, c.T + 20, c.next);
+  // NIP-MA keeps serving the handoff; the next authority's list is newer.
+  agentSees(f, [
+    c.meta(c.next, c.T + 25),
+    handoff,
+    c.list(c.next, c.T + 40, undefined, [bot], [bot]),
+  ]);
+  retainedHandoff(
+    f,
+    c,
+    vi.fn(async () => []),
+  );
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    const listing = await handle
+      .workspaces?.("workspace-source")
+      .conversations("work", false);
+    expect(listing?.conversations).toEqual([]);
+    expect(listing?.complete).toBe(false);
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("defers a retained handoff whose successor's list the agent's scan can't see", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  fileIn(f, [c.id]);
+  const handoff = c.list(c.first, c.T + 20, c.next);
+  // The next authority's list omits the agent, so `#p` hides it; the scan
+  // returns the very handoff the viewer holds.
+  agentSees(f, [
+    c.meta(c.next, c.T + 25),
+    handoff,
+    c.list(c.next, c.T + 40, undefined, [viewer], [viewer]),
+  ]);
+  retainedHandoff(
+    f,
+    c,
+    vi.fn(async () => []),
+  );
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    const listing = await handle
+      .workspaces?.("workspace-source")
+      .conversations("work", false);
+    expect(listing?.conversations).toEqual([]);
+    expect(listing?.complete).toBe(false);
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("defers the held list when another authority's newer list names the agent", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  fileIn(f, [c.id]);
+  // Discovery is settled on the first authority and holds its own list, which
+  // the scan returns; the metadata the agent sees already names the next
+  // authority, whose newer list also names the agent but not the owner.
+  agentSees(f, [
+    c.meta(c.next, c.T + 25),
+    c.list(c.first, c.T + 10),
+    c.list(c.next, c.T + 40, undefined, [bot], [bot]),
+  ]);
+  Object.assign(f.session, {
+    relayAuthor: c.relay.pubkey,
+    snapshotRead: vi.fn(async () => []),
+  });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  expect(state.membership(c.id).status).toBe("settled");
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    const listing = await handle
+      .workspaces?.("workspace-source")
+      .conversations("work", false);
+    expect(listing?.conversations).toEqual([]);
+    expect(listing?.complete).toBe(false);
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("doesn't show a private filing to a former owner who can only read the outgoing authority's handoff", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  const { assign } = fileIn(f, [c.id]);
+  const handoff = c.list(c.first, c.T + 20, c.next);
+  agentSees(f, [c.meta(c.next, c.T + 25), handoff]);
+  // The owner was removed by the next authority's first list: its list and the
+  // private metadata are unreadable to them, but the handoff still names them.
+  const read = relayHolds([handoff]);
+  retainedHandoff(f, c, read);
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).resolves.toBeNull();
+    await expect(
+      handle.workspaces?.("workspace-source").move(c.id, "work"),
+    ).rejects.toThrow("Your owner can't see");
+    expect(read).toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("decides a listing from the list held when the agent's scan resolves, not when it began", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  fileIn(f, [c.id]);
+  const before = c.list(c.first, c.T + 10);
+  const after = c.list(c.first, c.T + 20, undefined, [bot]);
+  agentSees(f, [c.meta(c.first), before]);
+  // The scan is in flight when discovery takes a newer list that removes the
+  // owner; the scan, from a lagging replica, still returns the old one.
+  const scanning = runnerGate();
+  const release = runnerGate();
+  const serve = f.native.query.getMockImplementation();
+  f.native.query.mockImplementation(async (agent, filters) => {
+    if (filters.some((raw) => (raw as ReadFilter).kinds?.includes(39002))) {
+      scanning.resolve();
+      await release.promise;
+    }
+    return (await serve?.(agent, filters)) ?? [];
+  });
+  Object.assign(f.session, {
+    relayAuthor: c.relay.pubkey,
+    snapshotRead: vi.fn(async () => []),
+  });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(before);
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    const listing = handle
+      .workspaces?.("workspace-source")
+      .conversations("work", false);
+    await scanning.promise;
+    state.accept(after);
+    release.resolve();
+    const inventory = await listing;
+    expect(inventory?.conversations).toEqual([]);
+    expect(inventory?.complete).toBe(false);
+  } finally {
+    release.resolve();
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("doesn't let an earlier read's metadata prove a later read's retained handoff visible", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  const { assign } = fileIn(f, [c.id]);
+  const handoff = c.list(c.first, c.T + 20, c.next);
+  agentSees(f, [c.meta(c.next, c.T + 25), handoff]);
+  // The first writer read returns the channel's metadata (naming the next
+  // authority) and no list; by the second, access changed: only the handoff,
+  // which still names the owner, is readable.
+  const read = vi
+    .fn()
+    .mockResolvedValueOnce([c.meta(c.next, c.T + 25)])
+    .mockResolvedValueOnce([handoff]);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state, settleMembership } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  settleMembership.mockImplementation(async (ids) => {
+    state.accept(handoff);
+    for (const id of ids)
+      state.followed(
+        id,
+        state.rosterAuthors(id),
+        true,
+        true,
+        state.snapshot(),
+        [],
+      );
+    return new Map(ids.map((id) => [id, "confirmed" as const]));
+  });
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).resolves.toBeNull();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(state.currentRoster(c.id).roster?.id).toBe(handoff.id);
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("doesn't take a list a replica settled during an empty writer read as confirmed", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  const { assign } = fileIn(f, [c.id]);
+  agentSees(f, [c.meta(c.next, c.T + 30)]);
+  // The viewer's discovery follows the channel from its first authority to the
+  // next, whose list it hasn't read. The writer returns nothing for the owner.
+  const read = vi.fn(async () => []);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state, settleMembership } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  state.accept(c.meta(c.next, c.T + 30));
+  expect(state.membership(c.id).status).toBe("transition");
+  // Meanwhile a replica or a live update delivers the next authority's list.
+  settleMembership.mockImplementation(async (ids) => {
+    state.accept(c.list(c.first, c.T + 20, c.next));
+    state.accept(c.list(c.next, c.T + 40));
+    for (const id of ids)
+      state.followed(
+        id,
+        state.rosterAuthors(id),
+        true,
+        true,
+        state.snapshot(),
+        [],
+      );
+    return new Map(ids.map((id) => [id, "confirmed" as const]));
+  });
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).resolves.toBeNull();
+    await expect(
+      handle.workspaces?.("workspace-source").move(c.id, "work"),
+    ).rejects.toThrow("Your owner can't see");
+    expect(settleMembership).toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("treats an empty writer read as not visible, not as the list the viewer held", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  const { assign } = fileIn(f, [c.id]);
+  agentSees(f, [c.meta(c.first), c.list(c.first, c.T + 10)]);
+  // The owner was removed from the private channel: their read returns nothing
+  // while the agent still sees the metadata.
+  const read = vi.fn(async () => []);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).resolves.toBeNull();
+    await expect(
+      handle.workspaces?.("workspace-source").move(c.id, "work"),
+    ).rejects.toThrow("Your owner can't see");
+    expect(read).toHaveBeenCalled();
+    expect(assign).not.toHaveBeenCalled();
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("propagates a failed read instead of locating by the old signer's list", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  fileIn(f, [c.id]);
+  agentSees(f, [c.meta(c.first)]);
+  const read = relayHolds([c.meta(c.first), c.list(c.first, c.T + 10)]);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state } = viewerDiscovery(f, c.relay.pubkey, true);
+  // Settled on the old signer, whose list names the owner.
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).resolves.toEqual({
+      id: "work",
+      name: "Work",
+    });
+    read.mockRejectedValue(new Error("read timed out"));
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).rejects.toThrow("read timed out");
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("propagates a failed settlement when the fresh metadata names the next authority", async () => {
+  const f = await setup();
+  const c = authorityChannel();
+  fileIn(f, [c.id]);
+  agentSees(f, [c.meta(c.first)]);
+  // The relay's metadata names the next authority, which has published.
+  const read = relayHolds([
+    c.meta(c.next, c.T + 30),
+    c.list(c.first, c.T + 10),
+    c.list(c.next, c.T + 40, undefined, [bot]),
+  ]);
+  Object.assign(f.session, { relayAuthor: c.relay.pubkey, snapshotRead: read });
+  const { state, settleMembership } = viewerDiscovery(f, c.relay.pubkey, true);
+  state.accept(c.meta(c.first));
+  state.accept(c.list(c.first, c.T + 10));
+  settleMembership.mockRejectedValue(new Error("settlement timed out"));
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  workspaceSource(f);
+  const handle = await handleOf(f.run, f.emit);
+  try {
+    await expect(
+      handle.workspaces?.("workspace-source").locate(c.id),
+    ).rejects.toThrow("settlement timed out");
+  } finally {
+    await f.ctx.fiber.dispose();
+  }
+});
 
 /** A session whose sidebar has workspace `work` among the built-in sections. */
 function arrangeSession(
@@ -27911,6 +29008,7 @@ it.each([
       assign,
     },
   });
+  viewerDiscovery(f, authority);
   await f.service.create({ type: "example/echo", name: "Echo" });
   const targetRead = f.session.snapshotRead;
   workspaceSource(f);
@@ -27946,7 +29044,13 @@ it.each([
     });
     await expect(file?.("new-chat")).resolves.toMatchObject({
       status: "not-filed",
-      error: expect.stringContaining("not confirmed"),
+      // A list no accepted signer signed, or for another channel, isn't one
+      // discovery holds: unconfirmed, not a roster without the owner.
+      error: expect.stringContaining(
+        failure === "wrong authority" || failure === "wrong coordinate"
+          ? "membership is changing"
+          : "not confirmed",
+      ),
     });
     expect(assign).not.toHaveBeenCalled();
   } finally {
@@ -28037,6 +29141,7 @@ it("keeps overlapping prepared creates independently fileable through the run", 
       ];
     },
   });
+  viewerDiscovery(f, authority);
   await f.service.create({ type: "example/echo", name: "Echo" });
   workspaceSource(f);
   const handle = await handleOf(f.run, f.emit);
@@ -28130,6 +29235,7 @@ it.each(["authority", "assignment"])(
         ];
       },
     });
+    viewerDiscovery(f, authority);
     await f.service.create({ type: "example/echo", name: "Echo" });
     workspaceSource(f);
     const handle = await handleOf(f.run, f.emit);
@@ -28225,6 +29331,7 @@ it.each(["filed", "deleted", "retired"])(
         }),
       ],
     });
+    viewerDiscovery(f, authority);
     await f.service.create({ type: "example/echo", name: "Echo" });
     workspaceSource(f);
     const handle = await handleOf(f.run, f.emit);
