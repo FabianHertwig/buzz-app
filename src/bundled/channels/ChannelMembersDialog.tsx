@@ -2028,13 +2028,19 @@ export function ChannelMembersDialog({
               signal,
             )
           : channelId;
-        if (!dm && direct)
-          await session.channelWrites.addAgents(
-            channelId,
-            [key],
-            () => !signal.aborted,
-          );
-        else if (!dm) await session.memberAdditions.add(channelId, key);
+        // NIP-MA: the channel's membership authority decides; nothing changed yet.
+        const requested =
+          !dm &&
+          (direct
+            ? (
+                await session.channelWrites.addAgents(
+                  channelId,
+                  [key],
+                  () => !signal.aborted,
+                )
+              ).includes(key)
+            : (await session.memberAdditions.add(channelId, key)) ===
+              "requested");
         if (!signal.aborted) {
           recordChoice(session.scope, typed, personKey(key));
           if (direct) {
@@ -2058,9 +2064,12 @@ export function ChannelMembersDialog({
             }
             openingDestination.current = false;
           }
-          setNotice(
-            `${name}${destination !== channelId ? " is in another DM." : direct ? " added." : ` is in the ${place}.`}`,
-          );
+          // A request leaves the roster as it was: its receipt is the visible one.
+          if (requested) setRequestedReceipt(`Addition requested for ${name}.`);
+          else
+            setNotice(
+              `${name}${destination !== channelId ? " is in another DM." : direct ? " added." : ` is in the ${place}.`}`,
+            );
         }
       } catch (error: unknown) {
         if (error instanceof NeedsHistoryChoice && !signal.aborted) {
@@ -2105,7 +2114,11 @@ export function ChannelMembersDialog({
   // Adds a team or retries a refused group; `done` is announced only once
   // every addition lands. Failed members share one alert and Retry per reason.
   const addAll = useCallback(
-    async (keys: readonly string[], done: string) => {
+    async (
+      keys: readonly string[],
+      done: string,
+      nameOf: (key: string) => string,
+    ) => {
       const signal = lifetime.current?.signal;
       if (!signal || memberActions || memberPending) return;
       setNotice("");
@@ -2113,8 +2126,23 @@ export function ChannelMembersDialog({
       const added = await Promise.allSettled(
         keys.map((key) => session.memberAdditions.add(channelId, key)),
       );
-      if (!signal.aborted && added.every((item) => item.status === "fulfilled"))
-        setNotice(done);
+      if (signal.aborted) return;
+      // NIP-MA: a request stored for the authority shows as its receipt, beside
+      // whatever else in the team was refused.
+      const requested = keys.filter(
+        (_, index) =>
+          added[index]?.status === "fulfilled" &&
+          added[index].value === "requested",
+      );
+      if (requested.length)
+        setRequestedReceipt(
+          `Addition requested for ${requested.map(nameOf).join(", ")}.`,
+        );
+      if (added.every((item) => item.status === "fulfilled")) {
+        const confirmed = added.length - requested.length;
+        if (!requested.length) setNotice(done);
+        else if (confirmed) setNotice(`${confirmed} added.`);
+      }
     },
     [session, channelId, memberActions, memberPending],
   );
@@ -2664,7 +2692,11 @@ export function ChannelMembersDialog({
                         const [only] = keys;
                         void (only && keys.length === 1
                           ? add(only, label(only))
-                          : addAll(keys, `${names} are in the ${place}.`));
+                          : addAll(
+                              keys,
+                              `${names} are in the ${place}.`,
+                              label,
+                            ));
                       }}
                     >
                       Retry
@@ -2911,6 +2943,7 @@ export function ChannelMembersDialog({
                           void addAll(
                             missing,
                             `${team.name} is in the channel.`,
+                            (key) => label(key, teamNames.get(key)),
                           )
                         }
                       />

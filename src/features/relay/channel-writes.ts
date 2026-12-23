@@ -79,6 +79,9 @@ export function createChannelWrites(
    * membership authority, so the relay's own lists don't cover every
    * membership. */
   membershipAuthority = false,
+  /** NIP-MA: whether the relay stored addition `id` for the channel's
+   * membership authority to decide, rather than applying it. */
+  additionRequested?: (id: string) => boolean,
 ) {
   const available = !!outbox?.supports(9007);
   function writer(addition = false) {
@@ -900,11 +903,31 @@ export function createChannelWrites(
       );
     return held;
   }
+  /** Adds `keys`, returning those the channel's membership authority must
+   * still decide (NIP-MA); every other key is confirmed in the roster. A call
+   * that fails after the relay stored some key says so on its error
+   * (`requested`), so a later failure never hides a request the relay kept. */
   async function addAgents(
     id: string,
     keys: readonly string[],
     active?: () => boolean,
-  ) {
+  ): Promise<readonly string[]> {
+    const requested: string[] = [];
+    try {
+      await admit(id, keys, active, requested);
+    } catch (error) {
+      if (error instanceof Object)
+        Object.assign(error, { requested: [...new Set(requested)] });
+      throw error;
+    }
+    return [...new Set(requested)];
+  }
+  async function admit(
+    id: string,
+    keys: readonly string[],
+    active: (() => boolean) | undefined,
+    requested: string[],
+  ): Promise<void> {
     if (active?.() === false)
       throw new DOMException("Channel addition cancelled", "AbortError");
     const original = await refreshMembership(id);
@@ -986,7 +1009,7 @@ export function createChannelWrites(
         if (active?.() === false)
           throw new DOMException("Channel addition cancelled", "AbortError");
         if (added.length) await refresh(id, { members: added }, false);
-        return addAgents(id, keys, active);
+        return admit(id, keys, active, requested);
       }
       let owned: (() => boolean) | undefined;
       if (
@@ -1017,13 +1040,30 @@ export function createChannelWrites(
           active,
         );
       await delivered(operation, active, true);
+      // The relay's `pending:` answer is the result: stored for the authority,
+      // whatever follows it. The key counts first; the local ack is cleanup that
+      // may fail, and a suspended view cannot un-ask what the relay kept.
+      const stored = !!additionRequested?.(operation);
+      if (stored) {
+        requested.push(key);
+        try {
+          await writer(true).acknowledge(operation);
+        } catch {
+          // The receipt stays; it is finished by the next Add, never resent.
+        }
+        if (active?.() === false) return;
+      }
       if (active?.() === false)
         throw new DOMException("Channel addition cancelled", "AbortError");
-      added.push(key);
+      // The authority's list shows a stored request's person once applied.
+      if (!stored) added.push(key);
     }
     if (added.length) await refresh(id, { members: added }, false);
-    if (original?.channelType === "solo")
-      await refresh(id, { members: unique });
+    // A requested key is no member until the authority decides: the gate
+    // would wait for it and time out, hiding the "requested" result.
+    const confirmable = unique.filter((key) => !requested.includes(key));
+    if (original?.channelType === "solo" && confirmable.length)
+      await refresh(id, { members: confirmable });
   }
   /** Cached discovery is not evidence for a new automatic Admin grant. A
    * `required` profile that cannot be read is unknown, not unowned. */

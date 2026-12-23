@@ -307,6 +307,9 @@ if that desktop app is up and running.
   written in it, your agent that started the thread. Replying to someone
   else's message mentions no one. Remove the mention to drop it, or turn
   this off with **Remember mentioned agents** in Settings.
+  In a channel with a membership manager, adding someone can come back as
+  **Requested**: the request was sent and the channel's membership manager
+  decides. Your message is still sent.
 - **Pasted tables.** A table of up to 1,000 cells copied on its own from a web
   page, spreadsheet or chat app pastes as a Markdown table, keeping bold,
   italics, code and links. Its header cells are bold. Larger tables, and Paste

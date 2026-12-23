@@ -51,6 +51,7 @@ import {
   useToastNotification,
 } from "../../shared/design-system/ui/Toast";
 import { writeClipboardText } from "../../shared/clipboard";
+import { RequestedReceipt } from "../../shared/RequestedReceipt";
 import {
   AddressedAgentsContext,
   ToolbarAgentsContext,
@@ -1671,13 +1672,43 @@ function Composer({
       if (permitted.current) input.current?.focus();
     },
   );
-  const bringing = useBringAgents(session, agents, channelId, () => {
-    if (permitted.current) input.current?.focus();
-  });
+  // NIP-MA: agents whose addition the channel's membership authority has yet
+  // to decide. The message goes out anyway; this is the receipt that says so.
+  // Kept by public key, so two agents who share a name stay apart; the name
+  // is only what the receipt shows.
+  const [requestedNames, setRequestedNames] = useState<{
+    channelId: string;
+    people: readonly { pubkey: string; name: string }[];
+  }>();
+  // One receipt per send: every step of it adds to the same people.
+  const noteRequested = (
+    people: readonly { pubkey: string; name: string }[],
+    confirmed: readonly string[] = [],
+  ) =>
+    setRequestedNames((current) => {
+      const merged = new Map(
+        [...(current?.channelId === channelId ? current.people : []), ...people]
+          .filter((person) => !confirmed.includes(person.pubkey))
+          .map((person) => [person.pubkey, person]),
+      );
+      return merged.size
+        ? { channelId, people: [...merged.values()] }
+        : undefined;
+    });
+  const bringing = useBringAgents(
+    session,
+    agents,
+    channelId,
+    () => {
+      if (permitted.current) input.current?.focus();
+    },
+    noteRequested,
+  );
   const outside = useOutsideMentions({
     session,
     channelId,
     channelName,
+    onRequested: noteRequested,
     recipients: value.recipients,
     sending: sending || admitting,
     focusComposer: () => {
@@ -4189,6 +4220,7 @@ function Composer({
         throw new Error("Tag an agent to send.");
     }
     const missing = recipients.filter((key) => !channel.members?.includes(key));
+    let asked: readonly string[] = [];
     if (missing.length) {
       if (
         missing.some(
@@ -4201,15 +4233,37 @@ function Composer({
         throw new Error(
           "Tag a person already in this chat or one of your available agents.",
         );
-      await session.channelWrites.addAgents(
-        channelId,
-        missing,
-        currentAdmission,
-      );
+      const named = (keys: readonly string[]) =>
+        keys.map((key) => ({
+          pubkey: key,
+          name:
+            valueRef.current.recipients.find((person) => person.pubkey === key)
+              ?.name ?? key,
+        }));
+      try {
+        asked = await session.channelWrites.addAgents(
+          channelId,
+          missing,
+          currentAdmission,
+        );
+      } catch (error) {
+        // A later agent's refusal must not hide an earlier request the
+        // relay already stored.
+        const stored = (error as { requested?: readonly string[] } | null)
+          ?.requested;
+        if (stored?.length) noteRequested(named(stored));
+        throw error;
+      }
       if (!currentAdmission())
         throw new Error("The session changed. Review its channel and retry.");
+      // NIP-MA: they are not members until the authority applies it, so the
+      // message names them without notifying them, and says so.
+      if (asked.length) noteRequested(named(asked));
     }
-    return { recipients, references };
+    return {
+      recipients: recipients.filter((key) => !asked.includes(key)),
+      references: [...references, ...asked],
+    };
   }
   async function send(human = false, at?: number) {
     const broadcast = canBroadcast && alsoSendToChannel;
@@ -4485,6 +4539,7 @@ function Composer({
     let retiredByOwner = false;
     const attempt = new AbortController();
     sendAttempt.current = attempt;
+    setRequestedNames(undefined);
     const captured = valueRef.current;
     if (broadcast) setAlsoSendToChannel(false);
     const explicit =
@@ -4745,6 +4800,9 @@ function Composer({
             permitted.current;
           // The owner's agents from their other communities join first.
           let added: readonly string[] = [];
+          // Asked of the membership authority in bring: named in this send, not
+          // admitted again.
+          let broughtRequested: readonly string[] = [];
           const elsewhere = new Map(
             (agents?.joinable() ?? []).map((agent) => [agent.pubkey, agent]),
           );
@@ -4774,12 +4832,15 @@ function Composer({
               current,
             );
             if (brought === null) return;
-            added = brought;
+            added = brought.added;
+            broughtRequested = brought.requested;
+            references = broughtRequested;
           }
           const missing = named.filter(
             (person) =>
               !channel.members?.includes(person.pubkey) &&
-              !added.includes(person.pubkey),
+              !added.includes(person.pubkey) &&
+              !broughtRequested.includes(person.pubkey),
           );
           if (missing.length) {
             // The draft carries the decision: the viewer's own agents and
@@ -4792,7 +4853,7 @@ function Composer({
               attempt.signal,
               current,
             );
-            references = decision.references;
+            references = [...broughtRequested, ...decision.references];
             announceAdded = decision.announce;
             releaseAdded = decision.release;
           }
@@ -5703,6 +5764,17 @@ function Composer({
         )}
       <ComposerDockSlot dockRef={composerView ? dockRef : undefined}>
         {active && !editing.target && !submission ? outside.strip : null}
+        {/* In the page before its text arrives, so the status is announced;
+            only while a send can produce it, so an idle composer has none. */}
+        {active &&
+        !editing.target &&
+        (sending || admitting || requestedNames) ? (
+          <RequestedReceipt className="px-3 pb-1">
+            {requestedNames?.channelId === channelId
+              ? `Addition requested for ${requestedNames.people.map((person) => person.name).join(", ")}.`
+              : undefined}
+          </RequestedReceipt>
+        ) : null}
         {active && outsidePlace !== "channel" ? (
           <OutsideReferenceNotice people={namedOnly} place={outsidePlace} />
         ) : null}

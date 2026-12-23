@@ -16,6 +16,7 @@ import {
   canAddMembers,
   canAddToDirectMessage,
   canShareSoloChat,
+  settleBatchAdditions,
 } from "./members";
 
 const cleanups: (() => void)[] = [];
@@ -78,6 +79,8 @@ function setup(
   const invitationReads: import("../relay/events").ReadFilter[][] = [];
   let failSave = false;
   let failAcknowledgement = false;
+  /** The relay's OK message for writer publishes. */
+  let receipt: string | undefined;
   let roleGate: { entered(): void; held: Promise<void> } | undefined;
   const published: RelayEvent[] = [];
   const publish = vi.fn(async (event: RelayEvent) => {
@@ -113,6 +116,7 @@ function setup(
           sign: async (template) => signed(viewer, template),
           publish: async (event) => {
             await publish(event);
+            return receipt ?? "";
           },
         },
         query: async (filters) => {
@@ -285,6 +289,9 @@ function setup(
     setApply: (value: boolean) => {
       apply = value;
     },
+    setReceipt: (value: string | undefined) => {
+      receipt = value;
+    },
     setForeign: () => {
       foreign = true;
     },
@@ -322,6 +329,79 @@ it("adds a private-channel participant explicitly and confirms the live roster u
     t.person.pubkey,
   );
   await t.add();
+  expect(t.publish).toHaveBeenCalledOnce();
+});
+it("reads an addition the relay stored for a membership authority as requested", async () => {
+  // NIP-MA: `OK true "pending:..."` stores the request; the roster is unchanged.
+  const t = setup();
+  await t.ready();
+  t.setApply(false);
+  t.setReceipt("pending: waiting for the membership authority");
+  await expect(t.managedAdd()).resolves.toBe("requested");
+  expect(t.publish).toHaveBeenCalledOnce();
+  expect(t.session.memberAdditions.snapshot()).toEqual([
+    expect.objectContaining({
+      pubkey: t.person.pubkey,
+      pending: false,
+      confirmed: false,
+      requested: true,
+    }),
+  ]);
+  expect(t.records()).toEqual([
+    expect.objectContaining({ acknowledged: true }),
+  ]);
+});
+it("publishes a fresh Add after the authority declined a stored one, instead of rereading its reply", async () => {
+  const t = setup();
+  await t.ready();
+  t.setApply(false);
+  t.setReceipt("pending: waiting for the membership authority");
+  await expect(t.managedAdd()).resolves.toBe("requested");
+  // The authority declined: the roster is unchanged, and the person is added
+  // again, which the relay now refuses.
+  t.setFail("Invitation denied");
+  await expect(t.managedAdd()).rejects.toThrow("Invitation denied");
+  expect(t.publish).toHaveBeenCalledTimes(2);
+});
+it.each(["roster read", "local ack"])(
+  "keeps an addition the relay stored for a membership authority as requested when its %s fails",
+  async (failing) => {
+    const t = setup();
+    await t.ready();
+    t.setApply(false);
+    t.setReceipt("pending: waiting for the membership authority");
+    if (failing === "roster read") t.setRosterFailure(true);
+    else t.setAcknowledgementFailure(true);
+    await expect(t.managedAdd()).resolves.toBe("requested");
+    // The answer was recorded once: a retry does not publish it again.
+    expect(t.publish).toHaveBeenCalledOnce();
+  },
+);
+it("confirms a stored addition the roster already shows even when its local ack fails", async () => {
+  const t = setup();
+  await t.ready();
+  // The relay stored it, and the next signed roster already lists the person.
+  t.setReceipt("pending: waiting for the membership authority");
+  t.setAcknowledgementFailure(true);
+  await expect(t.managedAdd()).resolves.toBeUndefined();
+  expect(t.publish).toHaveBeenCalledOnce();
+  expect(t.session.memberAdditions.snapshot()).toEqual([]);
+});
+it("still reports an accepted addition the roster lacks as unconfirmed", async () => {
+  const t = setup();
+  await t.ready();
+  t.setApply(false);
+  await expect(t.managedAdd()).rejects.toThrow(
+    "Addition is not confirmed in the member list yet.",
+  );
+});
+it("reads an agent addition the relay stored for a membership authority as requested", async () => {
+  const t = setup();
+  await t.ready();
+  await t.setAgent();
+  t.setApply(false);
+  t.setReceipt("pending: waiting for the membership authority");
+  await expect(t.profileAdd()).resolves.toEqual([t.person.pubkey]);
   expect(t.publish).toHaveBeenCalledOnce();
 });
 it("uses the bot role for an existing library agent", async () => {
@@ -1364,14 +1444,21 @@ function batchSetup(applyAll = true) {
   let onLockWait = () => {};
   let onJournalRead: () => void | Promise<void> = () => {};
   let rosterReads = 0;
+  let apply = true;
+  /** The relay's OK message for writer publishes. */
+  let receipt: string | undefined;
   let failRosterRead = 0;
   let rosterDown = false;
+  let onSave: () => void = () => {};
   const publish = vi.fn(async (event: RelayEvent) => {
     await onPublish(event);
     const named = event.tags.flatMap(([tag, value]) =>
       tag === "p" && value ? [value] : [],
     );
-    members = [...new Set([...members, ...named.slice(0, applyAll ? 100 : 1)])];
+    if (apply)
+      members = [
+        ...new Set([...members, ...named.slice(0, applyAll ? 100 : 1)]),
+      ];
     clock++;
     published.push(event);
   });
@@ -1391,6 +1478,7 @@ function batchSetup(applyAll = true) {
       },
       publish: async (event) => {
         await publish(event);
+        return receipt ?? "";
       },
     },
     query: async (filters) => {
@@ -1433,6 +1521,7 @@ function batchSetup(applyAll = true) {
       return records;
     },
     save: (next) => {
+      onSave();
       records = structuredClone(next);
     },
   };
@@ -1458,8 +1547,19 @@ function batchSetup(applyAll = true) {
     onPublish(run: typeof onPublish) {
       onPublish = run;
     },
+    /** The relay stores what it is sent for an authority, not applying it. */
+    store(on: boolean) {
+      apply = !on;
+      receipt = on
+        ? "pending: waiting for the membership authority"
+        : undefined;
+    },
     onSign(run: typeof onSign) {
       onSign = run;
+    },
+    /** Runs before each Outbox save, which fails if it throws. */
+    onSave(run: typeof onSave) {
+      onSave = run;
     },
     onLockWait(run: typeof onLockWait) {
       onLockWait = run;
@@ -1548,6 +1648,46 @@ it.each([undefined, "slack"])(
   },
 );
 
+it("stores a new batch beside a refused one, never resending the old row, and a stored one settles it", async () => {
+  const t = batchSetup();
+  await t.ready();
+  const [a = "", b = ""] = people(2);
+  const rows = () =>
+    t.session.outbox
+      ?.snapshot()
+      .filter(
+        (item) =>
+          !item.acknowledged &&
+          item.recovery?.key.startsWith("member-add:batch:"),
+      ) ?? [];
+  const again = () =>
+    addChannelMembersAtOnce(
+      t.session,
+      t.id,
+      [a, b],
+      new Map(),
+      new AbortController().signal,
+      false,
+      // The receipts view, which keeps what is already finished.
+      { snapshot: () => t.records(), subscribe: () => () => {} },
+    );
+  t.onPublish(() => {
+    throw new PublishRejected("Not sent");
+  });
+  await again();
+  const [refused] = rows();
+  expect(refused).toMatchObject({ delivery: "failed" });
+  // Asked again, the relay now stores the request for the authority.
+  t.onPublish(() => {});
+  t.store(true);
+  await again();
+  // A new batch was sent; the refused row was never resent, and the stored
+  // one covers it, so no Not sent row is left to Retry.
+  expect(t.published).toHaveLength(1);
+  expect(t.published[0]?.id).not.toBe(refused?.event.id);
+  expect(rows()).toEqual([]);
+});
+
 it("sends separate signed membership batches for each source", async () => {
   const t = batchSetup();
   await t.ready();
@@ -1627,6 +1767,63 @@ it.each([
     expect(t.records().filter((item) => !item.acknowledged)).toHaveLength(1);
   },
 );
+
+it.each(["roster read", "Outbox save"])(
+  "keeps a migration batch the relay stored as requested when a later %s fails",
+  async (failing) => {
+    const t = batchSetup();
+    await t.ready();
+    t.store(true);
+    t.onPublish(() => {
+      if (failing === "roster read") t.rosterDown(true);
+      else
+        t.onSave(() => {
+          throw new Error("Storage unavailable");
+        });
+    });
+    const results = await Promise.allSettled(
+      people(2).map((key) =>
+        t.session.memberAdditions.add(t.id, key, { migration: "slack" }),
+      ),
+    );
+    expect(results).toEqual(
+      Array.from({ length: 2 }, () => ({
+        status: "fulfilled",
+        value: "requested",
+      })),
+    );
+    expect(t.publish).toHaveBeenCalledOnce();
+    if (failing === "roster read")
+      expect(t.records().filter((item) => !item.acknowledged)).toEqual([]);
+  },
+);
+
+it("fails only the people a stored migration batch did not name when the next batch fails", async () => {
+  const t = batchSetup();
+  await t.ready();
+  t.store(true);
+  t.onPublish(() => {
+    if (t.published.length) throw new PublishRejected("Not sent");
+  });
+  // One batch names at most 100 people.
+  const results = await Promise.allSettled(
+    people(102).map((key) =>
+      t.session.memberAdditions.add(t.id, key, { migration: "slack" }),
+    ),
+  );
+  expect(results).toEqual([
+    ...Array.from({ length: 100 }, () => ({
+      status: "fulfilled",
+      value: "requested",
+    })),
+    ...Array.from({ length: 2 }, () => ({
+      status: "rejected",
+      reason: new Error("Not sent"),
+    })),
+  ]);
+  // The second batch was the last write: nobody fell back to a single addition.
+  expect(t.publish).toHaveBeenCalledTimes(2);
+});
 
 it.each([
   { missing: 1, dismissed: true },
@@ -1833,7 +2030,7 @@ it("stops a migration single retry when the member joins while recovery waits", 
     entered.resolve();
     return releaseAdoption.promise;
   });
-  const work = [holdAdoption];
+  const work: Promise<unknown>[] = [holdAdoption];
   try {
     await entered.promise;
     t.onLockWait(adoptionQueued.resolve);
@@ -2038,7 +2235,7 @@ it("reads the roster again after a write that couldn't be sent", async () => {
   );
   // The roster read before the agent's write omits it, so nothing else is sent.
   expect(send).toHaveBeenCalledOnce();
-  expect(added.size).toBe(0);
+  expect(added.members.size).toBe(0);
 });
 
 it("leaves out an agent whose Delete started", async () => {
@@ -2189,5 +2386,59 @@ it.each([
         ...evidence,
       }),
     ).toBe(expected);
+  },
+);
+
+it.each([
+  { single: "later, same role", at: 201, role: "member", settles: true },
+  { single: "earlier than the batch", at: 100, role: "member", settles: false },
+  { single: "for another role", at: 201, role: "guest", settles: false },
+])(
+  "clears a refused batch only for a stored single made after it with its role: $single",
+  async ({ at, role, settles }) => {
+    const [a = "", b = ""] = ["a".repeat(64), "b".repeat(64)];
+    const item = (
+      id: string,
+      people: string[],
+      created: number,
+      itemRole: string,
+      extra: Record<string, unknown>,
+    ) =>
+      ({
+        event: {
+          id,
+          kind: 9000,
+          created_at: created,
+          tags: [
+            ["h", "channel"],
+            ...people.map((key) => ["p", key]),
+            ["role", itemRole],
+          ],
+        },
+        ...extra,
+      }) as unknown as OutgoingEvent;
+    // A refused batch for both, a failed single for B, and a stored single
+    // for A that the authority may have decided long ago.
+    const batch = item("batch", [a, b], 200, "member", {
+      recovery: { key: "member-add:batch:1", value: "1" },
+      delivery: "failed",
+    });
+    const failedB = item("single-b", [b], 201, "member", {
+      delivery: "failed",
+    });
+    const storedA = item("single-a", [a], at, role, { acknowledged: true });
+    const acknowledge = vi.fn(async () => {});
+    const session = {
+      outbox: { snapshot: () => [batch, failedB], acknowledge },
+      channels: {
+        list: () => ({ channels: [{ id: "channel", members: [] }] }),
+      },
+      additionRequested: (id: string) => id === "single-a",
+    } as unknown as RelaySession;
+    await settleBatchAdditions(session, "channel", {
+      snapshot: () => [batch, failedB, storedA],
+      subscribe: () => () => {},
+    });
+    expect(acknowledge).toHaveBeenCalledTimes(settles ? 1 : 0);
   },
 );

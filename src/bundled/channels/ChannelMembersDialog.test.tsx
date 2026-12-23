@@ -1547,6 +1547,35 @@ it("searches outside the roster, prevents double submission, and moves confirmed
     t.person.pubkey,
   );
 });
+/** The status that tells the user, on screen, that a request names `person`:
+ * not the note only a screen reader gets. */
+async function requestedReceipt(person: string) {
+  const receipt = await screen.findByText(
+    (_, node) =>
+      node?.getAttribute("role") !== "status" &&
+      node?.parentElement?.getAttribute("role") === "status" &&
+      !!node.textContent?.includes(person),
+  );
+  expect(receipt.closest(".sr-only")).toBeNull();
+  return receipt;
+}
+it("says an addition is requested when the membership authority must decide", async () => {
+  const t = await setup();
+  const add = await t.search();
+  // NIP-MA: the relay stores the addition for the authority, not applies it.
+  t.publish.mockImplementationOnce(
+    (async () =>
+      "pending: waiting for the membership authority") as unknown as Parameters<
+      typeof t.publish.mockImplementationOnce
+    >[0],
+  );
+  await t.user.click(add);
+  expect(await requestedReceipt("Morgan")).toBeVisible();
+  expect(t.publish).toHaveBeenCalledOnce();
+  expect(t.session.channels.list().channels[0]?.members).not.toContain(
+    t.person.pubkey,
+  );
+});
 it("sends a relay member search only from two typed characters", async () => {
   const t = await setup();
   const searches = () =>
@@ -2965,6 +2994,65 @@ it("groups a team's refusals with one reason into one alert whose Retry adds the
     .map(([event]) => event.tags.find((tag) => tag[0] === "p")?.[1])
     .sort();
   expect(added).toEqual([t.ada, t.ada, t.cy, t.cy].sort());
+});
+it("shows a team's requested addition beside another member's refusal", async () => {
+  const t = await teamSetup();
+  const base = t.publish.getMockImplementation();
+  if (!base) throw new Error("Missing publish fixture");
+  // NIP-MA: the batch is refused, then Ada's single is stored for the
+  // authority and Cy's is refused.
+  t.publish.mockImplementation((async (event: RelayEvent) => {
+    const people = event.tags.filter((tag) => tag[0] === "p");
+    if (people.length > 1 || people[0]?.[1] === t.cy)
+      throw new PublishRejected("Invitation denied");
+    return "pending: waiting for the membership authority";
+  }) as unknown as typeof base);
+  await t.user.click(screen.getByRole("button", { name: "Add team Crew" }));
+  await screen.findByText(/^Cy: Invitation denied/);
+  expect(await requestedReceipt("Ada")).toBeVisible();
+});
+it("shows a team's addition requested as one batch as requested when its fallback single is refused", async () => {
+  const t = await teamSetup();
+  const base = t.publish.getMockImplementation();
+  if (!base) throw new Error("Missing publish fixture");
+  // NIP-MA: the batch naming both is stored for the authority; the singles
+  // that follow it are refused.
+  t.publish.mockImplementation((async (event: RelayEvent) => {
+    if (event.tags.filter((tag) => tag[0] === "p").length < 2)
+      throw new PublishRejected("Invitation denied");
+    return "pending: waiting for the membership authority";
+  }) as unknown as typeof base);
+  await t.user.click(screen.getByRole("button", { name: "Add team Crew" }));
+  expect(await requestedReceipt("Ada")).toBeVisible();
+  expect(await requestedReceipt("Cy")).toBeVisible();
+  expect(screen.queryByText(/Invitation denied/)).not.toBeInTheDocument();
+  // The batch is the one request for both: no single went out beside it, and
+  // nothing is left in Outbox to retry.
+  expect(t.publish).toHaveBeenCalledOnce();
+  expect(
+    t.session.outbox?.snapshot().filter((item) => !item.acknowledged),
+  ).toEqual([]);
+});
+it("clears a refused team batch from Outbox once both fallback singles are stored for the authority", async () => {
+  const t = await teamSetup();
+  const base = t.publish.getMockImplementation();
+  if (!base) throw new Error("Missing publish fixture");
+  // NIP-MA: the batch is refused; each single that follows is stored.
+  t.publish.mockImplementation((async (event: RelayEvent) => {
+    if (event.tags.filter((tag) => tag[0] === "p").length > 1)
+      throw new PublishRejected("Invitation denied");
+    return "pending: waiting for the membership authority";
+  }) as unknown as typeof base);
+  await t.user.click(screen.getByRole("button", { name: "Add team Crew" }));
+  expect(await requestedReceipt("Ada")).toBeVisible();
+  expect(await requestedReceipt("Cy")).toBeVisible();
+  // The refused batch is covered by its stored singles: no failed batch is
+  // left offering Retry.
+  await vi.waitFor(() =>
+    expect(
+      t.session.outbox?.snapshot().filter((item) => !item.acknowledged),
+    ).toEqual([]),
+  );
 });
 it("keeps only the still-refused member in the alert after a partial retry", async () => {
   const t = await teamSetup();
