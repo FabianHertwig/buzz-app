@@ -541,7 +541,7 @@ import type { createServices } from "@buzz/author";
       join(dir, "document-consumer.ts"),
       `
 import type { ComponentProps } from "react";
-import type { Agents, Context, ConversationFolderFallback, Delivery, HarnessConversation, ImageViewerProps, MarkdownProps, PanelWorkspaceItem, PanelWorkspaceProps, PanelSplit, TurnFolder, TurnFolderErrorCode, TurnResult } from "@buzz/author";
+import type { Agents, Context, ConversationFolderFallback, Delivery, DraftMessage, MentionDraft, HarnessConversation, ImageViewerProps, MarkdownProps, PanelWorkspaceItem, PanelWorkspaceProps, PanelSplit, TurnFolder, TurnFolderErrorCode, TurnResult } from "@buzz/author";
 export const inject = ["react", "agents", "conversation", "host", "panels"];
 export function apply(ctx: Context) {
   const React = ctx.react;
@@ -686,6 +686,15 @@ export function apply(ctx: Context) {
   const missing: PanelWorkspaceItem = { id: "page", label: "Page" };
   const picture: ImageViewerProps = { src: "https://example.test/a.png", name: "A", onClose: () => {} };
   React.createElement(ctx.conversation.ui.ImageViewer, picture);
+  const written: MentionDraft = { text: "Hello", recipients: [] };
+  const delivered: DraftMessage | undefined = ctx.conversation.ui.draftMessage?.(written);
+  // @ts-expect-error Older hosts omit draftMessage; callers must check it first.
+  ctx.conversation.ui.draftMessage(written);
+  const submission: NonNullable<Parameters<typeof ctx.conversation.ui.Composer>[0]["submission"]> = {
+    draftKey: "example", locked: false, disabled: false, sendButton: false,
+    onDraftRestore: (draft: MentionDraft) => void draft, submit: () => {},
+  };
+  void [delivered, submission];
   const supportsActionHeaderRef: true | undefined = ctx.conversation.ui.Message.supportsActionHeaderRef;
   // @ts-expect-error Older hosts omit supportsActionHeaderRef; callers must check === true.
   const alwaysSupportsActionHeaderRef: true = ctx.conversation.ui.Message.supportsActionHeaderRef;

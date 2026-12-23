@@ -195,13 +195,9 @@ import {
 } from "react";
 import { fullSession, type ComposerSession } from "./composer-session";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
-import {
-  draftTokens,
-  messageTokenTags,
-  signMessageTokens,
-} from "./message-tokens";
+import { signMessageTokens } from "./message-tokens";
+import { draftChips, draftReferences } from "./draft-message";
 import { chipLabel } from "./composer-token";
-import { teamMentionTags } from "../relay/team-mentions";
 import type { RelaySession } from "../relay/session";
 import {
   conflictDraftKey,
@@ -221,7 +217,7 @@ import styles from "./Messages.module.css";
 import { messageViewKey } from "./view-key";
 import { isEmojiOnly, usesLargeEmojiPresentation } from "./emoji-size";
 import {
-  draftTeams,
+  hasDraftContent,
   withoutSpans,
   legacyFollowupDraft,
   MAX_DRAFT_GIFS,
@@ -590,6 +586,9 @@ export type MessageComposerProps = {
     unsaved?: ((held: boolean) => void) | undefined;
     /** Hears each edit, whether or not saving it succeeded. */
     onDraftChange?: ((draft: MentionDraft) => void) | undefined;
+    /** Hears the draft a composer opens with, when it has content: a saved,
+     * recovered or initial one. `onDraftChange` doesn't report it. */
+    onDraftRestore?: ((draft: MentionDraft) => void) | undefined;
     /** False when the host's own button submits: Enter still does. */
     sendButton?: false;
     /** Below the composer's own limit when the host's payload is smaller. */
@@ -1226,6 +1225,16 @@ function Composer({
       : { value: saved, applied, automatic: false };
   });
   const [value, updateDraft] = useState(initial.value);
+  // Effects run again when a hidden <Activity> is shown, but `initial` is then
+  // older than the draft, so report it only once.
+  const restoreReported = useRef(false);
+  const reportRestored = useEffectEvent(() => {
+    if (restoreReported.current) return;
+    restoreReported.current = true;
+    if (hasDraftContent(initial.value))
+      submission?.onDraftRestore?.(initial.value);
+  });
+  useEffect(() => reportRestored(), []);
   // The seed applied, or settled by the user's edit, for this draft key and
   // message, and whether content the user put in has closed seeding, each
   // until the composer is shown again.
@@ -4622,10 +4631,7 @@ function Composer({
     let releaseAdded = () => {};
     let handedOff = false;
     try {
-      const tokens = draftTokens(captured);
-      messageTokenTags(tokens);
-      const teams = draftTeams(captured);
-      teamMentionTags(teams);
+      const { tokens, teams } = draftChips(captured);
       if (command && onCommand) {
         const handled = onCommand(command, attempt.signal);
         if (handled !== false) {
@@ -4892,17 +4898,9 @@ function Composer({
           recipients = recipients.filter((key) => !references.includes(key));
         }
       }
-      // A quiet name is a reference, unless the message also tags them: a
-      // key in both lists is addressed (mentions README §8).
-      references = [
-        ...new Set([
-          ...references,
-          ...quietNamed
-            .map((person) => person.pubkey)
-            .filter((key) => !recipients.includes(key)),
-        ]),
-      ];
-      if (references.length > MAX_QUIET) throw new Error(QUIET_LIMIT);
+      // A quiet name is a reference, unless the message also tags them
+      // (mentions README §8).
+      references = draftReferences(captured, recipients, references);
       attempt.signal.throwIfAborted();
       if (sendingFiles().some((item) => item.status === "error")) return;
       if (
