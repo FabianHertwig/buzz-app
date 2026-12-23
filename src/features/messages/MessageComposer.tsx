@@ -4007,9 +4007,14 @@ function Composer({
   });
   // Choosing Reply on a message asks for its tag afresh, though the viewer
   // removed it there before. Cancelling back to the thread's box does not.
+  // A subthread's own box replies to its root, which is no chosen message.
+  const chosenTarget =
+    replyParentId && (!sourceRootId || replyParentId !== threadRootId)
+      ? replyParentId
+      : undefined;
   useEffect(() => {
-    if (replyParentId) seedDeclined.current.delete(replyParentId);
-  }, [replyParentId]);
+    if (chosenTarget) seedDeclined.current.delete(chosenTarget);
+  }, [chosenTarget]);
   // The seed's message or the evidence classifying its agents may arrive
   // after mount (the window or thread page lands; mentioned profiles are
   // ensured on open; the library is idle until a chooser runs), and each send
@@ -4136,7 +4141,11 @@ function Composer({
     // is forgotten, and choosing a target asks for its tag, even in a box
     // typed in and cleared.
     seedSwapped.current = undefined;
-    if (retargeted) seedClosed.current = false;
+    // A tag for another target, as one an undo brought back, is replaced too.
+    if (retargeted) {
+      seedClosed.current = false;
+      seedApplied.current = undefined;
+    }
     // The last target's tag goes at once, though this one's seed, as while the
     // thread is loading, may come later or never. Going back to that target
     // tags again. A pending send keeps its draft, so this waits for it.
@@ -6305,26 +6314,40 @@ function Composer({
                     // A seeded tag the viewer took out is declined: its seed
                     // does not tag again, nor does a later target. Putting it
                     // back, as by undo, accepts the seed again.
+                    // Each is filed under the target its tag was added for,
+                    // which a pending send or an undo may have left behind.
                     if (!swapping.current) {
                       const seeded = (draft: MentionDraft) =>
-                        new Set(
+                        new Map(
                           draft.recipients.flatMap((item) =>
-                            item.seeded ? [item.pubkey] : [],
+                            item.seeded
+                              ? [
+                                  [
+                                    `${item.seededFor ?? replyParentId ?? ""} ${item.pubkey}`,
+                                    item,
+                                  ] as const,
+                                ]
+                              : [],
                           ),
                         );
                       const before = seeded(valueRef.current);
                       const after = seeded(next);
-                      const removed = [...before].filter(
-                        (pubkey) => !after.has(pubkey),
-                      );
-                      if (removed.length) seedSwapped.current = undefined;
-                      const key = replyParentId ?? "";
-                      const declined =
-                        seedDeclined.current.get(key) ?? new Set<string>();
-                      for (const pubkey of removed) declined.add(pubkey);
-                      for (const pubkey of after)
-                        if (!before.has(pubkey)) declined.delete(pubkey);
-                      seedDeclined.current.set(key, declined);
+                      const declined = (item: MentionRecipient) => {
+                        const key = item.seededFor ?? replyParentId ?? "";
+                        const found = seedDeclined.current.get(key);
+                        if (found) return found;
+                        const made = new Set<string>();
+                        seedDeclined.current.set(key, made);
+                        return made;
+                      };
+                      for (const [tag, item] of before)
+                        if (!after.has(tag)) {
+                          declined(item).add(item.pubkey);
+                          seedSwapped.current = undefined;
+                        }
+                      for (const [tag, item] of after)
+                        if (!before.has(tag))
+                          declined(item).delete(item.pubkey);
                     }
                     automaticTag.current = undefined;
                     viewerEdited.current = draftKey;

@@ -10950,8 +10950,9 @@ it("drops the agent Buzz tagged, and keeps the typed text, when the reply moves 
   });
 });
 
-const sentReply = (h: ReturnType<typeof mount>) => {
-  const [, , text, mentions, , parent] = h.messages.reply.mock.calls[0] ?? [];
+const sentReply = (h: ReturnType<typeof mount>, call = 0) => {
+  const [, , text, mentions, , parent] =
+    h.messages.reply.mock.calls.at(call) ?? [];
   return { text: String(text).trim(), mentions, parent };
 };
 it("drops the agent Buzz tagged from a typed draft restored when the thread is reopened on its saved rows", async () => {
@@ -11371,6 +11372,111 @@ it("drops the agent Buzz tagged from a draft put back when its upload fails afte
   await act(async () => upload.reject(new Error("offline")));
   await waitFor(() => expect(h.input().value).toContain("thanks"));
   expect(h.input().value).not.toContain("@Honey");
+});
+
+it.each(["succeeds", "fails"] as const)(
+  "leaves a tag out that the viewer removed while a send for the thread was pending and a reply to someone else's message was chosen (upload %s)",
+  async (outcome) => {
+    const h = mount({ threadRootId: "root", ...onThread });
+    h.setProfiles(honeyAgent);
+    const upload = deferred<ReturnType<typeof uploadDescriptor>>();
+    h.retarget({
+      session: {
+        ...h.session,
+        attachments: { upload: vi.fn(() => upload.promise) },
+      } as unknown as RelaySession,
+    });
+    attachByPaste(h.input());
+    await screen.findByText("notes.txt");
+    await h.user.click(screen.getByRole("button", { name: "Send message" }));
+    h.retarget(onBob);
+    removeHoney();
+    await act(async () =>
+      outcome === "succeeds"
+        ? upload.resolve(uploadDescriptor("notes"))
+        : upload.reject(new Error("offline")),
+    );
+    h.retarget(onThread);
+    await h.user.type(h.input(), "thanks");
+    expect(h.input()).toHaveValue("thanks");
+    // The failed upload's file is back in the draft and would fail again.
+    if (outcome === "fails") return;
+    await h.user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(sentReply(h, -1)).toMatchObject({ text: "thanks", mentions: [] });
+  },
+);
+
+it("tags the thread's agent again once a reply to someone else's message is cancelled, after the viewer undid removing its tag there", async () => {
+  const h = mount({ threadRootId: "root", ...onThread });
+  h.setProfiles(honeyAgent);
+  removeHoney();
+  await h.user.type(h.input(), "hi");
+  h.retarget(onBob);
+  // Undo takes back the typing, then the removal: the thread's tag returns
+  // and, being for another target, is withdrawn while Bob is replied to.
+  act(() => h.input().undo(false));
+  act(() => h.input().undo(false));
+  expect(h.input()).toHaveValue("");
+  h.retarget(onThread);
+  await h.user.type(h.input(), "thanks");
+  expect(await sendDraft(h)).toMatchObject({
+    text: "@Honey thanks",
+    mentions: [first.pubkey],
+  });
+});
+
+const subthread = {
+  threadRootId: "sub",
+  sourceRootId: "root",
+  replyParentId: "sub",
+  threadSeed: { id: "sub", mentions: [first.pubkey] },
+};
+const subthreadOnBea = {
+  replyParentId: "bea",
+  threadSeed: { id: "sub:bea", mentions: [second.pubkey] },
+};
+const subthreadBox = {
+  replyParentId: subthread.replyParentId,
+  threadSeed: subthread.threadSeed,
+};
+
+it("leaves a tag the viewer removed out of a subthread's box once a reply to another agent's message is cancelled", async () => {
+  const h = mount(subthread);
+  h.setProfiles(twoAgents);
+  expect(h.input()).toHaveValue("@Honey ");
+  removeHoney();
+  h.retarget(subthreadOnBea);
+  expect(h.input()).toHaveValue("@Bea ");
+  h.retarget(subthreadBox);
+  await h.user.type(h.input(), "thanks");
+  expect(await sendDraft(h)).toMatchObject({ text: "thanks", mentions: [] });
+});
+
+it("tags a subthread's agent again after the viewer undid removing its tag, once a reply to another agent's message is cancelled", async () => {
+  const h = mount(subthread);
+  h.setProfiles(twoAgents);
+  removeHoney();
+  act(() => h.input().undo(false));
+  h.retarget(subthreadOnBea);
+  h.retarget(subthreadBox);
+  expect(h.input()).toHaveValue("@Honey ");
+  expect(await sendDraft(h)).toMatchObject({ mentions: [first.pubkey] });
+});
+
+it("drops the agent Buzz tagged in a subthread's typed draft when the reply moves to someone else's message, and tags it again on cancel", async () => {
+  const h = mount(subthread);
+  h.setProfiles(twoAgents);
+  await h.user.type(h.input(), "thanks");
+  h.retarget({
+    replyParentId: "bob",
+    threadSeed: { id: "sub:bob", mentions: [] },
+  });
+  expect(h.input()).toHaveValue("thanks");
+  h.retarget(subthreadBox);
+  expect(await sendDraft(h)).toMatchObject({
+    text: "@Honey thanks",
+    mentions: [first.pubkey],
+  });
 });
 
 it("keeps the agent Buzz tagged in a typed draft when the reply moves to another of that agent's messages while a set is on", async () => {
