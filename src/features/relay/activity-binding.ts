@@ -95,6 +95,7 @@ function liveObserver(
                 canParticipate(message.channelId) &&
                 ((!!message.parentId && author(message.parentId) === viewer) ||
                   (!!message.rootId &&
+                    store.supportsFollowSync &&
                     followed(message.channelId, message.rootId))),
             },
       );

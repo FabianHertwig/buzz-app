@@ -2068,13 +2068,18 @@ it("an untagged reply to your message or in a thread you follow asks the relay f
   );
   await vi.advanceTimersByTimeAsync(2_000);
   expect(reads()).toBe(before + 1);
-  // So does the first reply to a message you only follow.
+  // So does the first reply to a message you only follow, on a relay that
+  // knows your follows.
   const quiet = message(h.peer, CHANNEL, "quiet", 26);
   h.receive([quiet]);
   await h.session.unread.follow(CHANNEL, quiet.id, true);
   await vi.advanceTimersByTimeAsync(2_000);
   const followed = reads();
   live(answer(h.peer, quiet, quiet, 27));
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(followed);
+  Object.assign(h.relay.host, { followSync: true });
+  live(answer(h.peer, quiet, quiet, 28));
   await vi.advanceTimersByTimeAsync(2_000);
   expect(reads()).toBe(followed + 1);
 });
