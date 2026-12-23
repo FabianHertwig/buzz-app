@@ -436,7 +436,8 @@ export interface UnreadCapability {
     target: Extract<ReadTarget, { kind: "message" }>,
   ): Promise<ReadMutationResult>;
   /** With `revision`, from saving the mark, or `opened` for one saved before
-   * this window opened, a newer mark is left alone, with no result. */
+   * this window opened, a newer mark, or none left to clear, is left alone,
+   * with no result. */
   clearUnreadLocal(
     target: ReadTarget,
     revision?: number | "opened",
@@ -5180,7 +5181,7 @@ export function createUnread({
       return result;
     },
     undoMessageRead: (target) => capability.markUnreadLocal(target),
-    async clearUnreadLocal(target, revision = Number.POSITIVE_INFINITY) {
+    async clearUnreadLocal(target, revision) {
       const key = targetKey(target);
       const channelValid = channelIntentValid(target.channelId);
       const valid = () => {
@@ -5190,16 +5191,19 @@ export function createUnread({
         return true;
       };
       if (!valid()) throw new Error("Unread target unavailable");
-      let newer = false;
+      let skip = false;
       return serialize(target.channelId, () =>
         reads.clearLocalUnread(key, [key], (current) => {
-          const latest =
-            revision === "opened" ? reads.openedRevision() : revision;
-          newer = (ownValue(current.localUnread, key) ?? 0) > latest;
-          return valid() && !newer;
+          if (revision !== undefined) {
+            const latest =
+              revision === "opened" ? reads.openedRevision() : revision;
+            const marked = ownValue(current.localUnread, key);
+            skip = marked === undefined || marked > latest;
+          }
+          return valid() && !skip;
         }),
       ).catch((error) => {
-        if (!newer) throw error;
+        if (!skip) throw error;
         return undefined;
       });
     },

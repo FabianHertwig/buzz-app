@@ -651,6 +651,8 @@ type MessageMark = {
   /** This window's last save of the message's mark, or `opened` for one a
    * restart left: another window may have saved a newer one. */
   revision?: number | "opened" | undefined;
+  /** Its save has not finished. */
+  saving?: boolean;
 };
 
 /** Messages marked unread. The visit that marked one never reads its scope on
@@ -700,9 +702,11 @@ class MessageMarks {
         : row?.unread
           ? undefined
           : row?.readThrough,
+      saving: true,
     };
     this.marks.set(key, mark);
     return (saved?: ReadMutationResult) => {
+      mark.saving = false;
       if (saved)
         for (const other of this.marks.values())
           if (other.messageId === messageId) other.revision = saved.revision;
@@ -713,12 +717,15 @@ class MessageMarks {
     };
   }
 
-  /** Follows the marks a restart left, from the list saved before it. */
-  restore() {
+  /** Follows the marks a restart left, from the list saved before it; or, for
+   * a `message` whose mark in one place ended, those in its other places. */
+  restore(message?: string, revision: MessageMark["revision"] = "opened") {
     for (const row of this.store.rowsMarkedUnread()) {
       const messageId = row.unreadFrom;
       const scope = activityTarget(rowTarget(row));
-      if (!messageId || this.marks.has(this.key(scope, messageId))) continue;
+      if (!messageId || readOnRelay(row)) continue;
+      if (this.marks.has(this.key(scope, messageId))) continue;
+      if (message && message !== messageId) continue;
       this.marks.set(this.key(scope, messageId), {
         messageId,
         scope,
@@ -726,7 +733,7 @@ class MessageMarks {
         visits: new Set(),
         through: undefined,
         namedAt: row.readAt,
-        revision: "opened",
+        revision,
       });
     }
   }
@@ -744,30 +751,43 @@ class MessageMarks {
   }
 
   /** Whether `visit` must not read `target`: a message was marked unread in
-   * it during the visit and has not been read since. */
+   * it during the visit, saved or still saving, and has not been read since. */
   holds(target: ActivityTarget, visit: object) {
-    return this.unread(target).some(({ visits }) => visits.has(visit));
+    const key = scopeKeyOf(target);
+    return [...this.marks.values()].some(
+      (mark) =>
+        scopeKeyOf(mark.scope) === key &&
+        mark.visits.has(visit) &&
+        (mark.saving || this.saved(mark)),
+    );
   }
 
   /** Whether only `mark` keeps its row unread on the relay: it is still to be
-   * sent to a read row, or the relay took it and names its message. */
+   * sent to a read row, or the relay took it and names its message. A muted
+   * row may hide that it is unread, so it is not taken for read. */
   private rewinds({ scope, messageId, intent }: MessageMark) {
     const row = this.store.confirmedRow(scope);
     if (!row || !intent) return false;
     return row.unreadFrom
       ? row.unreadFrom === messageId && this.store.applied(intent)
-      : !row.unread && this.store.queued(intent);
+      : readOnRelay(row) && this.store.queued(intent);
   }
 
   /** Call before a read of `ids`, and the result once it is saved, with those
-   * read, for what to send: them, and the marks this cleared on replies below
-   * them. `mark_read` leaves a row marked unread, so when the last mark in a
-   * scope is what the row is unread from, the row is read again through where
-   * it was read before the mark. Otherwise it stays unread until its bottom is
-   * reached. */
-  track(ids: readonly string[]): (read: readonly string[]) => ReadIntent[] {
+   * read, for what to send: them and, when the read takes `replies` too, the
+   * marks this cleared on replies below them. `mark_read` leaves a row marked
+   * unread, so when the last mark in a scope is what the row is unread from,
+   * the row is read again through where it was read before the mark. Otherwise
+   * it stays unread until its bottom is reached. */
+  track(
+    ids: readonly string[],
+    replies = false,
+  ): (read: readonly string[]) => ReadIntent[] {
     const before = [...this.marks].filter(
-      ([, mark]) => this.intents.reads(ids, mark.messageId) && this.saved(mark),
+      ([, mark]) =>
+        (replies
+          ? this.intents.reads(ids, mark.messageId)
+          : ids.includes(mark.messageId)) && this.saved(mark),
     );
     return (read) => {
       const cleared = before.flatMap(([key, mark]) =>
@@ -808,6 +828,7 @@ class MessageMarks {
           (row.readAt !== undefined && row.readAt > mark.namedAt));
       if (!readOnRelay(row) && !reached) continue;
       this.marks.delete(key);
+      this.restore(messageId, mark.revision);
       if (
         this.display === "relay" &&
         // Marked in its other place too, it stays marked for that one.
@@ -1111,8 +1132,13 @@ function readMarks(
     steps.flatMap(({ target }) =>
       target.kind === "message" ? [target.messageId] : [],
     );
-  /** Call before saving `steps`, and the result with how many were saved. */
-  const track = (steps: Steps) => {
+  const rowScopes = (steps: Steps) =>
+    steps.flatMap(({ target }) =>
+      target.kind === "message" ? [] : [scopeKeyOf(activityTarget(target))],
+    );
+  /** Call before saving `steps`, and the result with how many were saved.
+   * `action` is every step of the click, when each is saved on its own. */
+  const track = (steps: Steps, action?: Steps) => {
     const read = marks.track(messagesOf(steps));
     return (saved = steps.length) => {
       const done = steps.slice(0, saved);
@@ -1127,10 +1153,10 @@ function readMarks(
               },
             ],
       );
-      const through = new Set(rows.map(({ target }) => scopeKeyOf(target)));
+      const through = new Set(rowScopes(action ?? done));
       send([
         ...rows,
-        // A row read through here needs no reading again.
+        // A row this action reads through needs no reading again.
         ...read(messagesOf(done)).filter(
           ({ type, target }) =>
             type !== "mark_through" || !through.has(scopeKeyOf(target)),
@@ -1154,7 +1180,7 @@ function readMarks(
     prepareReadThrough(steps: Steps) {
       const runs = base.prepareReadThrough(steps);
       return steps.slice(0, runs.length).map((step, at) => async () => {
-        const saved = track([step]);
+        const saved = track([step], steps);
         const result = await (runs[at] as (typeof runs)[number])();
         saved();
         return result;
@@ -1166,7 +1192,7 @@ function readMarks(
       return result;
     },
     async markMessageRead(channelId: string, messageId: string) {
-      const read = marks.track([messageId]);
+      const read = marks.track([messageId], true);
       const result = await base.markMessageRead(channelId, messageId);
       send(read([messageId]));
       return result;
