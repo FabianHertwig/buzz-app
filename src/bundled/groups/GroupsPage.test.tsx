@@ -30,6 +30,8 @@ let refused: (filters: readonly ReadFilter[]) => boolean = () => false;
 // What the relay stores for each write the page publishes.
 let relayed: (event: RelayEvent) => RelayEvent[] = () => [];
 const published: RelayEvent[] = [];
+// The relay's receipt for each write; "pending:" stores it as a request.
+let receipt = "";
 
 beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
@@ -55,6 +57,7 @@ afterEach(() => {
   later.length = 0;
   published.length = 0;
   relayed = () => [];
+  receipt = "";
   refused = () => false;
 });
 
@@ -194,6 +197,7 @@ const writer = {
   publish: async (event: RelayEvent) => {
     published.push(event);
     later.push(...relayed(event));
+    return receipt;
   },
 };
 
@@ -621,6 +625,7 @@ it("says so when turning mentions on gives the group another handle", async () =
         1_700_000_300,
       ),
     );
+    return receipt;
   };
   try {
     setup(design, { mentionableGroups: true });
@@ -1066,4 +1071,61 @@ it("keeps the unconfirmed warning when some adds fail and others are unconfirmed
   expect(result?.missed).toEqual([failed]);
   expect(result?.error).toContain("Couldn't add 1 of 2 people.");
   expect(result?.error).toContain("Some additions are unconfirmed.");
+});
+
+it("says people were requested, not added, when a membership authority took over the open group", async () => {
+  const user = userEvent.setup();
+  setup(design);
+  await user.click(await screen.findByRole("button", { name: /Add people/ }));
+  const dialog = await screen.findByRole("dialog", { name: "Add people" });
+  await user.type(within(dialog).getByRole("combobox"), "Jordan");
+  await user.click(await chooseable("Jordan Park"));
+  receipt = "pending: waiting for the membership authority";
+  await user.click(within(dialog).getByRole("button", { name: "Add" }));
+  expect(await screen.findByText("Addition requested.")).toBeVisible();
+  await vi.waitFor(() => expect(dialog).not.toBeInTheDocument());
+  expect(published).toHaveLength(1);
+});
+
+it("says a role change and a removal were requested when a membership authority decides", async () => {
+  const user = userEvent.setup();
+  setup(design);
+  receipt = "pending: waiting for the membership authority";
+  const options = () =>
+    screen.findByRole("button", { name: "Options for Priya Raman" });
+  await user.click(await options());
+  await user.click(await screen.findByRole("menuitem", { name: "Make admin" }));
+  expect(await screen.findByText("Role change requested.")).toBeVisible();
+  await user.click(await options());
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Remove from group" }),
+  );
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", {
+      name: "Remove",
+    }),
+  );
+  expect(await screen.findByText("Removal requested.")).toBeVisible();
+  expect(screen.getByText("Priya Raman")).toBeVisible();
+});
+
+it("stays on the group when leaving it was only requested", async () => {
+  const user = userEvent.setup();
+  const { navigator } = setup(release);
+  await screen.findByText("Jordan Park");
+  receipt = "pending: waiting for the membership authority";
+  await user.click(screen.getByRole("button", { name: "Group options" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Leave group" }),
+  );
+  await user.click(
+    within(await screen.findByRole("alertdialog")).getByRole("button", {
+      name: "Leave group",
+    }),
+  );
+  expect(
+    await screen.findByText("Leave requested: Release captains"),
+  ).toBeVisible();
+  expect(screen.queryByText("Left Release captains")).toBeNull();
+  expect(navigator.open).not.toHaveBeenCalled();
 });

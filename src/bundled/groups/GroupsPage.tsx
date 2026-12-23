@@ -442,7 +442,8 @@ function usePicked(session: RelaySession) {
 }
 
 /** Adds each person as a plain member, one fresh roster read at a time.
- * Tries everyone; returns who wasn't added and why, if anyone. */
+ * Tries everyone; returns who wasn't added and why, if anyone, and whether
+ * any addition waits for the group's membership authority (NIP-MA). */
 export async function addPeople(
   session: RelaySession,
   group: string,
@@ -451,6 +452,7 @@ export async function addPeople(
   const missed: string[] = [];
   let failure: string | undefined;
   let unconfirmed = false;
+  let requested = false;
   for (const pubkey of keys) {
     const result: MemberResult = await administerMember(
       session.memberAdministration,
@@ -462,16 +464,21 @@ export async function addPeople(
       missed.push(pubkey);
       failure ??= result.error;
     } else if (result.status === "uncertain") unconfirmed = true;
+    else if (result.status === "requested") requested = true;
   }
-  if (!missed.length && !unconfirmed) return;
+  if (!missed.length && !unconfirmed) return { missed, requested };
   const notice = unconfirmed
     ? "Some additions are unconfirmed. Check the member list before trying again."
     : "";
   const error = missed.length
     ? `${keys.length === 1 ? "Couldn't add that person." : `Couldn't add ${missed.length} of ${keys.length} people.`}${failure ? ` ${failure}` : ""}${notice ? ` ${notice}` : ""}`
     : notice;
-  return { missed, error };
+  return { missed, error, requested };
 }
+
+/** Said when additions were stored for the authority to decide: nobody
+ * joined yet. */
+const additionRequested = "Addition requested.";
 
 function NewGroupDialog({
   session,
@@ -507,12 +514,13 @@ function NewGroupDialog({
         visibility: "open",
         group: true,
       });
-      const failed = await addPeople(
+      const outcome = await addPeople(
         session,
         id,
         picked.map((person) => person.pubkey),
       );
-      if (failed) notify(failed.error, "error");
+      if (outcome.error) notify(outcome.error, "error");
+      if (outcome.requested) notify(additionRequested, "success");
       onCreated(id);
     } catch (reason) {
       setError(message(reason, "The group couldn't be created."));
@@ -759,6 +767,13 @@ function GroupDetail({
       notify(result.error ?? "That change didn't go through.", "error");
     else if (result.status === "uncertain")
       notify("That change is unconfirmed. Check the member list.", "info");
+    // Another owner handed the group to a membership authority (NIP-MA) while
+    // this page was open: the change waits for its decision.
+    else if (result.status === "requested")
+      notify(
+        role === "remove" ? "Removal requested." : "Role change requested.",
+        "success",
+      );
   };
   const title = name ?? (missing ? "Group" : "");
   const shown = state.status === "ready" || members.length > 0;
@@ -1081,7 +1096,12 @@ function GroupDetail({
           onClose={() => setConfirming(undefined)}
           onConfirm={async () => {
             try {
-              await session.channelLifecycle.run("leave", id);
+              const outcome = await session.channelLifecycle.run("leave", id);
+              if (outcome === "requested") {
+                // Still a member until the membership authority decides.
+                notify(`Leave requested: ${title}`, "success");
+                return;
+              }
               notify(`Left ${title}`, "success");
               onBack();
             } catch (error) {
@@ -1530,6 +1550,7 @@ function AddPeopleDialog({
   members?: readonly string[];
   onClose(): void;
 }) {
+  const notify = useToastNotification();
   const { picked, setPicked, labels } = usePicked(session);
   const [typed, setTyped] = useState(false);
   const [pending, setPending] = useState(false);
@@ -1538,18 +1559,19 @@ function AddPeopleDialog({
     if (pending || !picked.length || typed) return;
     setPending(true);
     setError("");
-    const failed = await addPeople(
+    const outcome = await addPeople(
       session,
       group,
       picked.map((person) => person.pubkey),
     );
-    if (failed) {
+    if (outcome.requested) notify(additionRequested, "success");
+    if (outcome.error) {
       // Keep only who still needs adding, so trying again retries them.
       // With none missed, the rest went out unconfirmed: keep none.
       setPicked((current) =>
-        current.filter((person) => failed.missed.includes(person.pubkey)),
+        current.filter((person) => outcome.missed.includes(person.pubkey)),
       );
-      setError(failed.error);
+      setError(outcome.error);
       setPending(false);
     } else onClose();
   };
