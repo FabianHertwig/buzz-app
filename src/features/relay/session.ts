@@ -2505,14 +2505,20 @@ export function createRelaySession(
         projection: unread.messageProjection,
         ...(quietAgents && {
           quietAgents: {
-            suppress({ channelId, rootId, preview }) {
-              // A retained quiet message stays quiet after list removal.
-              // While a named preview loads, rely on local unread evidence.
-              if (preview && unread.agentQuiet(preview.id) === "quiet")
-                return true;
+            suppress({ kind, channelId, rootId, preview }) {
+              const classification = preview && unread.agentQuiet(preview.id);
+              if (classification) return classification === "quiet";
+              // A scheduled post can replace the preview without reading the
+              // row. A missing Solo preview can be a broadcast from any thread.
+              const named =
+                kind === "solo"
+                  ? quietAgents.names(channelId)
+                  : !!quietAgents.match(channelId, rootId);
               return (
-                !!quietAgents.match(channelId, rootId ?? preview?.id) &&
-                (!preview || !unread.event(preview.id))
+                named &&
+                (!preview ||
+                  preview.pubkey === transport?.viewer ||
+                  !unread.event(preview.id))
               );
             },
             onChange(listener) {

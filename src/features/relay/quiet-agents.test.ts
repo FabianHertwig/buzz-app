@@ -1,5 +1,6 @@
 import { afterEach, assert, expect, it, onTestFinished, vi } from "vitest";
 import type { Contribution } from "../../plugins/contributions";
+import type { LiveCallbacks } from "./live";
 import { createRelaySession } from "./session";
 import {
   newReadJournal,
@@ -119,7 +120,7 @@ function setup(
     mine = keypair();
   const lists = contributions();
   let journal: ReadJournal | undefined = newReadJournal();
-  let receive: (events: readonly RelayEvent[]) => void = () => {};
+  let receive: LiveCallbacks["receive"] = () => {};
   const owner = createRelaySession(
     {
       viewer: viewer.pubkey,
@@ -182,7 +183,7 @@ function setup(
   );
   owners.push(owner);
   onTestFinished(() => lists.registry.dispose());
-  const emit = (events: readonly RelayEvent[]) => receive(events);
+  const emit: LiveCallbacks["receive"] = (...args) => receive(...args);
   for (const id of ["room", "elsewhere"])
     emit([
       roster(relay, id, [viewer.pubkey]),
@@ -594,7 +595,10 @@ it("a quiet post cannot bring back a read thread or Solo chat in Activity", asyn
   const reply = message(h.person, "room", "answer", 11, tags);
   const chat = message(h.person, "solo", "result", 12);
   const quiet = message(h.agent, "room", "status", 13, tags);
-  const update = message(h.agent, "solo", "status", 14);
+  const update = message(h.agent, "solo", "status", 14, [
+    ["e", chat.id, "", "reply"],
+    ["broadcast", "1"],
+  ]);
   rows.push(
     threadRow(root.id, "room", { preview: quiet.id }),
     conversationRow("solo", { kind: "solo", preview: update.id }),
@@ -629,7 +633,8 @@ it("a quiet post cannot bring back a read thread or Solo chat in Activity", asyn
   expect(seen.at(-1)).toBe(2);
   list.set([
     { channelId: "room", rootId: root.id },
-    { channelId: "solo", rootId: update.id },
+    // Until the broadcast loads, its preview ID cannot identify the thread.
+    { channelId: "solo", rootId: chat.id },
   ]);
   expect(seen.at(-1)).toBe(0);
   seen.length = 0;
@@ -645,9 +650,23 @@ it("a quiet post cannot bring back a read thread or Solo chat in Activity", asyn
   expect(unread()).toEqual([]);
   list.remove();
   expect(unread()).toEqual([]);
-  h.lists.add("mentions", [{ channelId: "room" }], "count");
+  h.lists.add(
+    "mentions",
+    [{ channelId: "room" }, { channelId: "solo" }],
+    "count",
+  );
+  // A scheduled post replaces the quiet preview without reading the row.
+  const scheduled = message(h.viewer, "solo", "scheduled", 15);
+  h.emit([scheduled], { phase: "live", channelId: "solo" });
+  expect(
+    h.session.relayActivity?.snapshot().rows.get("solo:solo"),
+  ).toMatchObject({
+    preview: { id: scheduled.id },
+    unread: true,
+  });
+  expect(unread().map((item) => item.preview)).toEqual([]);
   h.emit([
-    message(h.agent, "room", "please review", 15, [
+    message(h.agent, "room", "please review", 16, [
       ...tags,
       ["p", h.viewer.pubkey],
     ]),
