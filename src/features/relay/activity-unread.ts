@@ -933,8 +933,9 @@ function readMarks(
       });
     },
     async markTimelineRead(channelId: string, messageIds: readonly string[]) {
+      const sent = intents.timeline(channelId, messageIds);
       const result = await base.markTimelineRead(channelId, messageIds);
-      send(intents.timeline(channelId, messageIds));
+      send(sent);
       return result;
     },
     async markMessageRead(channelId: string, messageId: string) {

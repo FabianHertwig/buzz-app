@@ -1205,6 +1205,36 @@ test("markTimelineRead always sends the relay row's preview, even behind 4 fast-
   ).toContain(honestLatest.id);
 });
 
+test("markTimelineRead leaves a message that becomes a listed thread's root during the save unread", async () => {
+  const shown = message(peer, CHANNEL, "shown", 1796742800);
+  const arriving = message(peer, CHANNEL, "arriving", 1796742805);
+  const h = await setup(
+    [shown, arriving],
+    [conversationRow(CHANNEL, { unread: true, preview: arriving.id })],
+  );
+  await h.loaded();
+  const before = h.base.inbox();
+  const save = h.base.markTimelineRead;
+  h.base.markTimelineRead = async (channelId, messageIds) => {
+    const item = {
+      ...inboxItem(CHANNEL, arriving.id),
+      messageIds: [arriving.id],
+    };
+    h.base.inbox = () => ({ ...before, items: [...before.items, item] });
+    return save(channelId, messageIds);
+  };
+  await h.unread.markTimelineRead(CHANNEL, [shown.id]);
+  expect(h.sent).toEqual([
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: shown.id,
+      },
+    ],
+  ]);
+});
+
 test("Mark all as read on a cold list returns at once, then sends the relay marks once the list loads", async () => {
   const h = await setup();
   expect(h.store.relayStatus).toBe("empty");
