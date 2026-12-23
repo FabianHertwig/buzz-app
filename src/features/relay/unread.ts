@@ -5182,19 +5182,16 @@ export function createUnread({
     async clearUnreadLocal(target, revision = Number.POSITIVE_INFINITY) {
       const key = targetKey(target);
       const channelValid = channelIntentValid(target.channelId);
-      const valid = () => {
-        if (!channelValid()) return false;
+      const valid = (saved = reads.localUnread(key)) => {
+        if (!channelValid() || (saved ?? 0) > revision) return false;
         // A message's own mark can go before the message has loaded.
         if (target.kind === "thread") requireMessage(target, target.rootId);
         return true;
       };
       if (!valid()) throw new Error("Unread target unavailable");
       return serialize(target.channelId, () =>
-        reads.clearLocalUnread(
-          key,
-          [key],
-          (current) =>
-            valid() && (ownValue(current.localUnread, key) ?? 0) <= revision,
+        reads.clearLocalUnread(key, [key], (current) =>
+          valid(ownValue(current.localUnread, key) ?? 0),
         ),
       );
     },

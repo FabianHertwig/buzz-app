@@ -716,6 +716,13 @@ export class ActivityStore {
     return this.appliedMarks.has(intent);
   }
 
+  /** Whether `intent` is still waiting for the relay's answer. */
+  queued(intent: ReadIntent) {
+    return [...this.heldInFlight, ...this.held].some(
+      (entry) => entry.intent === intent,
+    );
+  }
+
   /** Whether a list read started after the relay applied `intent` has landed;
    * for one from before a restart, any list read. */
   readSince(intent: ReadIntent | undefined) {
@@ -2008,7 +2015,8 @@ export class ActivityStore {
     if (!previous) return false;
     // Whether an unmuted row is unread is for the relay to say.
     const row = this.list.rowFor(intent);
-    if (row && previous.muted && !row.muted) readHere.add(row);
+    if (row && !row.muted && (previous.muted || readHere.has(previous)))
+      readHere.add(row);
     if (previous.muted !== (intent.state === "muted")) {
       applied.rewound = true;
       this.rewoundMarker ??= { marker: applied.marker };
