@@ -480,6 +480,7 @@ class ActivityList {
       ? row.unread && (!message.sentHere || !!row.unreadFrom)
       : row.unread || !row.muted;
     const next = { ...row, at, preview: { id, pubkey, createdAt }, unread };
+    if (!unread && (row.unread || readHere.has(row))) readHere.add(next);
     this.put(next, true);
     return next;
   }
@@ -488,6 +489,10 @@ class ActivityList {
     return [...this.rows.values()].map(activityRowWire);
   }
 }
+
+/** Rows a message you sent here reads at once. The relay has not said so, and
+ * still has a row that was marked unread as unread. */
+const readHere = new WeakSet<ActivityRow>();
 
 /** When a failed read may run again: exponential backoff with jitter, or
  * the relay's `Retry-After` when that is longer. */
@@ -609,7 +614,9 @@ export class ActivityStore {
    * a slower POST's echoed rows from overwriting a newer `since` read. */
   private readonly rowReadSeq = new Map<string, number>();
   // Only the reading handle retains the marks whose outcomes it needs.
-  private readonly appliedMarks = new WeakSet<ReadIntent>();
+  private readonly appliedMarks = new WeakMap<ReadIntent, number>();
+  /** The `readSeq` of the latest list read applied. */
+  private landedRead = 0;
 
   private ownSignals: readonly string[] = [];
   private sendingFollows: Promise<unknown> = Promise.resolve();
@@ -709,9 +716,16 @@ export class ActivityStore {
     return this.appliedMarks.has(intent);
   }
 
-  /** The row as last confirmed, without the marks still waiting. */
+  /** Whether a list read started after the relay applied `intent` has landed. */
+  readSince(intent: ReadIntent) {
+    return this.landedRead > (this.appliedMarks.get(intent) ?? Infinity);
+  }
+
+  /** The row as the relay last had it, without the marks still waiting;
+   * undefined while only a message sent here has read it. */
   confirmedRow(target: ActivityTarget) {
-    return this.list.rowFor({ type: "mark_unread", target });
+    const row = this.list.rowFor({ type: "mark_unread", target });
+    return row && !readHere.has(row) ? row : undefined;
   }
 
   /** The confirmed rows marked unread from a message. */
@@ -1163,7 +1177,9 @@ export class ActivityStore {
     };
     if (!preview) return merged;
     const { id, pubkey, createdAt, at } = preview;
-    return { ...merged, preview: { id, pubkey, createdAt }, at };
+    const next = { ...merged, preview: { id, pubkey, createdAt }, at };
+    if (pageRow.unread && !next.unread) readHere.add(next);
+    return next;
   }
 
   /** Applies a `since` page beneath any fixed-size per-row live updates
@@ -1331,6 +1347,7 @@ export class ActivityStore {
       this.firstReadyKind ??= page ? "since" : "fill";
       this.list = list;
       this.covering = readSeq;
+      this.landedRead = readSeq;
       for (const [channelId, applied] of this.appliedStates)
         if (readSeq > applied.readSeq) this.appliedStates.delete(channelId);
         else this.restate(applied);
@@ -1745,7 +1762,7 @@ export class ActivityStore {
               entry.intent.type === "mark_through" ||
               entry.intent.type === "mark_unread"
             )
-              this.appliedMarks.add(entry.intent);
+              this.appliedMarks.set(entry.intent, this.readSeq);
             const row = this.list.rowFor(entry.intent);
             const newerRead =
               row !== undefined &&
