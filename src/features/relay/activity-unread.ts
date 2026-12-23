@@ -992,7 +992,14 @@ function rowMarks(
           ),
           captured,
         );
-      const result = await base.markAllChannelsRead(channelIds);
+      // A conversation the relay shows unread may have no message loaded
+      // here, and other clients read its NIP-RS position.
+      const result = await base.markAllChannelsRead(
+        channelIds,
+        warm && display === "relay"
+          ? new Set(warm.all.map(({ target }) => target.channelId))
+          : undefined,
+      );
       if (warm) sendUntouched(warm);
       else
         void (async () => {

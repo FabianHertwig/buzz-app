@@ -144,6 +144,8 @@ function setup(
     follows,
     receive,
     snapshot,
+    /** The read positions saved for NIP-RS. */
+    frontiers: () => journal?.state.frontiers ?? {},
     establish: (...args: Parameters<LiveCallbacks["established"]>) =>
       established(...args),
     state: (snapshot: Parameters<LiveCallbacks["state"]>[0]) => state(snapshot),
@@ -156,6 +158,28 @@ it("a cold start shows the saved relay row before any read", () => {
   // evidence at all.
   expect(rowUnread(h.snapshot(), false, false)).toBe(true);
   expect(h.session.relayActivity?.snapshot().totals?.channel).toBe(1);
+});
+
+it("Mark all as read saves the read position of a conversation only the relay lists as unread", async () => {
+  const h = setup();
+  h.relay.read({
+    rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+    totals: totals({ channel: 1 }),
+    marker: "100.6",
+  });
+  await h.session.unread.ensure();
+  await vi.waitFor(() =>
+    expect(
+      h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)
+        ?.preview?.id,
+    ).toBe(hex("b")),
+  );
+  // None of its messages is loaded here, as when a repair's sample missed them.
+  expect(h.session.unread.messages?.(CHANNEL).items).toBeNull();
+  h.relay.write(applied(1));
+  await h.session.unread.markAllChannelsRead();
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
+  expect(h.frontiers()[CHANNEL]).toBeGreaterThan(0);
 });
 
 it("the relay's mutes decide once read this session, and not before carryover or in shadow mode", async () => {

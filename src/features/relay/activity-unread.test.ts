@@ -369,14 +369,37 @@ test("mark all read sends one mark per unread row", async () => {
   ]);
 });
 
+test("mark all read in shadow mode leaves the local sweep to local evidence", async () => {
+  const h = await setup();
+  const shadow = createActivityUnread({
+    base: h.base,
+    store: h.store,
+    viewer: me.pubkey,
+    event: (id) => h.event.get(id),
+    display: "local",
+  });
+  await h.loaded();
+  await shadow.markAllChannelsRead();
+  // The relay's rows are not shown, so they add nothing to the local sweep.
+  expect(h.base.markAllChannelsRead).toHaveBeenCalledWith(undefined, undefined);
+  expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
+    { channelId: DM },
+    { channelId: CHANNEL, rootId: ROOT_B },
+  ]);
+});
+
 test("mark all read in one workspace leaves the other workspaces unread and unwritten", async () => {
   const h = await setup();
   await h.loaded();
   const workspace = new Set([CHANNEL]);
   await h.unread.markAllChannelsRead(workspace);
   // The DM is unread on the relay but outside the workspace: no mark, and
-  // the local sweep is told to leave it.
-  expect(h.base.markAllChannelsRead).toHaveBeenCalledWith(workspace);
+  // the local sweep is told to leave it and to cover the unread thread's
+  // channel.
+  expect(h.base.markAllChannelsRead).toHaveBeenCalledWith(
+    workspace,
+    new Set([CHANNEL]),
+  );
   expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
     { channelId: CHANNEL, rootId: ROOT_B },
   ]);

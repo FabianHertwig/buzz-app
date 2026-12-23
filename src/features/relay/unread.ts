@@ -404,13 +404,16 @@ export interface UnreadCapability {
     rootId: string,
   ): () => Promise<ReadMutationResult>;
   /** `markChannelRead` serialised over every accessible listed channel, or only
-   * those in `channelIds`, that still shows unread evidence or a local mark.
-   * Channels with nothing to clear are skipped, so an already-read community
-   * costs no writes. One failing channel does not stop the rest; the first
-   * failure is rethrown after the sweep. Results omit per-channel Undo handles
-   * because later saves expire earlier ones. */
+   * those in `channelIds`, that still shows unread evidence or a local mark, or
+   * is in `unreadElsewhere`: channels the relay's list shows unread, whose
+   * messages may not be loaded here. Channels with nothing to clear are
+   * skipped, so an already-read community costs no writes. One failing channel
+   * does not stop the rest; the first failure is rethrown after the sweep.
+   * Results omit per-channel Undo handles because later saves expire earlier
+   * ones. */
   markAllChannelsRead(
     channelIds?: ReadonlySet<string>,
+    unreadElsewhere?: ReadonlySet<string>,
   ): Promise<readonly ReadMutationResult[]>;
   markUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
   clearUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
@@ -5017,7 +5020,7 @@ export function createUnread({
           return result;
         });
     },
-    async markAllChannelsRead(channelIds) {
+    async markAllChannelsRead(channelIds, unreadElsewhere) {
       if (closed) throw new Error("Read target unavailable");
       // Decide the sweep from the list at invocation; channels granted later wait
       // for the next explicit action, like arrivals after a per-channel cut.
@@ -5033,6 +5036,7 @@ export function createUnread({
           // The sidebar can be quiet while unopened replies still have receipts.
           // Explicit Mark all must consume retained unread intent, not styling.
           return (
+            unreadElsewhere?.has(channel.id) ||
             current.manual !== "none" ||
             (byChannel.get(channel.id) ?? []).some(
               (entry) =>
