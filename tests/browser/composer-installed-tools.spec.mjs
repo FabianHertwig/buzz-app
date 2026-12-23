@@ -41,8 +41,13 @@ test("a narrow composer folds an installed plugin's buttons, and brings one back
   await expect(button("Stamp")).toBeVisible();
   await expect(more).toHaveCount(0);
 
-  // Narrow, each leaves; the tool that draws nothing gets no row.
+  // Even without a popup, focus follows a button that folds away.
+  await button("Stamp").focus();
+  await expect(button("Stamp")).toBeFocused();
   await width(130);
+  await expect(more).toBeFocused();
+
+  // Each tool leaves. The tool that draws nothing gets no row.
   await more.click();
   await expect(menu.getByRole("menuitem")).toHaveText([
     "Locked tool",
@@ -260,7 +265,17 @@ test("a plugin dialog returns focus to the available button", async ({
     await width(700);
     await preview.click();
     await expect(dialog.getByRole("textbox")).toBeFocused();
-    await width(130);
+    // Resize in the same frame as Escape, so focus can return just
+    // before the browser makes the button inert.
+    await form.evaluate((el) => {
+      document.addEventListener(
+        "keydown",
+        () => {
+          el.style.width = "130px";
+        },
+        { capture: true, once: true },
+      );
+    });
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
     await expect(more).toBeFocused();

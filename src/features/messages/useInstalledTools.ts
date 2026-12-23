@@ -124,7 +124,11 @@ export type InstalledButton = Readonly<{
   name: string;
   disabled: boolean;
 }>;
-type Press = Readonly<{ id: string; action: InstalledButton }>;
+type Press = Readonly<{
+  id: string;
+  action: InstalledButton;
+  button: HTMLElement;
+}>;
 type Installed = Readonly<{
   out: readonly string[];
   rows: ReadonlyMap<string, readonly InstalledButton[]>;
@@ -178,7 +182,6 @@ export function useInstalledTools(
     | {
         pick: Press;
         slot: Element;
-        button: HTMLElement;
         /** Only a press from More tools needs to lend focus. */
         before?: HTMLElement[];
       }
@@ -202,7 +205,12 @@ export function useInstalledTools(
     (folded: boolean, pick: Press | undefined) => {
       if (pick) {
         const { id, action } = pick;
-        const button = live.current.get(id)?.[action.index];
+        // A button can update its label (for example a task count). Only
+        // a replacement needs to match the original position and name.
+        const current = live.current.get(id);
+        const button = current?.includes(pick.button)
+          ? pick.button
+          : current?.[action.index];
         const slot = button?.closest(slotSelector);
         if (
           button &&
@@ -211,7 +219,7 @@ export function useInstalledTools(
           shown(slot) &&
           enabled(button) &&
           drawn(button, slot) &&
-          buttonName(button, slot) === action.name
+          (button === pick.button || buttonName(button, slot) === action.name)
         )
           return button;
       }
@@ -251,7 +259,7 @@ export function useInstalledTools(
     awaited.current = undefined;
     if (!pending?.before) return;
     const { pick, slot, before } = pending;
-    let button = pending.button;
+    let button = pick.button;
     // A toggle may replace its button (Record → Stop). Follow that action,
     // never a neighbouring button that merely moved into its place.
     if (!slot.contains(button)) {
@@ -429,7 +437,7 @@ export function useInstalledTools(
       if (!slot || !id) return;
       const index = live.current.get(id)?.indexOf(button) ?? -1;
       const action = latest.current.rows.get(id)?.[index];
-      if (action) awaited.current = { pick: { id, action }, slot, button };
+      if (action) awaited.current = { pick: { id, action, button }, slot };
     };
     const look = () => check();
     // Only plugin descendants can change a tool's visibility. The host's
@@ -558,7 +566,7 @@ export function useInstalledTools(
           buttonName(button, slot) !== action.name
         )
           return;
-        awaited.current = { pick: { id, action }, slot, button, before };
+        awaited.current = { pick: { id, action, button }, slot, before };
         button.click();
       } finally {
         // React renders what the press opened in a microtask before this one.

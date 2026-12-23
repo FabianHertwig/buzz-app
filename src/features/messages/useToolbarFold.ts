@@ -492,10 +492,17 @@ export function useToolbarFold(
     const frame = requestAnimationFrame(() => {
       current.hadFocus = false;
       const active = document.activeElement;
-      if (!active || active === document.body) refocusLatest.current(hidden);
+      // Chromium can still report the button a dialog just focused for
+      // one frame after this toolbar folded it away and made it inert.
+      if (
+        !active ||
+        active === document.body ||
+        row.current?.contains(active.closest("[data-fold-parked]"))
+      )
+        refocusLatest.current(hidden);
     });
     return () => cancelAnimationFrame(frame);
-  }, [hidden]);
+  }, [hidden, row]);
   useLayoutEffect(() => {
     const element = row.current;
     if (!element) return;

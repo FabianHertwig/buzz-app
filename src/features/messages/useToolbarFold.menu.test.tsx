@@ -227,7 +227,7 @@ it("recovers focus across two passes without taking over a modal dialog", async 
 
 // Keep the installed tool mounted when folded, as the composer does.
 // The plugin can finish loading, change its button or move focus itself.
-async function preview({ late = false, move = false } = {}) {
+async function preview({ late = false, move = false, direct = false } = {}) {
   let loaded = () => {};
   function Preview({ change }: { change?: string }) {
     const [open, setOpen] = useState(false);
@@ -236,13 +236,14 @@ async function preview({ late = false, move = false } = {}) {
         <button
           type="button"
           data-width={30}
+          key={change === "replace" ? "replacement" : "original"}
           disabled={change === "disable"}
           onClick={() => {
             if (late) loaded = () => setOpen(true);
             else setOpen(true);
           }}
         >
-          {change === "rename" ? "Edit" : "Preview"}
+          {change === "rename" || change === "replace" ? "Edit" : "Preview"}
         </button>
         <pluginUi.Dialog
           title="Preview draft"
@@ -266,8 +267,13 @@ async function preview({ late = false, move = false } = {}) {
   const { rerender } = render(<Toolbar tool={<Preview />} />);
   const draft = screen.getByRole("textbox");
   const more = screen.getByRole("button", { name: "More" });
-  more.focus();
-  fireEvent.click(await screen.findByRole("menuitem", { name: "Preview" }));
+  if (direct) {
+    resizeTo(240);
+    fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
+  } else {
+    more.focus();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Preview" }));
+  }
   if (late) {
     await act(async () => {});
     draft.focus();
@@ -284,7 +290,19 @@ async function preview({ late = false, move = false } = {}) {
   };
 }
 
-it.each(["disable", "rename"])(
+it.each([true, false])(
+  "returns to the same button after a rename (direct: %s)",
+  async (direct) => {
+    const dialog = await preview({ direct });
+    if (!direct) resizeTo(240);
+    dialog.change("rename");
+    fireEvent.click(dialog.done);
+    const renamed = await screen.findByRole("button", { name: "Edit" });
+    await waitFor(() => expect(document.activeElement).toBe(renamed));
+  },
+);
+
+it.each(["disable", "replace"])(
   "falls back to the draft when the plugin changes the opener (%s)",
   async (change) => {
     const dialog = await preview();
