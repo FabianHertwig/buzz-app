@@ -48,6 +48,8 @@ export type RelayActivityBinding = Readonly<{
   sentHere(id: string): boolean;
   /** Who wrote a message, when this session holds it. */
   author(id: string): string | undefined;
+  /** Whether you are in a channel: the relay lists no threads of others. */
+  canParticipate(channelId: string): boolean;
   /** Confirmed mute preferences for the mute sync: continues reporting
    * confirmed changes even if a later preferences refresh fails (whereas
    * `source.muted` waits for `status === "ready"`). */
@@ -71,6 +73,7 @@ function liveObserver(
   viewer: string,
   sentHere: (id: string) => boolean,
   author: (id: string) => string | undefined,
+  canParticipate: (channelId: string) => boolean,
 ) {
   const seen = new Set<string>();
   return (events: readonly RelayEvent[]) => {
@@ -86,7 +89,9 @@ function liveObserver(
           : {
               ...message,
               answersYou:
-                !!message.parentId && author(message.parentId) === viewer,
+                !!message.parentId &&
+                author(message.parentId) === viewer &&
+                canParticipate(message.channelId),
             },
       );
     }
@@ -203,6 +208,7 @@ export function bindRelayActivity({
   follows,
   sentHere,
   author,
+  canParticipate,
   followerMuted,
   subscribeRoster,
   subscribeMuted,
@@ -345,7 +351,7 @@ export function bindRelayActivity({
   catchUp();
   return {
     /** New live events only, never replay or history. */
-    live: liveObserver(store, source.viewer, sentHere, author),
+    live: liveObserver(store, source.viewer, sentHere, author, canParticipate),
     /** `set_state` for a mute the preferences already show, with its outcome. */
     mute: (channelId: string, muted: boolean) =>
       mutes.request(channelId, muted ? "muted" : "default"),

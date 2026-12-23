@@ -403,6 +403,12 @@ test.each(["markAllChannelsRead", "markChannelRead"] as const)(
         read_through: unknown,
       },
       threadRow(ROOT_B, CHANNEL, { unread: false }),
+      // Muted, with every message deleted since it was read.
+      {
+        ...threadRow(hex("4"), CHANNEL, { unread: false }),
+        state: "muted",
+        preview: null,
+      },
       // Muted, and already read through its newest reply.
       {
         ...threadRow(hex("3"), CHANNEL, { unread: false, preview: hex("b") }),

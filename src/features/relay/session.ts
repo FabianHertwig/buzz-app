@@ -5951,6 +5951,7 @@ export function createRelaySession(
       follows: threadFollows,
       sentHere: (id) => localEvidence().has(id),
       author: (id) => findEvidence(id)?.pubkey,
+      canParticipate: (id) => channels.canParticipate(id),
       followerMuted: followerMutedPreference,
       source: {
         viewer: transport?.viewer ?? "",
