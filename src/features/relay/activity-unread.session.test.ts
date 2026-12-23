@@ -2380,36 +2380,47 @@ function hiddenDmSession(initialHidden: readonly string[]) {
   let previewAt = 1796742805;
   let visibilityAt = 100;
   let relayKey!: ReturnType<typeof keypair>;
+  let nextReadGate: Promise<void> | undefined;
   const reads: string[] = [];
+  const writes: unknown[] = [];
   const savedDm = {
     v: 2,
     marker: "100.5",
     rows: [
+      conversationRow(CHANNEL, { unread: true, preview: hex("c") }),
       conversationRow(DM_UUID, { kind: "dm", unread: true, preview: hex("a") }),
     ],
-    totals: totals({ dm: initialHidden.includes(DM_UUID) ? 0 : 1 }),
+    totals: totals({ channel: 1, dm: initialHidden.includes(DM_UUID) ? 0 : 1 }),
   };
   const h = setup(memoryStorage(savedDm, CARRIED_FLAGS), "1", peer, viewer, {
     activityApi: {
-      async request(path) {
+      async request(path, body) {
+        if (body !== undefined) {
+          writes.push(body);
+          return new Response(
+            JSON.stringify({ outcomes: ["applied"], rows: [] }),
+          );
+        }
         reads.push(path);
-        return new Response(
-          JSON.stringify({
-            rows: [
-              conversationRow(DM_UUID, {
-                kind: "dm",
-                unread: true,
-                preview,
-                author: previewAuthor,
-                createdAt: previewAt,
-              }),
-            ],
-            removed: [],
-            totals: totals({ dm: hidden.includes(DM_UUID) ? 0 : 1 }),
-            next: null,
-            marker: hidden.includes(DM_UUID) ? "100.6" : "100.5",
-          }),
-        );
+        const snapshot = {
+          rows: [
+            conversationRow(DM_UUID, {
+              kind: "dm",
+              unread: true,
+              preview,
+              author: previewAuthor,
+              createdAt: previewAt,
+            }),
+          ],
+          removed: [],
+          totals: totals({ dm: hidden.includes(DM_UUID) ? 0 : 1 }),
+          next: null,
+          marker: hidden.includes(DM_UUID) ? "100.6" : "100.5",
+        };
+        const gate = nextReadGate;
+        nextReadGate = undefined;
+        if (gate) await gate;
+        return new Response(JSON.stringify(snapshot));
       },
     },
     query: async (filters) => {
@@ -2437,6 +2448,7 @@ function hiddenDmSession(initialHidden: readonly string[]) {
   return {
     ...h,
     reads,
+    writes,
     setHidden(next: readonly string[]) {
       hidden = next;
     },
@@ -2444,6 +2456,13 @@ function hiddenDmSession(initialHidden: readonly string[]) {
       preview = id;
       previewAuthor = author;
       previewAt = at;
+    },
+    holdNextRead() {
+      let release!: () => void;
+      nextReadGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return release;
     },
   };
 }
@@ -2514,4 +2533,116 @@ it("a new message resurfacing a hidden unread DM triggers a since read that rest
     unread: true,
     preview: { id: incoming.id },
   });
+});
+
+it("folds hidden-DM visibility changes during interruption and reconnect wait into the jittered catch-up", async () => {
+  vi.useFakeTimers();
+  const win = new EventTarget();
+  vi.stubGlobal("window", win);
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  onTestFinished(() => {
+    random.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
+  const h = hiddenDmSession([DM_UUID]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+
+  // Drop connection, then confirm a DM resurfaced before reconnect arms its timer.
+  h.state({ status: "retrying", routes: [] });
+  const readsBefore = h.reads.length;
+  h.setHidden([]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBefore);
+
+  // Reconnect waits out the random 5 s delay and runs one single catch-up read.
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.reads).toHaveLength(readsBefore);
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(h.reads).toHaveLength(readsBefore + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+
+  // On a later reconnect, an earlier in-flight focus read that started before
+  // visibility confirmed must not hide the visibility change when the wait ends.
+  await vi.advanceTimersByTimeAsync(15_000);
+  h.state({ status: "retrying", routes: [] });
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(0);
+  const readsAtReconnect = h.reads.length;
+
+  const releaseFocusRead = h.holdNextRead();
+  win.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsAtReconnect + 1);
+
+  // Visibility confirms while that focus read is still in flight with old totals.
+  h.setHidden([DM_UUID]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  releaseFocusRead();
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.reads).toHaveLength(readsAtReconnect + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+
+  // The reconnect timer still runs a fresh read because the cutoff advanced.
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(h.reads).toHaveLength(readsAtReconnect + 2);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+});
+
+it("visibility change consumes an eligible post-write sync timer while keeping the own-message settle window", async () => {
+  vi.useFakeTimers();
+  const h = hiddenDmSession([]);
+  await h.session.unread.ensure();
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+
+  // Marking a channel read succeeds and arms the 1 s post-write sync timer.
+  h.receive([message(h.peer, CHANNEL, "hi", 20)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  await h.session.unread.markChannelRead(CHANNEL);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.writes).toHaveLength(1);
+  const readsAfterWrite = h.reads.length;
+
+  // Visibility confirms before the post-write timer fires: one read, not two.
+  await vi.advanceTimersByTimeAsync(200);
+  h.setHidden([DM_UUID]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsAfterWrite + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.reads).toHaveLength(readsAfterWrite + 1);
+
+  // An own message from elsewhere on an unread channel arms a settle check;
+  // visibility still reads immediately without cancelling that settle window.
+  h.receive([message(h.peer, CHANNEL, "unread again", 25)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  h.receive([message(h.viewer, CHANNEL, "from phone", 30)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  await vi.advanceTimersByTimeAsync(200);
+  const readsBeforeUnhide = h.reads.length;
+  h.setHidden([]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBeforeUnhide + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.reads).toHaveLength(readsBeforeUnhide + 2);
 });
