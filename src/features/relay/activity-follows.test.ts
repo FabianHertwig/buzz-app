@@ -473,7 +473,7 @@ it("a join reads again after a refusal for good", async () => {
 });
 
 /** A bound store whose relay has no follows. */
-function boundRelay(readStateSignal = false) {
+function boundRelay(readStateSignal = false, postWriteSyncDebounceMs = 0) {
   const relay = scriptedRelay({ followSync: true, readStateSignal });
   const server = { listDown: false, listTakes: 0, writeTakes: 0, wait: 0 };
   const after = (ms: number) =>
@@ -494,7 +494,12 @@ function boundRelay(readStateSignal = false) {
       ? new Response("{}", { status: 503 })
       : new Response(JSON.stringify(firstPage([])));
   };
-  const store = createTestStore({ host: relay.host, storage: memoryStorage() });
+  const store = createTestStore({
+    host: relay.host,
+    storage: memoryStorage(),
+    postWriteSyncDebounceMs,
+    random: () => 0.5,
+  });
   const channels: { id: string; dm: boolean; pending?: true }[] = [];
   const known = { confirmed: false };
   const own = new Map<string, FollowEntry>();
@@ -992,7 +997,7 @@ it("reconnect clears network and 5xx backoff for reads and writes after the spre
 });
 
 it("leaving a channel triggers a since read that drops its row, threads, and unread and mention totals", async () => {
-  const h = boundRelay();
+  const h = boundRelay(false, 1_000);
   let removed = false;
   h.relay.host.request = async (path, body) => {
     h.relay.sent.push({ path, body });
@@ -1046,7 +1051,7 @@ it("leaving a channel triggers a since read that drops its row, threads, and unr
     );
   };
 
-  h.channels.push({ id: CHANNEL, dm: false });
+  h.channels.push({ id: CHANNEL, dm: false }, { id: DM, dm: true });
   h.known.confirmed = true;
   h.roster();
   await h.settle();
@@ -1061,10 +1066,21 @@ it("leaving a channel triggers a since read that drops its row, threads, and unr
   });
   const followReadsBefore = h.reads().length;
 
+  const activityReads = () =>
+    h.relay.reads().filter(({ path }) => path.startsWith("/me/activity"));
+  const before = activityReads().length;
   removed = true;
-  h.channels.splice(0, 1);
+  h.channels.pop();
   h.roster();
-  await h.settle();
+  h.channels.pop();
+  h.roster();
+
+  // Both removals share the debounce and half the two-second spread.
+  await vi.advanceTimersByTimeAsync(1_999);
+  expect(activityReads()).toHaveLength(before);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(activityReads()).toHaveLength(before + 1);
+  expect(activityReads().at(-1)?.path).toContain("since=100.5");
 
   expect(h.store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(false);
   expect(h.store.snapshot().rows.has(`thread:${ROOT}`)).toBe(false);

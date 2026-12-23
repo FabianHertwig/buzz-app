@@ -2184,6 +2184,11 @@ export class ActivityStore {
     }
   }
 
+  /** An archive removes the channel for all live subscribers at once. */
+  observeChannelRemoval() {
+    if (!this.closed) this.scheduleCheck(DELETION_CHECK_JITTER_MS);
+  }
+
   /** Reconciles listed rows when a live deletion removes a message a row
    * previews. Does not guess the previous preview locally: only the relay
    * knows the fallback preview and whether the row stays unread. */

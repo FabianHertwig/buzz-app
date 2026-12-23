@@ -329,7 +329,7 @@ export function bindRelayActivity({
       followRelay.joined(new Set(joins.map((channel) => channel.id)));
       catchUp();
     },
-    sync,
+    () => store.observeChannelRemoval(),
   );
   const stops = [
     store.subscribe(() => {
