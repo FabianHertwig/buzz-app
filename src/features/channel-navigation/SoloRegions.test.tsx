@@ -3147,6 +3147,69 @@ it("adds region entries to the existing workspace and channel heading menus", as
   );
 });
 
+it("keeps a chat's own actions out of its open menu when it stops being read-only", async () => {
+  const h = fixture();
+  const owned = "0b6c5f3e-7d2a-4e1b-9c8d-1f2e3a4b5c6d";
+  const roster = (readOnly: boolean) =>
+    h.roster(
+      h.session.channels.list().channels.map(({ readOnly: _, ...channel }) =>
+        channel.id === "owned" || channel.id === owned
+          ? {
+              ...channel,
+              id: owned,
+              members: [h.session.viewer],
+              owners: [h.session.viewer],
+              viewerRole: "owner",
+              ...(readOnly && { readOnly }),
+            }
+          : channel,
+      ),
+    );
+  roster(true);
+  h.session.channelLifecycle = {
+    ...h.session.channelLifecycle,
+    available: true,
+  };
+  await h.register({
+    component: ({ ui }) => (
+      <Row
+        ui={ui}
+        channelId={owned}
+        menuActions={[
+          {
+            id: "remind",
+            label: "remind",
+            icon: <FlagIcon />,
+            onSelect: () => {},
+          },
+        ]}
+      />
+    ),
+  });
+  mount(h, undefined, (children) => (
+    <ChannelNavigationProvider relay={h.relay}>
+      {children}
+    </ChannelNavigationProvider>
+  ));
+  const user = userEvent.setup();
+  const actions = screen.getByRole("button", { name: "Actions for Owned" });
+  await user.click(actions);
+  await screen.findByRole("menuitem", { name: "remind" });
+  const labels = () =>
+    screen.getAllByRole("menuitem").map((item) => item.textContent);
+  const opened = labels();
+  expect(opened).not.toContain("Archive chat");
+  act(() => roster(false));
+  expect(labels()).toEqual(opened);
+
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await user.click(actions);
+  expect(
+    await screen.findByRole("menuitem", { name: "Archive chat" }),
+  ).toBeVisible();
+});
+
 it("keeps withdrawn plugin actions in place, unavailable, until their menu opens again", async () => {
   const h = fixture();
   const viewer = h.session.viewer;

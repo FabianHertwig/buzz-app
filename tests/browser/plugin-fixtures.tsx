@@ -622,10 +622,13 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             title: "Reading list",
             resizable: true,
             component: ({ Row }) =>
-              Array.from({ length: 20 }, (_, index) => (
+              Array.from(
+                { length: 20 },
+                (_, index) => `Article ${index + 1}`,
+              ).map((label) => (
                 <Row
-                  key={index}
-                  label={`Article ${index + 1}`}
+                  key={label}
+                  label={label}
                   destination={{ version: 1, kind: "home" }}
                 />
               )),

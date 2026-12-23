@@ -1360,6 +1360,145 @@ it("discards a pending observer decode after disconnect and reconnect", async ()
   }
 });
 
+it("decodes observer frames in parallel while delivering them in arrival order", async () => {
+  const sockets: Socket[] = [];
+  class Socket {
+    readyState = 1;
+    onopen?: (event: Event) => unknown;
+    onmessage?: (event: { data: string }) => Promise<void>;
+    onclose?: () => void;
+    sent: unknown[][] = [];
+    constructor() {
+      sockets.push(this);
+    }
+    send(raw: string) {
+      this.sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.readyState = 3;
+      this.onclose?.();
+    }
+    async receive(value: unknown) {
+      await this.onmessage?.({ data: JSON.stringify(value) });
+    }
+  }
+  vi.stubGlobal("WebSocket", Socket);
+  const first = deferred<unknown>();
+  const second = deferred<unknown>();
+  let rejectThird!: (reason?: unknown) => void;
+  const third = {
+    promise: new Promise<unknown>((_resolve, reject) => {
+      rejectThird = reject;
+    }),
+  };
+  const fourth = deferred<unknown>();
+  const dispatch = vi.mocked(invoke);
+  const original = dispatch.getMockImplementation();
+  const pending = [first, second, third, fourth];
+  let started = 0;
+  dispatch.mockImplementation(async (command, args) => {
+    if (command === "relay_agent_observer") {
+      const next = pending[started++];
+      if (next) return next.promise;
+    }
+    return original?.(command, args);
+  });
+  const transport = await connectNativeTransport(community);
+  const observer = vi.fn();
+  const traffic = transport.subscribe?.({
+    receive: vi.fn(),
+    state: vi.fn(),
+    established: vi.fn(),
+    denied: vi.fn(),
+    observer,
+  });
+  assert.exists(traffic);
+  try {
+    traffic.observe?.(1);
+    await vi.waitFor(() => expect(sockets).toHaveLength(1));
+    const socket = sockets[0];
+    assert.exists(socket);
+    socket.onopen?.(new Event("open"));
+    await socket.receive(["AUTH", "nonce"]);
+    const proof = socket.sent.find(
+      ([kind]) => kind === "AUTH",
+    )?.[1] as VerifiedEvent;
+    await socket.receive(["OK", proof.id, true]);
+    const route = socket.sent.find(
+      ([kind, , filter]) =>
+        kind === "REQ" &&
+        (filter as { kinds?: number[] }).kinds?.includes(24200),
+    );
+    assert.exists(route);
+    await socket.receive(["EOSE", route[1]]);
+    const now = Math.floor(Date.now() / 1000);
+    const frameA = signed(keypair(), {
+      kind: 24200,
+      created_at: now,
+      tags: [["p", viewer.pubkey]],
+      content: "cipher-a",
+    });
+    const frameB = signed(keypair(), {
+      kind: 24200,
+      created_at: now,
+      tags: [["p", viewer.pubkey]],
+      content: "cipher-b",
+    });
+    const frameC = signed(keypair(), {
+      kind: 24200,
+      created_at: now,
+      tags: [["p", viewer.pubkey]],
+      content: "cipher-c",
+    });
+    const frameD = signed(keypair(), {
+      kind: 24200,
+      created_at: now,
+      tags: [["p", viewer.pubkey]],
+      content: "cipher-d",
+    });
+    await socket.receive(["EVENT", route[1], frameA]);
+    await socket.receive(["EVENT", route[1], frameB]);
+    await socket.receive(["EVENT", route[1], frameC]);
+    await socket.receive(["EVENT", route[1], frameD]);
+    expect(started).toBe(4);
+    second.resolve({
+      id: frameB.id,
+      agent: frameB.pubkey,
+      createdAt: frameB.created_at,
+      plaintext: '{"seq":2}',
+    });
+    fourth.resolve({
+      id: frameD.id,
+      agent: frameD.pubkey,
+      createdAt: frameD.created_at,
+      plaintext: '{"seq":4}',
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(observer).not.toHaveBeenCalled();
+    first.resolve({
+      id: frameA.id,
+      agent: frameA.pubkey,
+      createdAt: frameA.created_at,
+      plaintext: '{"seq":1}',
+    });
+    await vi.waitFor(() => expect(observer).toHaveBeenCalledTimes(2));
+    expect(observer.mock.calls.map(([frame]) => frame.id)).toEqual([
+      frameA.id,
+      frameB.id,
+    ]);
+    rejectThird(new Error("invalid envelope"));
+    await vi.waitFor(() => expect(observer).toHaveBeenCalledTimes(3));
+    expect(observer.mock.calls.map(([frame]) => frame.id)).toEqual([
+      frameA.id,
+      frameB.id,
+      frameD.id,
+    ]);
+  } finally {
+    traffic.dispose();
+  }
+});
+
 it("sorts host memory projections with the same locale collation as the broker", async () => {
   const transport = await connectNativeTransport(community);
   const agent = keypair();

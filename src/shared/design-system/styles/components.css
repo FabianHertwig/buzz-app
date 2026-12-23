@@ -3529,6 +3529,18 @@
     flex: 0 0 auto;
     color: var(--text-subtle);
   }
+  /* A value on a submenu row sits beside its arrow, so values line up. */
+  .buzz-menu-trailing + .buzz-menu-submenu-arrow {
+    margin-inline-start: 0;
+  }
+  /* A current choice gives way first, then the label. */
+  .buzz-menu-trailing[data-value] {
+    flex: 0 1000 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .buzz-menu-group-label {
     padding: var(--space-2) var(--space-3) var(--space-1);
     color: var(--text-subtle);

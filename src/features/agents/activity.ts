@@ -11,9 +11,10 @@ import type { LiveSnapshot } from "../relay/live";
 import { freshTurnTriggers, turnTriggerIds } from "./turn-triggers";
 import {
   ACTIVITY_HISTORY_AGE_MS,
-  observerFrame,
+  parseObserverFrame,
   terminalOutcome,
   type ObserverFrame,
+  type ParsedObserverFrame,
 } from "./observer";
 import { controlResult, type ControlResult } from "./agent-control";
 import { freezeArray, publishStable } from "../../shared/freeze-array.ts";
@@ -232,6 +233,7 @@ export function createAgentActivity(
     : "unavailable";
   let records: RawRecord[] = [],
     recordIds = new Set<string>(),
+    recordBytes = new Map<string, number>(),
     bytes = 0,
     trimmed = 0,
     evidenceFloor = 0;
@@ -398,12 +400,18 @@ export function createAgentActivity(
     if (fresh.length !== records.length) {
       trimmed += records.length - fresh.length;
       records = fresh;
-      recordIds = new Set(records.map((record) => record.id));
-      bytes = records.reduce(
-        (total, record) =>
-          total + new TextEncoder().encode(record.plaintext).length,
-        0,
-      );
+      const nextIds = new Set<string>();
+      const nextBytes = new Map<string, number>();
+      let total = 0;
+      for (const record of records) {
+        const size = recordBytes.get(record.id) ?? 0;
+        nextIds.add(record.id);
+        nextBytes.set(record.id, size);
+        total += size;
+      }
+      recordIds = nextIds;
+      recordBytes = nextBytes;
+      bytes = total;
     }
     const first = records[0];
     if (first) nextExpiry = first.receivedAt + ACTIVITY_HISTORY_AGE_MS;
@@ -545,6 +553,7 @@ export function createAgentActivity(
   function reset() {
     records = [];
     recordIds = new Set();
+    recordBytes = new Map();
     bytes = 0;
     trimmed = 0;
     evidenceFloor = 0;
@@ -681,17 +690,17 @@ export function createAgentActivity(
   }
   function channelsAllowed(
     raw: unknown,
+    items: readonly unknown[],
     allowed: (channel: string) => boolean,
   ) {
-    const envelope = object(raw);
-    const children =
-      envelope?.kind === "batch" ? object(envelope.payload)?.events : undefined;
-    return ![raw, ...(Array.isArray(children) ? children : [])].some(
-      (value) => {
-        const channel = object(value)?.channelId;
-        return text(channel) && !allowed(channel);
-      },
-    );
+    const rootChannel = object(raw)?.channelId;
+    if (text(rootChannel) && !allowed(rootChannel)) return false;
+    for (const item of items) {
+      if (item === raw) continue;
+      const channel = object(item)?.channelId;
+      if (text(channel) && !allowed(channel)) return false;
+    }
+    return true;
   }
   function channelIdsOf(raw: unknown, items: readonly unknown[]) {
     return [
@@ -710,15 +719,12 @@ export function createAgentActivity(
       if (result) for (const listener of controlListeners) listener(result);
     }
   }
-  function admit(input: ObserverFrame, receivedAt: number, stale: boolean) {
-    let frame: ObserverFrame, raw: unknown;
-    try {
-      frame = observerFrame(input);
-      raw = JSON.parse(frame.plaintext);
-    } catch {
-      return;
-    }
-
+  function admit(
+    parsed: ParsedObserverFrame,
+    receivedAt: number,
+    stale: boolean,
+  ) {
+    const { frame, payload: raw, byteLength } = parsed;
     const envelope = object(raw);
     // Management requests belong only to live owner review, never the activity
     // display.
@@ -727,7 +733,7 @@ export function createAgentActivity(
       envelope?.kind === "batch" ? object(envelope.payload)?.events : undefined;
     const items = Array.isArray(children) ? children : [raw];
     // A denied child cannot leak through an otherwise visible raw batch.
-    if (!channelsAllowed(raw, canAccess)) return;
+    if (!channelsAllowed(raw, items, canAccess)) return;
     if (stale) {
       // Dated before the route started: only an answer to a stop is read.
       answer(frame.agent, items);
@@ -755,14 +761,16 @@ export function createAgentActivity(
     if (last && last.receivedAt > receivedAt)
       records.sort((a, b) => a.receivedAt - b.receivedAt);
     recordIds.add(record.id);
-    bytes += new TextEncoder().encode(frame.plaintext).length;
+    recordBytes.set(record.id, byteLength);
+    bytes += byteLength;
     while (
       records.length > ACTIVITY_RECORD_LIMIT ||
       bytes > ACTIVITY_BYTE_LIMIT
     ) {
       const first = records.shift();
       if (first) {
-        bytes -= new TextEncoder().encode(first.plaintext).length;
+        bytes -= recordBytes.get(first.id) ?? 0;
+        recordBytes.delete(first.id);
         recordIds.delete(first.id);
       }
       trimmed++;
@@ -897,28 +905,13 @@ export function createAgentActivity(
     receive(input: ObserverFrame, current: number, stale = false) {
       if (closed || !available || leases === 0 || current !== generation)
         return;
-      let frame: ObserverFrame, raw: unknown;
+      let parsed: ParsedObserverFrame;
       try {
-        frame = observerFrame(input);
-        raw = JSON.parse(frame.plaintext);
+        parsed = parseObserverFrame(input);
       } catch {
         return;
       }
-      const envelope = object(raw);
-      const children =
-        envelope?.kind === "batch"
-          ? object(envelope.payload)?.events
-          : undefined;
-      const items = Array.isArray(children) ? children : [raw];
-      // A denied child cannot leak through an otherwise visible raw batch.
-      if (
-        [raw, ...items].some((value) => {
-          const item = object(value);
-          return text(item?.channelId) && !canAccess(item.channelId);
-        })
-      )
-        return;
-      if (leases > 0) admit(frame, Date.now(), stale);
+      admit(parsed, Date.now(), stale);
     },
     /** Trigger messages may arrive after telemetry. Resolve at content admission,
      * not on the freshness timer, without retaining or fetching more messages. */

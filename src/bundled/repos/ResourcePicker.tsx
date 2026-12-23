@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ComponentType,
+} from "react";
 import {
   PopoverRoot,
   PopoverTrigger,
@@ -9,7 +15,10 @@ import { SearchField } from "../../shared/design-system/ui/SearchField";
 import { Button } from "../../shared/design-system/ui/Button";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { GitPullRequestIcon } from "../../shared/design-system/icons/index";
-import type { ComposerToolProps } from "../../features/conversation/contracts";
+import type {
+  ComposerMenuRowProps,
+  ComposerToolProps,
+} from "../../features/conversation/contracts";
 import { matchName } from "../../features/search/match";
 import { MatchedLabel } from "../../features/search/MatchedLabel";
 import { useSearchHighlight } from "../../features/search/use-search-highlight";
@@ -41,14 +50,94 @@ type Home =
   | { status: "error" }
   | RepositoryHome;
 
-/** Mounted per destination; the session retains the channel→repository mapping.
- * The composer owns the inserted link; this tool only proposes a verified one. */
+/** One read of a channel's repositories, answered or not. */
+type HomeRead = {
+  controller: AbortController;
+  /** The sign-in it was sent with; a later one asks again. */
+  reauthorized: number | undefined;
+  result: Promise<RepositoryHome>;
+  answer?: RepositoryHome | { status: "error"; error: unknown };
+};
+
+// Folding swaps the toolbar's copy of the tool for the menu's in one commit.
+// The copy that leaves puts its read here and the one that arrives takes it,
+// so a move never asks the relay again. A read nobody takes in that commit is
+// dropped, so a later visit asks afresh, even after a failure.
+const moving = new WeakMap<object, Map<string, HomeRead[]>>();
+
+function leaveRead(session: object, place: string, read: HomeRead) {
+  const places = moving.get(session) ?? new Map<string, HomeRead[]>();
+  moving.set(session, places);
+  const reads = places.get(place) ?? [];
+  places.set(place, reads);
+  reads.push(read);
+  queueMicrotask(() => {
+    const index = reads.indexOf(read);
+    if (index >= 0) {
+      reads.splice(index, 1);
+      read.controller.abort();
+    }
+    if (!reads.length) places.delete(place);
+  });
+}
+
+function startRead(
+  session: ComposerToolProps["session"],
+  channelId: string,
+): HomeRead {
+  const controller = new AbortController();
+  const read: HomeRead = {
+    controller,
+    reauthorized: session.recovery?.snapshot().reauthorized,
+    result: session.repositories.home(channelId, controller.signal),
+  };
+  read.result.then(
+    (answer) => {
+      read.answer = answer;
+    },
+    (error) => {
+      read.answer = { status: "error", error };
+    },
+  );
+  return read;
+}
+
+function takeRead(session: ComposerToolProps["session"], place: string) {
+  const read = moving.get(session)?.get(place)?.shift();
+  if (!read || read.reauthorized === session.recovery?.snapshot().reauthorized)
+    return read;
+  read.controller.abort();
+}
+
+/** In a folded composer's menu: the row that stands in for the button, and
+ * the menu's button the picker opens from and returns focus to. */
+type MenuPlacement = Readonly<{
+  Row: ComponentType<ComposerMenuRowProps>;
+  anchor(): HTMLElement | null;
+  hold(): () => void;
+}>;
+
+/** Mounted per destination, and again as it moves between the toolbar and the
+ * menu; the session retains the channel→repository mapping.
+ * The composer owns the inserted link; this tool only proposes a verified one.
+ * With `menu`, it draws a menu row instead of its button. */
 export function ResourcePicker({
   session,
   channelId,
+  threadRootId,
   disabled,
   insertResource,
-}: ComposerToolProps) {
+  focus,
+  menu,
+}: Pick<
+  ComposerToolProps,
+  | "session"
+  | "channelId"
+  | "threadRootId"
+  | "disabled"
+  | "insertResource"
+  | "focus"
+> & { menu?: MenuPlacement | undefined }) {
   const [attempt, setAttempt] = useState(0);
   const [home, setHome] = useState<Home>(() => ({
     status: "loading",
@@ -65,6 +154,8 @@ export function ResourcePicker({
   const trigger = useRef<HTMLButtonElement>(null);
   const controls = useRef<HTMLFieldSetElement>(null);
   const searchInput = useRef<HTMLElement>(null);
+  // From the menu, the picker opens from the menu's button.
+  const origin = useRef<HTMLElement | null>(null);
   const pending = home.status === "loading";
   const visibleHome = home.status === "loading" ? home.cached : home;
   const repositories = home.status === "home" ? home.repositories : undefined;
@@ -75,26 +166,40 @@ export function ResourcePicker({
   const itemsRefused = useReauthorizedRetry(session.recovery, () =>
     setOpening((n) => n + 1),
   );
-  useEffect(() => {
-    const controller = new AbortController();
+  const folded = !!menu;
+  const place = `${channelId} ${threadRootId ?? ""}`;
+  useLayoutEffect(() => {
+    let live = true;
     const failed = homeRefused.begin();
-    setHome({
-      status: "loading",
-      cached:
-        attempt === 0 ? session.repositories.peekHome(channelId) : undefined,
-    });
-    session.repositories.home(channelId, controller.signal).then(
-      (result) => {
-        if (!controller.signal.aborted) setHome(result);
-      },
-      (error) => {
-        if (controller.signal.aborted) return;
-        setHome({ status: "error" });
-        failed(error);
-      },
-    );
-    return () => controller.abort();
-  }, [session, channelId, attempt, homeRefused]);
+    const moved =
+      attempt === 0 ? takeRead(session, `${place} ${!folded}`) : undefined;
+    const read = moved ?? startRead(session, channelId);
+    const fail = (error: unknown) => {
+      setHome({ status: "error" });
+      failed(error);
+    };
+    if (!read.answer)
+      setHome({
+        status: "loading",
+        cached:
+          attempt === 0 ? session.repositories.peekHome(channelId) : undefined,
+      });
+    else if (read.answer.status === "error") fail(read.answer.error);
+    else setHome(read.answer);
+    if (!read.answer)
+      read.result.then(
+        (result) => {
+          if (live) setHome(result);
+        },
+        (error) => {
+          if (live) fail(error);
+        },
+      );
+    return () => {
+      live = false;
+      leaveRead(session, `${place} ${folded}`, read);
+    };
+  }, [session, channelId, place, folded, attempt, homeRefused]);
   // biome-ignore lint/correctness/useExhaustiveDependencies: each opening and retry rereads.
   useEffect(() => {
     if (!open || !repositories) return;
@@ -160,6 +265,13 @@ export function ResourcePicker({
     return () => controller.abort();
   }, [session, repositories, open, opening]);
   useEffect(() => () => validation.current?.abort(), []);
+  // Opened from the menu, the toolbar keeps its fold so that button stays.
+  const hold = menu?.hold;
+  // A retry closes the picker until it loads, so it keeps the fold too.
+  const holding = open && !disabled && visibleHome?.status !== "none";
+  useLayoutEffect(() => {
+    if (hold && holding) return hold();
+  }, [hold, holding]);
   // A hidden choice must not insert after the composer is re-enabled.
   useEffect(() => {
     if (!disabled) return;
@@ -242,6 +354,155 @@ export function ResourcePicker({
     );
   };
   const label = "Add issue or pull request";
+  const Row = menu?.Row;
+  const popup = (
+    <PopoverPopup
+      side="top"
+      sideOffset={4}
+      // Lined up with the composer, as the other pickers are.
+      anchor={() =>
+        menu
+          ? (origin.current?.closest("form") ?? origin.current)
+          : (controls.current?.closest("form") ?? trigger.current)
+      }
+      padding="none"
+      initialFocus={repositories ? searchInput : undefined}
+      style={{
+        width: 380,
+        height: "min(360px, var(--available-height))",
+        overflow: "hidden",
+        display: "flex",
+      }}
+      aria-label={label}
+      finalFocus={
+        menu
+          ? () => {
+              // After a pick, back to the draft; otherwise to the menu's button.
+              if (accepted.current) {
+                focus();
+                return false;
+              }
+              return origin.current?.isConnected ? origin.current : false;
+            }
+          : !accepted.current
+      }
+    >
+      <div className={styles.content}>
+        {!repositories ? (
+          <>
+            <p role="status">Could not load this channel’s repositories.</p>
+            <Button type="button" onClick={() => setAttempt((n) => n + 1)}>
+              Retry repositories
+            </Button>
+          </>
+        ) : (
+          <>
+            <SearchField
+              variant="capsule"
+              inputRef={searchInput}
+              label="Search issues and pull requests"
+              value={search}
+              onValueChange={setSearch}
+              disabled={disabled}
+              aria-controls={highlight.listId}
+              {...highlight.fieldProps}
+              onKeyDown={(event) => {
+                // A composition key belongs to the input method.
+                if (
+                  event.nativeEvent.isComposing ||
+                  event.nativeEvent.keyCode === 229
+                )
+                  return;
+                if (event.key === "Enter") event.preventDefault();
+                // Shift+Enter and Shift+arrows stay text keys, as before.
+                const handled = !event.shiftKey && highlight.keyDown(event);
+                // Keep these keys from the composer behind the popup.
+                if (handled || event.key === "Enter") event.stopPropagation();
+              }}
+            />
+            {items.status === "loading" && (
+              <p role="status">Loading issues and pull requests…</p>
+            )}
+            {items.status === "error" && (
+              <>
+                <p role="alert">Could not load issues and pull requests.</p>
+                <Button type="button" onClick={() => setOpening((n) => n + 1)}>
+                  Retry
+                </Button>
+              </>
+            )}
+            {items.status === "ready" && items.truncated && (
+              <p role="status">
+                Showing the latest items only. Some issues or pull requests may
+                be missing.
+              </p>
+            )}
+            {checking && !checking.failed && (
+              <p role="status" className="sr-only">
+                Checking the chosen item…
+              </p>
+            )}
+            {(checking?.failed ?? rejected) && (
+              <p role="alert">{checking?.failed ?? rejected}</p>
+            )}
+            <div
+              className={`${styles.choices} buzz-thin-scrollbar`}
+              id={highlight.listId}
+              {...highlight.listProps}
+            >
+              {shown.map(({ item, match }) => (
+                <NavigationItem
+                  variant="option"
+                  data-resource-choice=""
+                  type="button"
+                  key={item.id}
+                  {...highlight.rowProps(item.id)}
+                  selected={highlight.active === item.id}
+                  aria-current={false}
+                  aria-label={`${item.label}, ${kinds[item.type]} in ${item.repository.name}`}
+                  disabled={disabled || busy}
+                  onClick={() => choose(item)}
+                  label={
+                    <span className="flex flex-col whitespace-normal">
+                      {/* One element, so the flex column keeps the
+                              underlined title on one line. */}
+                      <span>
+                        <MatchedLabel
+                          label={item.label}
+                          positions={
+                            query && match && match.rank <= 3
+                              ? match.positions
+                              : undefined
+                          }
+                        />
+                      </span>
+                      <small className="text-caption text-subtle">
+                        {checking?.id === item.id && !checking.failed
+                          ? "Checking…"
+                          : `${kinds[item.type]} · ${item.repository.name}`}
+                      </small>
+                    </span>
+                  }
+                />
+              ))}
+              {items.status === "ready" && !shown.length && (
+                <p>
+                  {items.items.length
+                    ? "No matching issues or pull requests."
+                    : "These repositories have no issues or pull requests yet."}
+                </p>
+              )}
+              <p role="status" className="sr-only">
+                {highlighted
+                  ? `${highlighted.item.label}. Press Enter to add.`
+                  : ""}
+              </p>
+            </div>
+          </>
+        )}
+      </div>
+    </PopoverPopup>
+  );
   return (
     <PopoverRoot
       open={open && !disabled && !pending}
@@ -261,171 +522,56 @@ export function ResourcePicker({
           Loading repositories…
         </span>
       )}
-      <fieldset
-        ref={controls}
-        disabled={disabled}
-        hidden={!visibleHome}
-        className={styles.controls}
-        aria-label="Issue and pull request controls"
-      >
-        <PopoverTrigger
+      {/* Drawn while it loads too: without a row, the tool leaves the menu. */}
+      {Row && (
+        <Row
+          label={label}
+          icon={<GitPullRequestIcon size={16} aria-hidden="true" />}
           disabled={disabled || pending}
-          render={
-            <IconButton
-              disabled={disabled || pending}
-              size="toolbar"
-              ref={trigger}
-              type="button"
-              aria-label={label}
-              title={
-                pending
-                  ? "Loading repositories…"
-                  : repositories
-                    ? label
-                    : `${label} (unavailable)`
-              }
-              data-unavailable={
-                visibleHome?.status === "error" ? "" : undefined
-              }
-              icon={<GitPullRequestIcon size={20} aria-hidden="true" />}
-            />
-          }
-        />
-        <PopoverPopup
-          side="top"
-          sideOffset={4}
-          anchor={() => controls.current?.closest("form") ?? trigger.current}
-          padding="none"
-          initialFocus={repositories ? searchInput : undefined}
-          style={{
-            width: 380,
-            height: "min(360px, var(--available-height))",
-            overflow: "hidden",
-            display: "flex",
+          onSelect={() => {
+            origin.current = menu.anchor();
+            setOpen(true);
+            setOpening((value) => value + 1);
+            accepted.current = false;
           }}
-          aria-label={label}
-          finalFocus={!accepted.current}
+        />
+      )}
+      {Row ? (
+        popup
+      ) : (
+        <fieldset
+          hidden={!visibleHome}
+          ref={controls}
+          disabled={disabled}
+          className={styles.controls}
+          aria-label="Issue and pull request controls"
         >
-          <div className={styles.content}>
-            {!repositories ? (
-              <>
-                <p role="status">Could not load this channel’s repositories.</p>
-                <Button type="button" onClick={() => setAttempt((n) => n + 1)}>
-                  Retry repositories
-                </Button>
-              </>
-            ) : (
-              <>
-                <SearchField
-                  variant="capsule"
-                  inputRef={searchInput}
-                  label="Search issues and pull requests"
-                  value={search}
-                  onValueChange={setSearch}
-                  disabled={disabled}
-                  aria-controls={highlight.listId}
-                  {...highlight.fieldProps}
-                  onKeyDown={(event) => {
-                    // A composition key belongs to the input method.
-                    if (
-                      event.nativeEvent.isComposing ||
-                      event.nativeEvent.keyCode === 229
-                    )
-                      return;
-                    if (event.key === "Enter") event.preventDefault();
-                    // Shift+Enter and Shift+arrows stay text keys, as before.
-                    const handled = !event.shiftKey && highlight.keyDown(event);
-                    // Keep these keys from the composer behind the popup.
-                    if (handled || event.key === "Enter")
-                      event.stopPropagation();
-                  }}
-                />
-                {items.status === "loading" && (
-                  <p role="status">Loading issues and pull requests…</p>
-                )}
-                {items.status === "error" && (
-                  <>
-                    <p role="alert">Could not load issues and pull requests.</p>
-                    <Button
-                      type="button"
-                      onClick={() => setOpening((n) => n + 1)}
-                    >
-                      Retry
-                    </Button>
-                  </>
-                )}
-                {items.status === "ready" && items.truncated && (
-                  <p role="status">
-                    Showing the latest items only. Some issues or pull requests
-                    may be missing.
-                  </p>
-                )}
-                {checking && !checking.failed && (
-                  <p role="status" className="sr-only">
-                    Checking the chosen item…
-                  </p>
-                )}
-                {(checking?.failed ?? rejected) && (
-                  <p role="alert">{checking?.failed ?? rejected}</p>
-                )}
-                <div
-                  className={`${styles.choices} buzz-thin-scrollbar`}
-                  id={highlight.listId}
-                  {...highlight.listProps}
-                >
-                  {shown.map(({ item, match }) => (
-                    <NavigationItem
-                      variant="option"
-                      data-resource-choice=""
-                      type="button"
-                      key={item.id}
-                      {...highlight.rowProps(item.id)}
-                      selected={highlight.active === item.id}
-                      aria-current={false}
-                      aria-label={`${item.label}, ${kinds[item.type]} in ${item.repository.name}`}
-                      disabled={disabled || busy}
-                      onClick={() => choose(item)}
-                      label={
-                        <span className="flex flex-col whitespace-normal">
-                          {/* One element, so the flex column keeps the
-                              underlined title on one line. */}
-                          <span>
-                            <MatchedLabel
-                              label={item.label}
-                              positions={
-                                query && match && match.rank <= 3
-                                  ? match.positions
-                                  : undefined
-                              }
-                            />
-                          </span>
-                          <small className="text-caption text-subtle">
-                            {checking?.id === item.id && !checking.failed
-                              ? "Checking…"
-                              : `${kinds[item.type]} · ${item.repository.name}`}
-                          </small>
-                        </span>
-                      }
-                    />
-                  ))}
-                  {items.status === "ready" && !shown.length && (
-                    <p>
-                      {items.items.length
-                        ? "No matching issues or pull requests."
-                        : "These repositories have no issues or pull requests yet."}
-                    </p>
-                  )}
-                  <p role="status" className="sr-only">
-                    {highlighted
-                      ? `${highlighted.item.label}. Press Enter to add.`
-                      : ""}
-                  </p>
-                </div>
-              </>
-            )}
-          </div>
-        </PopoverPopup>
-      </fieldset>
+          <PopoverTrigger
+            disabled={disabled || pending}
+            render={
+              <IconButton
+                disabled={disabled || pending}
+                size="toolbar"
+                ref={trigger}
+                type="button"
+                aria-label={label}
+                title={
+                  pending
+                    ? "Loading repositories…"
+                    : repositories
+                      ? label
+                      : `${label} (unavailable)`
+                }
+                data-unavailable={
+                  visibleHome?.status === "error" ? "" : undefined
+                }
+                icon={<GitPullRequestIcon size={20} aria-hidden="true" />}
+              />
+            }
+          />
+          {popup}
+        </fieldset>
+      )}
     </PopoverRoot>
   );
 }

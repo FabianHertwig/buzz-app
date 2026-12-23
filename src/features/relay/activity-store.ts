@@ -96,6 +96,9 @@ export const POST_WRITE_SYNC_DEBOUNCE_MS = 1_000;
 /** Longest wait before an own-message-from-elsewhere check fires during a
  * stream, as a multiple of `postWriteSyncDebounceMs`. */
 const CHECK_MAX_WAIT_FACTOR = 1.5;
+/** Spread added to live-deletion checks so deleting the latest message in a
+ * large channel does not trigger a synchronized fleet read burst. */
+export const DELETION_CHECK_JITTER_MS = 2_000;
 /** Signals of this client's latest writes it remembers, so it can tell them
  * from another device's; forgetting one costs one extra read. */
 export const OWN_SIGNALS_MAX = 16;
@@ -238,6 +241,8 @@ export type LiveActivityMessage = Readonly<{
   own: boolean;
   /** Your own message, sent from this client. */
   sentHere?: boolean;
+  /** Whether the message tags the viewer with `p`. */
+  mentionsViewer?: boolean;
 }>;
 
 export type CapturedRowPreview = Readonly<{
@@ -593,6 +598,13 @@ export class ActivityStore {
    * read is in flight, merged on top of the response before trimming so newer
    * previews and totals are preserved. */
   private liveDuringRead: Map<string, LiveRowUpdate> | undefined;
+  /** Deleted target IDs observed while a read is in flight, checked against
+   * the resulting rows when that read applies. */
+  private deletedDuringRead: Set<string> | undefined;
+  /** Set when an in-flight read discarded a `liveDuringRead` override, exceeded
+   * the per-read deleted ID cap, or had a local `sentHere` read override an
+   * unread relay row (which may be manually unread), forcing a follow-up check. */
+  private recheckDuringRead = false;
   private staleSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private staleSyncAt = 0;
   private flushingHeld = false;
@@ -1138,8 +1150,10 @@ export class ActivityStore {
       return pageRow;
     let unread = pageRow.unread;
     if (marked) unread = definite.unread;
-    else if (definite?.state === "read") unread = false;
-    else if (definite?.state === "unread" && pageId !== definite.messageId)
+    else if (definite?.state === "read") {
+      if (pageRow.unread && !pageRow.muted) this.recheckDuringRead = true;
+      unread = false;
+    } else if (definite?.state === "unread" && pageId !== definite.messageId)
       unread = true;
     const merged = { ...pageRow, unread: unread && !pageRow.muted };
     if (!preview) return merged;
@@ -1290,6 +1304,9 @@ export class ActivityStore {
       return;
     }
     const writeSeqAtStart = this.writeSeq;
+    const deleted = new Set<string>();
+    this.deletedDuringRead = deleted;
+    this.recheckDuringRead = false;
     try {
       const { list, sinceSeq, readSeq, page, dropped } = await this.readOnce(
         this.list,
@@ -1341,11 +1358,18 @@ export class ActivityStore {
           page.removed.length > 0 ||
           page.totals !== null,
       );
+      if (this.recheckDuringRead || this.hasPreview(deleted))
+        this.scheduleCheck(deleted.size > 0 ? DELETION_CHECK_JITTER_MS : 0);
       if (this.heldRetryTimer === undefined) this.flushHeld();
     } catch (error) {
       if (this.closed || epoch !== this.epoch) return;
       this.failed(error);
       this.again = false;
+    } finally {
+      if (this.deletedDuringRead === deleted) {
+        this.deletedDuringRead = undefined;
+        this.recheckDuringRead = false;
+      }
     }
   }
 
@@ -1530,31 +1554,43 @@ export class ActivityStore {
     this.armSyncTimer(epoch, now + this.postWriteSyncDebounceMs);
   }
 
-  /** Asks the relay whether your own message from elsewhere read its row.
-   * Short bursts coalesce into one read within the bounded wait; a stream
-   * keeps reading at the bound and schedules a trailing read only when the
-   * latest post still needs time to settle. */
-  private scheduleCheck() {
+  /** Asks the relay for an updated `since` page when local live state can
+   * disagree with the relay (own message from elsewhere, `sentHere` clearing a
+   * row that may be manually unread, a live mention raising `totals.mention`,
+   * or a live deletion of a listed row's preview). Short bursts coalesce into
+   * one read within the bounded wait; a stream keeps reading at the bound and
+   * schedules a trailing read only when the latest change still needs time to
+   * settle. */
+  private scheduleCheck(jitterMs = 0) {
     if (this.postWriteSyncDebounceMs <= 0) {
       this.runCheck();
       return;
     }
     const now = this.now();
-    this.checkSettleAt = Math.max(
-      this.checkSettleAt,
-      now + this.postWriteSyncDebounceMs,
-    );
+    const settleAt = now + this.postWriteSyncDebounceMs;
+    const jitter = jitterMs > 0 ? Math.floor(this.random() * jitterMs) : 0;
+    this.checkSettleAt = Math.max(this.checkSettleAt, settleAt);
     if (this.postWriteSyncTimer === undefined) {
-      this.checkMaxWaitAt = now + this.maxCheckWaitMs();
-      this.armSyncTimer(this.epoch, this.checkSettleAt);
+      this.checkMaxWaitAt = now + this.maxCheckWaitMs() + jitterMs;
+      this.armSyncTimer(this.epoch, settleAt + jitter);
       return;
     }
-    if (
-      this.checkSettleAt <= this.checkMaxWaitAt &&
-      this.checkSettleAt !== this.postWriteSyncDueAt
-    ) {
-      this.armSyncTimer(this.epoch, this.checkSettleAt);
+    if (jitterMs === 0) {
+      this.checkMaxWaitAt = Math.min(
+        this.checkMaxWaitAt,
+        now + this.maxCheckWaitMs(),
+      );
+      const dueAt = Math.min(this.checkSettleAt, this.checkMaxWaitAt);
+      if (
+        (this.checkSettleAt <= this.checkMaxWaitAt &&
+          dueAt !== this.postWriteSyncDueAt) ||
+        dueAt < this.postWriteSyncDueAt
+      )
+        this.armSyncTimer(this.epoch, dueAt);
+      return;
     }
+    const dueAt = Math.min(settleAt + jitter, this.checkMaxWaitAt);
+    if (dueAt > this.postWriteSyncDueAt) this.armSyncTimer(this.epoch, dueAt);
   }
 
   /** The relay's outcomes, plus any capped `Retry-After` wait from an HTTP
@@ -1975,13 +2011,30 @@ export class ActivityStore {
     else if (this.rewoundMarker) this.list.marker = this.rewoundMarker.marker;
   }
 
+  private hasPreview(ids: ReadonlySet<string>) {
+    if (!ids.size) return false;
+    for (const row of this.list.rows.values())
+      if (row.preview && ids.has(row.preview.id)) return true;
+    return false;
+  }
+
   /** Applies a live message to its rows (the contract's rule), until the
-   * next `since` read corrects them. Only the relay knows whether your own
-   * message from elsewhere read its row, so if the row shows unread, ask. */
+   * next `since` read corrects them. Schedules a debounced `since` check when
+   * only the relay knows the result: your own message from elsewhere on an
+   * unread row, a message sent here clearing an unread row (which may be
+   * manually unread), or someone else's attention-earning mention of you. */
   observe(message: LiveActivityMessage) {
     if (this.closed) return;
     const at = Math.floor(this.now() / 1000);
     const elsewhere = message.own && !message.sentHere;
+    const mentions =
+      !message.own && !message.agents && !!message.mentionsViewer;
+    const targetKeys = this.list.targets(message);
+    const clearsUnread = Boolean(
+      message.own &&
+        message.sentHere &&
+        targetKeys.some((key) => this.list.rows.get(key)?.unread),
+    );
     // Your own message adds nothing to read, so a waiting mark still covers
     // its row.
     const covering = elsewhere
@@ -1997,7 +2050,7 @@ export class ActivityStore {
         createdAt: message.createdAt,
         at,
       };
-      for (const key of this.list.targets(message)) {
+      for (const key of targetKeys) {
         const previous = this.list.rows.get(key);
         if (!previous) continue;
         let update = live.get(key);
@@ -2013,14 +2066,52 @@ export class ActivityStore {
       }
     }
     const rows = this.list.observe(message, at);
-    if (!rows.length) return;
+    if (!rows.length) {
+      if (mentions) this.scheduleCheck();
+      return;
+    }
     for (const entry of covering)
       Object.assign(entry, capturePreview(this.list.rowFor(entry.intent)));
     this.emit();
-    if (!elsewhere) return;
-    const shown = this.snapshot().rows;
-    if (rows.some((row) => shown.get(activityRowKey(row))?.unread))
+    if (mentions || clearsUnread) {
       this.scheduleCheck();
+    } else if (elsewhere) {
+      const shown = this.snapshot().rows;
+      if (rows.some((row) => shown.get(activityRowKey(row))?.unread))
+        this.scheduleCheck();
+    }
+  }
+
+  /** Reconciles listed rows when a live deletion removes a message a row
+   * previews. Does not guess the previous preview locally: only the relay
+   * knows the fallback preview and whether the row stays unread. */
+  observeDeletions(ids: ReadonlySet<string>) {
+    if (this.closed || !ids.size) return;
+    if (this.liveDuringRead) {
+      for (const update of this.liveDuringRead.values()) {
+        if (update.preview && ids.has(update.preview.id)) {
+          delete update.preview;
+          this.recheckDuringRead = true;
+          if (update.definite && update.definite.state !== "marked")
+            delete update.definite;
+        } else if (
+          update.definite?.state === "unread" &&
+          ids.has(update.definite.messageId)
+        ) {
+          delete update.definite;
+          this.recheckDuringRead = true;
+        }
+      }
+    }
+    if (this.deletedDuringRead) {
+      for (const id of ids) {
+        if (this.deletedDuringRead.size < LIST_MAX_ROWS)
+          this.deletedDuringRead.add(id);
+        else this.recheckDuringRead = true;
+      }
+      return;
+    }
+    if (this.hasPreview(ids)) this.scheduleCheck(DELETION_CHECK_JITTER_MS);
   }
 
   private stopTimers() {
@@ -2047,6 +2138,8 @@ export class ActivityStore {
     this.appliedStates.clear();
     this.rewoundMarker = undefined;
     this.liveDuringRead = undefined;
+    this.deletedDuringRead = undefined;
+    this.recheckDuringRead = false;
     this.refreshed = false;
     this.lastReadSuccessAt = 0;
     this.echoedAt.clear();
@@ -2070,6 +2163,8 @@ export class ActivityStore {
     this.closed = true;
     this.stopTimers();
     this.liveDuringRead = undefined;
+    this.deletedDuringRead = undefined;
+    this.recheckDuringRead = false;
     this.held = [];
     this.heldInFlight = [];
     this.lifetime.abort();

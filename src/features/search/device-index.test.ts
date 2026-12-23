@@ -1,8 +1,17 @@
 import { afterEach, expect, test, vi } from "vitest";
+import { ReadError } from "../relay/errors";
 import type { ReadFilter, RelayEvent } from "../relay/events";
+import type { LiveCallbacks } from "../relay/live";
 import type { RelayData, RelaySnapshot } from "../relay/service";
 import { createRelaySession } from "../relay/session";
-import { keypair, message, metadata, roster, signed } from "../relay/testing";
+import {
+  keypair,
+  message,
+  metadata,
+  roster,
+  signed,
+  unsigned,
+} from "../relay/testing";
 import { startDeviceIndex } from "./device-index";
 
 function queryEvents(
@@ -254,4 +263,483 @@ test("a new session empties the index and fills it from its own traffic; signing
   expect(found()).toEqual(["Later quartz"]);
   publish({ status: "disconnected" });
   expect(found()).toEqual([]);
+});
+
+test("clears the index on cache clear and applies incremental deletions without losing unrelated messages", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const kept = message(author, "crew", "Kept quartz", now - 60);
+  const removed = message(author, "crew", "Removed quartz", now - 50);
+  const removal = signed(author, {
+    kind: 5,
+    content: "",
+    created_at: now - 40,
+    tags: [
+      ["e", removed.id],
+      ["h", "crew"],
+    ],
+  });
+  const unrelatedProfile = signed(author, {
+    kind: 0,
+    content: JSON.stringify({ name: "Author" }),
+    created_at: now - 30,
+    tags: [],
+  });
+  const { owner, index, found } = await fixture([
+    kept,
+    removed,
+    removal,
+    unrelatedProfile,
+  ]);
+  await owner.session.read([{ ids: [kept.id, removed.id], limit: 2 }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(found()).toEqual(["Kept quartz", "Removed quartz"]);
+
+  await owner.session.read([{ ids: [removal.id], limit: 1 }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(found()).toEqual(["Kept quartz"]);
+  expect(index.has(removed.id)).toBe(false);
+
+  await owner.session.read([{ ids: [unrelatedProfile.id], limit: 1 }]);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(found()).toEqual(["Kept quartz"]);
+
+  owner.clearCache();
+  expect(found()).toEqual([]);
+  expect(index.has(kept.id)).toBe(false);
+});
+
+test("keeps deletion tombstones across cache clear so reconnect does not resurrect remotely deleted own sends", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const ownMsg = message(viewer, "crew", "Own quartz message", now - 20);
+  const all: RelayEvent[] = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, author.pubkey]),
+  ];
+  let live!: LiveCallbacks;
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      writer: {
+        sign: async (template) => signed(viewer, template),
+        publish: async () => {},
+      },
+      async query(filters) {
+        return queryEvents(all, filters);
+      },
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    {
+      outboxStorage: {
+        load: async () => [
+          { event: ownMsg, signed: ownMsg, delivery: "accepted" },
+        ],
+        save() {},
+      },
+    },
+  );
+  dispose.push(owner.dispose);
+  live.state({ status: "connected", routes: [] });
+  owner.session.channels.ensureList();
+  await vi.waitFor(() =>
+    expect(owner.session.channels.list().status).toBe("ready"),
+  );
+
+  const snapshot: RelaySnapshot = {
+    status: "ready",
+    generation: 1,
+    scope: "community:viewer",
+    session: owner.session,
+  };
+  const data = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  const index = startDeviceIndex(data);
+  dispose.push(index.dispose);
+
+  await vi.waitFor(() =>
+    expect(index.search("quartz", 20).map((m) => m.text)).toEqual([
+      "Own quartz message",
+    ]),
+  );
+
+  const deletion = signed(viewer, {
+    kind: 5,
+    content: "",
+    created_at: now - 10,
+    tags: [
+      ["h", "crew"],
+      ["e", ownMsg.id],
+    ],
+  });
+  live.receive([deletion], { phase: "live", channelId: "crew" });
+  expect(index.search("quartz", 20)).toEqual([]);
+
+  await owner.clearCache();
+  expect(index.search("quartz", 20)).toEqual([]);
+
+  live.state({ status: "connecting", routes: [] });
+  expect(index.search("quartz", 20)).toEqual([]);
+});
+
+test("evicts all messages on denyAll and only the denied channel on denyChannel when channel list is in error", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const crewMsg = message(author, "crew", "Crew quartz", now - 60);
+  const labMsg = message(author, "lab", "Lab quartz", now - 60);
+  const all: RelayEvent[] = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, author.pubkey]),
+    metadata(relay, "lab", "lab", 1_700_000_000, [["private"]]),
+    roster(relay, "lab", [viewer.pubkey, author.pubkey]),
+    crewMsg,
+    labMsg,
+  ];
+  let rosterError: Error | undefined;
+  let denyLabRead = false;
+  const openSession = async () => {
+    const owner = createRelaySession({
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      async query(filters) {
+        if (rosterError && filters.some((f) => f.kinds?.includes(39002))) {
+          throw rosterError;
+        }
+        if (denyLabRead && filters.some((f) => f["#h"]?.includes("lab"))) {
+          throw new ReadError(
+            "denied",
+            "restricted: not a channel member",
+            403,
+          );
+        }
+        return queryEvents(all, filters);
+      },
+    });
+    dispose.push(owner.dispose);
+    owner.session.channels.ensureList();
+    await vi.waitFor(() =>
+      expect(owner.session.channels.list().status).toBe("ready"),
+    );
+    const snapshot: RelaySnapshot = {
+      status: "ready",
+      generation: 1,
+      scope: "community:viewer",
+      session: owner.session,
+    };
+    const data = {
+      snapshot: () => snapshot,
+      subscribe: () => () => {},
+    } as unknown as RelayData;
+    const index = startDeviceIndex(data);
+    dispose.push(index.dispose);
+    await owner.session.read([{ ids: [crewMsg.id, labMsg.id], limit: 2 }]);
+    return { owner, index };
+  };
+
+  const first = await openSession();
+  expect(
+    first.index
+      .search("quartz", 20)
+      .map((m) => m.text)
+      .sort(),
+  ).toEqual(["Crew quartz", "Lab quartz"]);
+  rosterError = new ReadError("denied", "restricted: denied", 403);
+  first.owner.session.channels.refreshList?.();
+  await vi.waitFor(() =>
+    expect(first.owner.session.channels.list().status).toBe("error"),
+  );
+  expect(first.index.search("quartz", 20)).toEqual([]);
+
+  rosterError = undefined;
+  const second = await openSession();
+  expect(
+    second.index
+      .search("quartz", 20)
+      .map((m) => m.text)
+      .sort(),
+  ).toEqual(["Crew quartz", "Lab quartz"]);
+  rosterError = new ReadError("unavailable", "Relay read failed (500)", 500);
+  second.owner.session.channels.refreshList?.();
+  await vi.waitFor(() =>
+    expect(second.owner.session.channels.list().status).toBe("error"),
+  );
+  denyLabRead = true;
+  second.owner.session.channels.ensure("lab");
+  await vi.waitFor(() =>
+    expect(second.owner.session.channels.revoked?.("lab")).toBe(true),
+  );
+  expect(second.owner.session.channels.list().status).toBe("error");
+  expect(second.index.search("quartz", 20).map((m) => m.text)).toEqual([
+    "Crew quartz",
+  ]);
+});
+
+test("device-index subscribers see purged unread inbox during channel revocation", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const labMsg = signed(author, {
+    kind: 9,
+    content: "Lab quartz",
+    created_at: now + 60,
+    tags: [
+      ["h", "lab"],
+      ["p", viewer.pubkey],
+    ],
+  });
+  const all: RelayEvent[] = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, author.pubkey]),
+    metadata(relay, "lab", "lab", 1_700_000_000, [["private"]]),
+    roster(relay, "lab", [viewer.pubkey, author.pubkey]),
+    labMsg,
+  ];
+  let live!: LiveCallbacks;
+  const owner = createRelaySession({
+    viewer: viewer.pubkey,
+    relayAuthor: relay.pubkey,
+    media: () => undefined,
+    async query(filters) {
+      return queryEvents(all, filters);
+    },
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  dispose.push(owner.dispose);
+  live.state({ status: "connected", routes: [] });
+  owner.session.channels.ensureList();
+  await vi.waitFor(() =>
+    expect(owner.session.channels.list().status).toBe("ready"),
+  );
+  const snapshot: RelaySnapshot = {
+    status: "ready",
+    generation: 1,
+    scope: "community:viewer",
+    session: owner.session,
+  };
+  const data = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  const index = startDeviceIndex(data);
+  dispose.push(index.dispose);
+
+  live.receive([labMsg], { phase: "live", channelId: "lab" });
+  expect(index.search("quartz", 20).map((m) => m.text)).toEqual(["Lab quartz"]);
+  expect(
+    owner.session.unread.inbox().items.some((item) => item.channelId === "lab"),
+  ).toBe(true);
+
+  const inboxDuringRevoke: boolean[] = [];
+  const stopSub = index.subscribe(() => {
+    inboxDuringRevoke.push(
+      owner.session.unread
+        .inbox()
+        .items.some((item) => item.channelId === "lab"),
+    );
+  });
+  dispose.push(stopSub);
+
+  live.receive([roster(relay, "lab", [author.pubkey], 1_700_000_100)]);
+  expect(inboxDuringRevoke.length).toBeGreaterThan(0);
+  expect(inboxDuringRevoke).toEqual(inboxDuringRevoke.map(() => false));
+});
+
+test("keeps the newest 2,000 indexed messages across live disconnect after non-search traffic evicts recent, honoring deletions", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const all: RelayEvent[] = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, author.pubkey]),
+  ];
+  let live!: LiveCallbacks;
+  const owner = createRelaySession({
+    viewer: viewer.pubkey,
+    relayAuthor: relay.pubkey,
+    media: () => undefined,
+    async query(filters) {
+      return queryEvents(all, filters);
+    },
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  dispose.push(owner.dispose);
+  live.state({ status: "connected", routes: [] });
+  owner.session.channels.ensureList();
+  await vi.waitFor(() =>
+    expect(owner.session.channels.list().status).toBe("ready"),
+  );
+
+  const snapshot: RelaySnapshot = {
+    status: "ready",
+    generation: 1,
+    scope: "community:viewer",
+    session: owner.session,
+  };
+  const data = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  const index = startDeviceIndex(data);
+  dispose.push(index.dispose);
+
+  const messages = Array.from({ length: 2_005 }, (_, i) =>
+    unsigned(author, {
+      kind: 9,
+      content: `Entry ${i} quartz`,
+      created_at: now - 5_000 + i,
+      tags: [["h", "crew"]],
+    }),
+  );
+  live.receive(messages, { phase: "live", channelId: "crew" });
+
+  const deletedTarget = messages[2_004];
+  const newestKept = messages[2_003];
+  const oldestKept = messages[4];
+  const newestDropped = messages[3];
+  const oldestDropped = messages[0];
+  if (
+    !deletedTarget ||
+    !newestKept ||
+    !oldestKept ||
+    !newestDropped ||
+    !oldestDropped
+  )
+    throw new Error("missing fixture message");
+  live.receive(
+    [
+      unsigned(author, {
+        kind: 5,
+        content: "",
+        created_at: now,
+        tags: [
+          ["h", "crew"],
+          ["e", deletedTarget.id],
+        ],
+      }),
+    ],
+    { phase: "live", channelId: "crew" },
+  );
+  expect(index.has(deletedTarget.id)).toBe(false);
+  expect(index.has(oldestDropped.id)).toBe(true);
+  expect(index.has(newestKept.id)).toBe(true);
+
+  const reactions = Array.from({ length: 4_096 }, (_, i) =>
+    unsigned(author, {
+      kind: 7,
+      content: "+",
+      created_at: now + 1 + i,
+      tags: [
+        ["h", "crew"],
+        ["e", newestKept.id],
+      ],
+    }),
+  );
+  live.receive(reactions, { phase: "live", channelId: "crew" });
+
+  live.state({ status: "connecting", routes: [] });
+
+  expect(index.has(newestKept.id)).toBe(true);
+  expect(index.has(oldestKept.id)).toBe(true);
+  expect(index.has(newestDropped.id)).toBe(false);
+  expect(index.has(oldestDropped.id)).toBe(false);
+  expect(index.has(deletedTarget.id)).toBe(false);
+  expect(index.search("Entry 2003 quartz", 5).map((m) => m.id)).toContain(
+    newestKept.id,
+  );
+});
+
+test("re-ingests skipped messages once the channel list loads or a previewed public channel is joined", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const earlyOne = message(author, "crew", "Early one quartz", now - 30);
+  const earlyTwo = message(author, "crew", "Early two quartz", now - 20);
+  const preview = message(author, "away", "Preview away quartz", now - 10);
+  const listEvents: RelayEvent[] = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, author.pubkey]),
+    metadata(relay, "away", "away", 1_700_000_000, [["public"]]),
+    roster(relay, "away", [author.pubkey]),
+  ];
+  let resolveList!: () => void;
+  const listGate = new Promise<void>((resolve) => {
+    resolveList = resolve;
+  });
+  let live!: LiveCallbacks;
+  const owner = createRelaySession({
+    viewer: viewer.pubkey,
+    relayAuthor: relay.pubkey,
+    media: () => undefined,
+    async query(filters) {
+      if (
+        filters.some(
+          (filter) =>
+            filter.kinds?.includes(39000) || filter.kinds?.includes(39002),
+        )
+      ) {
+        await listGate;
+        return queryEvents(listEvents, filters);
+      }
+      return [];
+    },
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  dispose.push(owner.dispose);
+  live.state({ status: "connected", routes: [] });
+  owner.session.channels.ensureList();
+
+  const snapshot: RelaySnapshot = {
+    status: "ready",
+    generation: 1,
+    scope: "community:viewer",
+    session: owner.session,
+  };
+  const data = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  const index = startDeviceIndex(data);
+  dispose.push(index.dispose);
+
+  live.receive([earlyOne, earlyTwo], { phase: "live", channelId: "crew" });
+  expect(index.search("quartz", 20)).toEqual([]);
+
+  resolveList();
+  await vi.waitFor(() =>
+    expect(owner.session.channels.list().status).toBe("ready"),
+  );
+  expect(
+    index
+      .search("quartz", 20)
+      .map((m) => m.text)
+      .sort(),
+  ).toEqual(["Early one quartz", "Early two quartz"]);
+
+  live.receive([
+    metadata(relay, "away", "away", 1_700_000_000, [["public"]]),
+    roster(relay, "away", [author.pubkey]),
+  ]);
+  live.receive([preview], { phase: "live", channelId: "away" });
+  expect(
+    index
+      .search("quartz", 20)
+      .map((m) => m.text)
+      .sort(),
+  ).toEqual(["Early one quartz", "Early two quartz"]);
+
+  live.receive([roster(relay, "away", [author.pubkey, viewer.pubkey], now)]);
+  expect(
+    index
+      .search("quartz", 20)
+      .map((m) => m.text)
+      .sort(),
+  ).toEqual(["Early one quartz", "Early two quartz", "Preview away quartz"]);
 });

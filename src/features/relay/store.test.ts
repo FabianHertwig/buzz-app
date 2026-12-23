@@ -3229,3 +3229,190 @@ it("reuses a head's event copies and takes the latest signed bounds", async () =
     dispose();
   }
 });
+
+it("computes background channel previews accurately across edits, edit deletions, message deletions, and thread replies", async () => {
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const owner = createRelaySession({
+    ...scripted.transport,
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  try {
+    live.state({ status: "connected", routes: [] });
+    live.receive([
+      roster(relay, "bg", [viewer.pubkey, alice.pubkey]),
+      metadata(relay, "bg", "Background"),
+    ]);
+
+    const preview = () =>
+      owner.session.channels
+        .list()
+        .channels.find((channel) => channel.id === "bg")?.preview;
+
+    const first = message(alice, "bg", "First message", 1_700_000_010);
+    live.receive([first], { phase: "live", channelId: "bg" });
+    expect(preview()).toBe("First message");
+
+    const second = message(alice, "bg", "Second message", 1_700_000_020);
+    live.receive([second], { phase: "live", channelId: "bg" });
+    expect(preview()).toBe("Second message");
+
+    const nonBroadcastReply = signed(alice, {
+      kind: 9,
+      content: "Quiet reply",
+      created_at: 1_700_000_025,
+      tags: [
+        ["h", "bg"],
+        ["e", second.id, "", "root"],
+        ["e", second.id, "", "reply"],
+      ],
+    });
+    live.receive([nonBroadcastReply], { phase: "live", channelId: "bg" });
+    expect(preview()).toBe("Second message");
+
+    const editOfFirst = signed(alice, {
+      kind: 40003,
+      content: "Edited first",
+      created_at: 1_700_000_026,
+      tags: [
+        ["h", "bg"],
+        ["e", first.id],
+      ],
+    });
+    live.receive([editOfFirst], { phase: "live", channelId: "bg" });
+    expect(preview()).toBe("Second message");
+
+    const editOfSecond = signed(alice, {
+      kind: 40003,
+      content: "Edited second",
+      created_at: 1_700_000_030,
+      tags: [
+        ["h", "bg"],
+        ["e", second.id],
+      ],
+    });
+    live.receive([editOfSecond], { phase: "live", channelId: "bg" });
+    expect(preview()).toBe("Edited second");
+
+    const deleteEdit = signed(alice, {
+      kind: 5,
+      content: "",
+      created_at: 1_700_000_035,
+      tags: [
+        ["h", "bg"],
+        ["e", editOfSecond.id],
+      ],
+    });
+    live.receive([deleteEdit], { phase: "live", channelId: "bg" });
+    expect(preview()).toBe("Second message");
+
+    const broadcastReply = signed(alice, {
+      kind: 9,
+      content: "Broadcast reply",
+      created_at: 1_700_000_040,
+      tags: [
+        ["h", "bg"],
+        ["e", second.id, "", "root"],
+        ["e", second.id, "", "reply"],
+        ["broadcast", "1"],
+      ],
+    });
+    live.receive([broadcastReply], { phase: "live", channelId: "bg" });
+    expect(preview()).toBe("Broadcast reply");
+
+    const deleteBroadcast = signed(alice, {
+      kind: 5,
+      content: "",
+      created_at: 1_700_000_045,
+      tags: [
+        ["h", "bg"],
+        ["e", broadcastReply.id],
+      ],
+    });
+    live.receive([deleteBroadcast], { phase: "live", channelId: "bg" });
+    expect(preview()).toBe("Second message");
+
+    const deleteSecond = signed(alice, {
+      kind: 5,
+      content: "",
+      created_at: 1_700_000_050,
+      tags: [
+        ["h", "bg"],
+        ["e", second.id],
+      ],
+    });
+    live.receive([deleteSecond], { phase: "live", channelId: "bg" });
+    expect(preview()).toBe("Edited first");
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("keeps preview undefined for reply-only channels across duplicate and unrelated updates until a previewable message arrives", async () => {
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  let live!: LiveCallbacks;
+  const owner = createRelaySession({
+    ...scripted.transport,
+    subscribe(callbacks) {
+      live = callbacks;
+      return { update() {}, retry() {}, dispose() {} };
+    },
+  });
+  try {
+    const channel = (id: string) =>
+      owner.session.channels.list().channels.find((item) => item.id === id);
+
+    live.state({ status: "connected", routes: [] });
+    live.receive([
+      roster(relay, "bg", [viewer.pubkey, alice.pubkey]),
+      metadata(relay, "bg", "Background"),
+    ]);
+    expect(channel("bg")).toBeDefined();
+
+    const reply = signed(alice, {
+      kind: 9,
+      content: "Quiet reply",
+      created_at: 1_700_000_010,
+      tags: [
+        ["h", "bg"],
+        ["e", "a".repeat(64), "", "root"],
+        ["e", "a".repeat(64), "", "reply"],
+      ],
+    });
+    live.receive([reply], { phase: "live", channelId: "bg" });
+    expect(channel("bg")?.preview).toBeUndefined();
+
+    live.receive([reply], { phase: "live", channelId: "bg" });
+    live.receive([
+      roster(relay, "other", [viewer.pubkey, alice.pubkey]),
+      metadata(relay, "other", "Other"),
+    ]);
+    expect(channel("bg")?.preview).toBeUndefined();
+
+    const visibleMessage = message(
+      alice,
+      "bg",
+      "Visible preview",
+      1_700_000_020,
+    );
+    live.receive([visibleMessage], { phase: "live", channelId: "bg" });
+    expect(channel("bg")?.preview).toBe("Visible preview");
+
+    const removal = signed(alice, {
+      kind: 5,
+      content: "",
+      created_at: 1_700_000_030,
+      tags: [
+        ["h", "bg"],
+        ["e", visibleMessage.id],
+      ],
+    });
+    live.receive([removal], { phase: "live", channelId: "bg" });
+    expect(channel("bg")?.preview).toBeUndefined();
+  } finally {
+    owner.dispose();
+  }
+});

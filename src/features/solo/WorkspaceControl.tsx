@@ -9,13 +9,20 @@ import {
 } from "../../shared/design-system/icons";
 import { Button } from "../../shared/design-system/ui/Button";
 import {
+  MenuIcon,
   MenuItem,
   MenuPopup,
   MenuRadioGroup,
   MenuRadioItem,
   MenuRoot,
+  MenuSubmenu,
+  MenuSubmenuPopup,
+  MenuSubmenuTrigger,
+  MenuTrailing,
   MenuTrigger,
 } from "../../shared/design-system/ui/Menu";
+import { useComposerMenu } from "../conversation/composer-menu";
+import { useComposerNotice } from "../conversation/composer-notice";
 import styles from "./WorkspaceControl.module.css";
 import { useRegionWorkspace } from "./chat-workspace";
 
@@ -54,7 +61,18 @@ export function WorkspaceControl({
         : undefined) ??
     "";
   const project = snapshot.data?.sections.find((item) => item.id === projectId);
+  // Drawn in a folded composer's menu, it is a row that opens the choices
+  // beside it, with the current workspace at its end.
+  const menu = useComposerMenu();
+  // In a composer a failure shows in its notice: this control can move in or
+  // out of the menu, or lose its row's room, before anyone reads it.
+  const notice = useComposerNotice();
+  const fail = (message: string) => {
+    if (notice) notice.show(message);
+    else setError(message);
+  };
   const choose = (next: string) => {
+    notice?.clear();
     setError("");
     if (onChange) {
       onChange(next);
@@ -63,7 +81,7 @@ export function WorkspaceControl({
     if (!channelId) return;
     const blocked = filed ? undefined : prepareSoloMove(session, channelId);
     if (blocked) {
-      setError(blocked);
+      fail(blocked);
       return;
     }
     setBusy(true);
@@ -73,12 +91,54 @@ export function WorkspaceControl({
         : session.sidebarPreferences.assign(channelId, next || undefined)
     )
       .catch((reason: unknown) =>
-        setError(reason instanceof Error ? reason.message : String(reason)),
+        fail(reason instanceof Error ? reason.message : String(reason)),
       )
       .finally(() => setBusy(false));
   };
   const name = project ? `Workspace: ${project.name}` : "Add workspace";
   if (channelId && regions.managed.has(channelId) && !filed) return null;
+  const loading =
+    !snapshot.data &&
+    (snapshot.status === "idle" || snapshot.status === "loading");
+  const choices = (
+    <>
+      <MenuRadioGroup value={projectId} onValueChange={choose}>
+        <MenuRadioItem value="" closeOnClick>
+          No workspace
+        </MenuRadioItem>
+        {orderedWorkspaces(snapshot.data).map((item) => (
+          <MenuRadioItem key={item.id} value={item.id} closeOnClick>
+            {item.name}
+          </MenuRadioItem>
+        ))}
+      </MenuRadioGroup>
+      {snapshot.status === "error" && (
+        <MenuItem onClick={() => void session.sidebarPreferences.refresh()}>
+          Retry workspaces
+        </MenuItem>
+      )}
+    </>
+  );
+  if (menu)
+    return (
+      <MenuSubmenu>
+        <MenuSubmenuTrigger
+          label="Workspace"
+          disabled={disabled || loading || busy}
+          // On the row its width follows this name.
+          data-fold-shows={project?.name ?? ""}
+        >
+          <MenuIcon>
+            <Cube3dSphereIcon size={16} />
+          </MenuIcon>
+          Workspace
+          <MenuTrailing value>{project?.name ?? "None"}</MenuTrailing>
+        </MenuSubmenuTrigger>
+        <MenuSubmenuPopup aria-label="Choose workspace">
+          {choices}
+        </MenuSubmenuPopup>
+      </MenuSubmenu>
+    );
   return (
     <span className={styles.control}>
       {/* Saving keeps the trigger focusable, so the choice returns focus to it. */}
@@ -88,11 +148,7 @@ export function WorkspaceControl({
         }}
       >
         <MenuTrigger
-          disabled={
-            disabled ||
-            (!snapshot.data &&
-              (snapshot.status === "idle" || snapshot.status === "loading"))
-          }
+          disabled={disabled || loading}
           render={(props) => (
             <Button
               {...props}
@@ -119,21 +175,7 @@ export function WorkspaceControl({
           )}
         />
         <MenuPopup side="top" align="end" aria-label="Choose workspace">
-          <MenuRadioGroup value={projectId} onValueChange={choose}>
-            <MenuRadioItem value="" closeOnClick>
-              No workspace
-            </MenuRadioItem>
-            {orderedWorkspaces(snapshot.data).map((item) => (
-              <MenuRadioItem key={item.id} value={item.id} closeOnClick>
-                {item.name}
-              </MenuRadioItem>
-            ))}
-          </MenuRadioGroup>
-          {snapshot.status === "error" && (
-            <MenuItem onClick={() => void session.sidebarPreferences.refresh()}>
-              Retry workspaces
-            </MenuItem>
-          )}
+          {choices}
         </MenuPopup>
       </MenuRoot>
       {error && <span role="alert">{error}</span>}

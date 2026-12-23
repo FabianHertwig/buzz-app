@@ -283,6 +283,43 @@ describe("compareUnread", () => {
         badge: { relayOnly: 0, nipRsOnly: 1 },
       },
     },
+    {
+      name: "synced manual unread on caught-up DM and Solo chats agrees on attention and badge",
+      members: [
+        { id: CHANNEL, kind: "channel", muted: false },
+        { id: DM, kind: "dm", muted: false },
+        { id: SOLO, kind: "solo", muted: false },
+      ] satisfies ShadowMember[],
+      base: makeBase({
+        [CHANNEL]: { ...snap(CHANNEL, 0, 0), manual: "remote" },
+        [DM]: { ...snap(DM, 0, 0), manual: "remote" },
+        [SOLO]: { ...snap(SOLO, 0, 0), manual: "remote" },
+      }),
+      relay: relayState(
+        [
+          row("channel", CHANNEL, CHANNEL, true),
+          row("dm", DM, DM, true),
+          row("solo", SOLO, SOLO, true),
+        ],
+        totals({ channel: 1, dm: 1, solo: 1 }),
+      ),
+      compared: {
+        channel: 1,
+        dm: 1,
+        solo: 1,
+        attention: 3,
+        thread: 0,
+        badge: 1,
+      },
+      mismatch: {
+        channel: { relayOnly: 0, nipRsOnly: 0 },
+        dm: { relayOnly: 0, nipRsOnly: 0 },
+        solo: { relayOnly: 0, nipRsOnly: 0 },
+        attention: { relayOnly: 0, nipRsOnly: 0 },
+        thread: { relayOnly: 0, nipRsOnly: 0 },
+        badge: { relayOnly: 0, nipRsOnly: 0 },
+      },
+    },
   ])("$name", ({ members, base, relay, compared, mismatch }) => {
     const summary = compareUnread(base, relay, members);
     expect(summary.compared).toEqual(compared);

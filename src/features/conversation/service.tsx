@@ -796,6 +796,11 @@ export class ConversationService extends Service implements Conversation {
     validate(value);
     if (value.placement !== undefined && value.placement !== "send")
       throw new Error("Invalid tool placement");
+    if (
+      value.menuComponent !== undefined &&
+      (!this.ctx.pluginOwner || !isBundledOwner(this.ctx.pluginOwner))
+    )
+      throw new Error("Tool menu rows are available only to bundled plugins");
     this.toolEntries.register(this.ctx, value);
   }
   registerCompletion(value: ComposerCompletion) {

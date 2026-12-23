@@ -275,6 +275,20 @@ export function UnreadOptions({
     session.unread.sync,
     session.unread.sync,
   );
+  const target = useMemo(
+    () => (channelId ? ({ kind: "channel", channelId } as const) : undefined),
+    [channelId],
+  );
+  const subscribe = useCallback(
+    (listener: () => void) =>
+      target ? session.unread.subscribe(target, listener) : () => {},
+    [session.unread, target],
+  );
+  const get = useCallback(
+    () => (target ? session.unread.snapshot(target) : undefined),
+    [session.unread, target],
+  );
+  const snapshot = useSyncExternalStore(subscribe, get, get);
   const [error, setError] = useState<string>();
   const run = (operation: Promise<unknown>) => {
     setError(undefined);
@@ -286,7 +300,7 @@ export function UnreadOptions({
   };
   return (
     <>
-      {channelId && (
+      {channelId && snapshot?.canMarkUnread !== false && (
         <Button
           type="button"
           onClick={() =>

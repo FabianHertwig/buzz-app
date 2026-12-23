@@ -10,6 +10,7 @@ import type {
 import { emojiMatches } from "../../features/relay/emoji";
 import { createReactionPicker } from "./ReactionPicker";
 import { EmojiPicker } from "./EmojiPicker";
+import { EmojiMenuRow } from "./EmojiMenuRow";
 import { CustomEmoji } from "./CustomEmoji";
 import { copyEmoji } from "./copy-emoji";
 import { CustomEmojiSettings } from "./CustomEmojiSettings";
@@ -74,6 +75,8 @@ export const apply: PluginModule["apply"] = (ctx) => {
   ctx.conversation.registerTool({
     id: "picker",
     title: "Emoji",
+    // First after the recipients, so a narrow toolbar folds it last.
+    order: -40,
     reactionComponent: createReactionPicker(addEmoji),
     component: ({
       session,
@@ -89,6 +92,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
         disabled={disabled}
         insert={insertText}
       />
+    ),
+    menuComponent: (props) => (
+      <EmojiMenuRow {...props} gifShortcut={gifShortcut} addEmoji={addEmoji} />
     ),
   });
   ctx.conversation.registerInline({

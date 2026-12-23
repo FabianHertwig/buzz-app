@@ -1,6 +1,14 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import {
+  type ComponentType,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import type { ComposerMenuRowProps } from "../../features/conversation/contracts";
+import { ChartBarIcon } from "../../shared/design-system/icons";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { Button } from "../../shared/design-system/ui/Button";
+import { MenuNote, MenuSection } from "../../shared/design-system/ui/Menu";
 import {
   PopoverPopup,
   PopoverRoot,
@@ -8,7 +16,7 @@ import {
   PopoverTrigger,
 } from "../../shared/design-system/ui/Popover";
 import { cost } from "./format";
-import type { Total } from "./stats";
+import type { Stats, Total } from "./stats";
 import type { TodayStore } from "./today";
 import styles from "./Usage.module.css";
 
@@ -45,8 +53,6 @@ export function TodaySpend({
   // Nothing shows before the first read, or without an agent here to read.
   if (!today?.agents) return null;
   const { result } = today;
-  const listed = result.agents.slice(0, SHOWN_AGENTS);
-  const more = result.agents.length - listed.length;
   const usage = () => {
     setOpen(false);
     openUsage();
@@ -76,32 +82,7 @@ export function TodaySpend({
           <PopoverTitle>Today</PopoverTitle>
           <span className={styles.spendTotal}>{shown(result.cost)}</span>
         </div>
-        {listed.length > 0 && (
-          <ul className={styles.spendList} aria-label="By agent">
-            {listed.map((entry) => (
-              <li
-                key={`${entry.agent.key}:${entry.harness}`}
-                className={styles.spendRow}
-                aria-label={`${entry.agent.name}, ${spoken(entry.cost)}`}
-              >
-                <Avatar
-                  src={entry.agent.picture}
-                  alt=""
-                  fallback={entry.agent.name}
-                  size="small"
-                  shape="squircle"
-                />
-                <span className={styles.name}>{entry.agent.name}</span>
-                <span className={styles.spendAmount}>{shown(entry.cost)}</span>
-              </li>
-            ))}
-            {more > 0 && (
-              <li className={`${styles.spendRow} ${styles.spendMore}`}>
-                {more} more
-              </li>
-            )}
-          </ul>
-        )}
+        <SpendList result={result} />
         <div className={styles.spendFooter}>
           <span className={styles.label}>Estimated at list prices</span>
           <Button variant="link" size="caption" onClick={usage}>
@@ -110,5 +91,79 @@ export function TodaySpend({
         </div>
       </PopoverPopup>
     </PopoverRoot>
+  );
+}
+
+/** The same spend as a row of the composer's tool menu, its breakdown
+ * beside it. */
+export function TodaySpendRow({
+  store,
+  openUsage,
+  Row,
+}: {
+  store: TodayStore;
+  openUsage: () => void;
+  Row: ComponentType<ComposerMenuRowProps>;
+}) {
+  const today = useSyncExternalStore(store.subscribe, store.get, store.get);
+  useEffect(() => {
+    void store.refresh();
+  }, [store]);
+  if (!today?.agents) return null;
+  const { result } = today;
+  return (
+    <Row
+      label="Today"
+      icon={<ChartBarIcon size={16} aria-hidden="true" />}
+      detail={shown(result.cost)}
+      submenu={
+        <>
+          <MenuSection>
+            <SpendList result={result} menu />
+            <MenuNote>Estimated at list prices</MenuNote>
+          </MenuSection>
+          <MenuSection>
+            <Row label="Open Usage" onSelect={openUsage} />
+          </MenuSection>
+        </>
+      }
+    />
+  );
+}
+
+/** Each agent's share, the first few by spend. */
+function SpendList({ result, menu }: { result: Stats; menu?: boolean }) {
+  const listed = result.agents.slice(0, SHOWN_AGENTS);
+  const more = result.agents.length - listed.length;
+  return (
+    listed.length > 0 && (
+      <ul
+        className={`${styles.spendList}${menu ? ` ${styles.spendMenuList}` : ""}`}
+        aria-label="By agent"
+      >
+        {listed.map((entry) => (
+          <li
+            key={`${entry.agent.key}:${entry.harness}`}
+            className={styles.spendRow}
+            aria-label={`${entry.agent.name}, ${spoken(entry.cost)}`}
+          >
+            <Avatar
+              src={entry.agent.picture}
+              alt=""
+              fallback={entry.agent.name}
+              size="small"
+              shape="squircle"
+            />
+            <span className={styles.name}>{entry.agent.name}</span>
+            <span className={styles.spendAmount}>{shown(entry.cost)}</span>
+          </li>
+        ))}
+        {more > 0 && (
+          <li className={`${styles.spendRow} ${styles.spendMore}`}>
+            {more} more
+          </li>
+        )}
+      </ul>
+    )
   );
 }
