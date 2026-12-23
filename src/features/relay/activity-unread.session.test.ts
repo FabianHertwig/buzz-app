@@ -722,27 +722,45 @@ function markable() {
   return { ...h, top, reply, dm, plain, unread, mark };
 }
 
-it("Mark as read clears the relay's unread mark only once nothing in that row is unread here", async () => {
+it("Mark as read reads the relay's row again only through what was read before the mark", async () => {
   const h = markable();
   await h.unread.ensure();
+  for (let i = 0; i < 8; i++) h.relay.write(applied(1));
   const earlier = message(h.peer, CHANNEL, "earlier", 13);
   h.receive([earlier]);
-  await h.unread.reading(CHANNEL).catchUp(h.plain.id);
   await h.mark(CHANNEL, earlier.id);
   await h.mark(CHANNEL, h.plain.id);
-  const row = () =>
-    h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`);
+  h.receive([message(h.peer, CHANNEL, "unseen", 20)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  const through = () =>
+    h.relay
+      .writes()
+      .flatMap(
+        (write) =>
+          (write.body as { intents: { type: string; message_id?: string }[] })
+            .intents,
+      )
+      .filter(({ type }) => type === "mark_through")
+      .map((intent) => intent.message_id);
   await h.unread.markMessageRead(CHANNEL, earlier.id);
-  expect(row()?.unread).toBe(true);
   await h.unread.markMessageRead(CHANNEL, h.plain.id);
-  expect(row()?.unread).toBe(false);
-  expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+  await vi.waitFor(() => expect(through()).toEqual([h.plain.id]));
 });
 
 it("a message marked unread here shows read once its row is read on another device", async () => {
   vi.useFakeTimers();
   const h = markable();
-  for (let i = 0; i < 2; i++) h.relay.write(applied(1));
+  h.relay.write(applied(1));
+  h.relay.write(
+    applied(1, [
+      {
+        ...conversationRow(CHANNEL, { preview: h.plain.id }),
+        unread_from: h.plain.id,
+      },
+    ]),
+  );
   await h.unread.ensure();
   await h.unread.reading(CHANNEL).catchUp(h.plain.id);
   await h.mark(CHANNEL, h.plain.id);
@@ -759,6 +777,13 @@ it("a message marked unread here shows read once its row is read on another devi
   await vi.advanceTimersByTimeAsync(60_000);
   expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(false);
   expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+  // A later message makes the row unread, not the old one again.
+  h.receive([message(h.peer, CHANNEL, "later", 20)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  expect(rowUnread(h.snapshot(), false, false)).toBe(true);
+  expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(false);
 });
 
 it("a DM message marked unread on this device stays in Activity and lights its row, though the relay lists the DM read", async () => {

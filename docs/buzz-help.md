@@ -507,6 +507,10 @@ if that desktop app is up and running.
   messages. Right-click one to mark it read or unread, or to follow or
   unfollow its thread.
   **Mute** on a conversation silences everything but mentions.
+- **Mark as unread** on a message keeps it unread while you stay in the
+  conversation. When read state comes from the relay, its channel or thread
+  also shows unread on your other devices, until you read it again on any of
+  them.
 - **Message alerts.** Clicking a mention, DM, thread reply or Solo chat alert
   opens the message with the cursor in its composer, or in the thread's reply
   box for a thread reply. Alerts come from every community Buzz is connected

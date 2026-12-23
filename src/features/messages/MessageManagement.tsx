@@ -36,8 +36,11 @@ import { PIN_KIND, refusedPinCommand, UNPIN_KIND } from "../relay/pins";
 import { RefusedPin } from "./RefusedPin";
 import { followUpQueue } from "./follow-up-queue";
 import { usePinnedMessages } from "./use-pins";
-import { MessageEditScope, useMessageEditScope } from "./MessageEditScope";
-import { useComposerScope } from "./composer-overlay";
+import {
+  MessageEditScope,
+  useMessageEditScope,
+  useShownThread,
+} from "./MessageEditScope";
 import { useAfterMessageMenuClose } from "./MessageActionBar";
 import { lastEditableMessage, useCloseAfterPaint } from "./useMessageEdit";
 import { readingDocumentActive } from "./use-reading";
@@ -179,7 +182,7 @@ export function useMessageDeletion() {
 export function useMessageKeyActions(session: RelaySession) {
   const management = useContext(Management);
   const editor = useMessageEditScope();
-  const viewRoot = useComposerScope()?.rootId;
+  const shownThread = useShownThread();
   return useMemo(() => {
     if (!management) return undefined;
     const joined = (row: ChannelMessage) => joinedChannel(row, session);
@@ -211,7 +214,7 @@ export function useMessageKeyActions(session: RelaySession) {
               channelId: row.channelId,
               messageId: row.id,
             },
-            viewRoot,
+            shownThread,
           )
           .catch((cause) =>
             management.report(
@@ -222,7 +225,7 @@ export function useMessageKeyActions(session: RelaySession) {
           );
       },
     };
-  }, [management, editor, session, viewRoot]);
+  }, [management, editor, session, shownThread]);
 }
 
 /** Your own messages and coordination between agents are never unread, so
@@ -534,7 +537,7 @@ export function MessageReadStateItem({
   session: RelaySession;
 }) {
   const management = useManagedMessage(row, session);
-  const viewRoot = useComposerScope()?.rootId;
+  const shownThread = useShownThread();
   const target = {
     kind: "message" as const,
     channelId: row.channelId,
@@ -553,7 +556,7 @@ export function MessageReadStateItem({
         void (
           unread
             ? session.unread.markMessageRead(row.channelId, row.id)
-            : session.unread.markUnreadLocal(target, viewRoot)
+            : session.unread.markUnreadLocal(target, shownThread)
         ).catch((cause) =>
           management.report(
             cause instanceof Error

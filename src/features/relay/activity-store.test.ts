@@ -432,6 +432,21 @@ test("a live message follows the contract's rule for each row", async () => {
   expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
 });
 
+test("a message you send leaves a row marked unread from a message unread", async () => {
+  const { store } = loaded([
+    { ...conversationRow(CHANNEL), unread_from: message.id },
+  ]);
+  await store.sync();
+  store.observe({
+    ...message,
+    id: hex("e"),
+    pubkey: ME,
+    own: true,
+    sentHere: true,
+  });
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(true);
+});
+
 test("your own message from elsewhere leaves its rows as they were, and the relay says whether it read them", async () => {
   const mine = { ...message, id: hex("e"), pubkey: ME, own: true };
   const rows = (unread: boolean) => [
@@ -1951,21 +1966,23 @@ test("flushHeld does not retry an older unknown mark_through superseded by a lat
 
   await store.send([
     through(CHANNEL, hex("a")),
+    { type: "mark_read", target: { channelId: CHANNEL }, messageId: hex("a") },
     {
       type: "mark_unread",
       target: { channelId: CHANNEL },
       messageId: hex("a"),
     },
   ]);
-  // Opposite-direction writes on the same scope serialize: batch 1 sends mark_through first,
-  // retries if unknown, and only sends mark_unread once mark_through settles.
-  relay.write({ outcomes: ["unknown"], rows: [] });
+  // Opposite-direction writes on the same scope serialize: batch 1 sends the reads first,
+  // retries one left unknown, and only sends mark_unread once they settle.
+  relay.write({ outcomes: ["unknown", "unknown"], rows: [] });
   store.setNipRsSettled(true);
   store.setCarried(true);
   await store.whenFlushed();
-  expect(store.heldCount).toBe(2);
-  expect(intentTypes(relay)).toEqual([["mark_through"]]);
+  expect(store.heldCount).toBe(3);
+  expect(intentTypes(relay)).toEqual([["mark_through", "mark_read"]]);
 
+  relay.write({ outcomes: ["applied", "unknown"], rows: [] });
   relay.write(applied(1));
   relay.write(applied(1, [conversationRow(CHANNEL, { unread: true })]));
   relay.read({ rows: [], totals: null, marker: "100.6" });
@@ -1973,8 +1990,9 @@ test("flushHeld does not retry an older unknown mark_through superseded by a lat
   await store.whenFlushed();
   expect(store.heldCount).toBe(0);
   expect(intentTypes(relay)).toEqual([
-    ["mark_through"],
-    ["mark_through"],
+    ["mark_through", "mark_read"],
+    ["mark_through", "mark_read"],
+    ["mark_read"],
     ["mark_unread"],
   ]);
 

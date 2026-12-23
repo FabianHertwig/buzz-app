@@ -83,7 +83,7 @@ export type ActivityRow = Readonly<{
   preview: Readonly<{ id: string; pubkey: string; createdAt: number }> | null;
   unread: boolean;
   muted: boolean;
-  /** The message the row was marked unread from, until it is next read. */
+  /** The message the relay lists the row as marked unread from. */
   unreadFrom?: string;
 }>;
 /** Unread rows of each kind over the whole list; `mention` stops at 99. */

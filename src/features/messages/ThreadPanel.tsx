@@ -3351,7 +3351,7 @@ function ThreadMessages({
   const latestReply = newestReply(() => true);
   const latestPublic = newestReply((row) => row.audience !== "agents");
   return (
-    <MessageEditScope>
+    <MessageEditScope threadRootId={knownRoot}>
       {!body && !localOnly && (
         <Reading
           session={session}

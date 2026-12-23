@@ -105,7 +105,6 @@ function nipRs() {
       catchUp: async () => true,
       dispose() {},
     }),
-    attention: () => ({ status: "eligible", unread: true, viewing: false }),
     markChannelRead: vi.fn(ok),
     markTimelineRead: vi.fn(ok),
     markAllChannelsRead: vi.fn(async () => []),
@@ -890,7 +889,7 @@ test("ordinary non-broadcast DM thread reply stays unread in Activity when the D
   expect(dmItem?.unreadCount).toBeGreaterThan(0);
 });
 
-test("thread and root-message snapshots honor relay row state", async () => {
+test("thread and root-message snapshots honor relay row state while preserving device-local marks", async () => {
   const root = message(peer, CHANNEL, "root mention", 10);
   const reply = message(peer, CHANNEL, "reply", 11, [
     ["e", root.id, "", "reply"],
@@ -919,7 +918,7 @@ test("thread and root-message snapshots honor relay row state", async () => {
     channelId: CHANNEL,
     rootId: unreadRoot.id,
   };
-  const baseThread: UnreadSnapshot = {
+  let baseThread: UnreadSnapshot = {
     target: threadTarget,
     observedCount: 2,
     attentionCount: 2,
@@ -927,7 +926,7 @@ test("thread and root-message snapshots honor relay row state", async () => {
     freshness: "observed",
     manual: "local-only",
   };
-  const baseRoot: UnreadSnapshot = {
+  let baseRoot: UnreadSnapshot = {
     target: rootTarget,
     observedCount: 1,
     attentionCount: 1,
@@ -979,6 +978,26 @@ test("thread and root-message snapshots honor relay row state", async () => {
     attentionCount: 0,
     manual: "none",
   });
+
+  // Device-local reply marks survive a relay-read thread row.
+  baseThread = {
+    ...baseThread,
+    marked: Object.freeze({ count: 1, attention: 1 }),
+  };
+  expect(h.unread.snapshot(threadTarget)).toMatchObject({
+    observedCount: 1,
+    attentionCount: 1,
+    manual: "none",
+    row: { observedCount: 1, attentionCount: 1, markedCount: 0 },
+  });
+
+  // Device-local root marks survive a relay-read thread row.
+  baseRoot = {
+    ...baseRoot,
+    manual: "local-only",
+    marked: Object.freeze({ count: 1, attention: 1 }),
+  };
+  expect(h.unread.snapshot(rootTarget)).toBe(baseRoot);
 
   // Relay-unread thread projects row unread without inflating top-level
   // observedCount (so ThreadPanel does not page for locally absent replies).

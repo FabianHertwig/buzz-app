@@ -279,11 +279,7 @@ function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
     }
     case "mark_unread":
       // A muted row is never unread; the flag shows once it is unmuted.
-      return {
-        ...row,
-        unread: !row.muted,
-        ...(intent.messageId ? { unreadFrom: intent.messageId } : {}),
-      };
+      return { ...row, unread: !row.muted };
     case "set_state":
       return intent.state === "muted"
         ? { ...row, muted: true, unread: false }
@@ -462,7 +458,8 @@ class ActivityList {
   }
 
   /** Applies a live message and returns the listed rows it changed. Someone
-   * else's makes an unmuted row unread, and one you sent here reads it. Your
+   * else's makes an unmuted row unread, and one you sent here reads it unless
+   * it was marked unread. Your
    * own from elsewhere leaves unread alone: if you posted it on another device
    * it read the row, but if the relay sent it at its scheduled time it did
    * not. */
@@ -480,7 +477,7 @@ class ActivityList {
     if (!row || row.channelId !== message.channelId) return;
     const { id, pubkey, createdAt } = message;
     const unread = message.own
-      ? row.unread && !message.sentHere
+      ? row.unread && (!message.sentHere || !!row.unreadFrom)
       : row.unread || !row.muted;
     const next = { ...row, at, preview: { id, pubkey, createdAt }, unread };
     this.put(next, true);
@@ -1144,7 +1141,7 @@ export class ActivityStore {
       return pageRow;
     let unread = pageRow.unread;
     if (marked) unread = definite.unread;
-    else if (definite?.state === "read") unread = false;
+    else if (definite?.state === "read") unread &&= !!pageRow.unreadFrom;
     else if (definite?.state === "unread" && pageId !== definite.messageId)
       unread = true;
     const merged = { ...pageRow, unread: unread && !pageRow.muted };
@@ -1790,15 +1787,15 @@ export class ActivityStore {
   }
 
   /** Up to `ACTIVITY_MAX_INTENTS` held marks, stopping before an opposite-
-   * direction change (`mark_through` <-> `mark_unread`) on the same scope so
-   * read position settles before a following unread flag (or vice versa). */
+   * direction change (a read <-> `mark_unread`) on the same scope so read
+   * position settles before a following unread flag (or vice versa). */
   private batchSize() {
     const scopeDir = new Map<string, "read" | "unread">();
     let take = 0;
     for (const { intent } of this.held) {
       if (take === ACTIVITY_MAX_INTENTS) break;
       const dir =
-        intent.type === "mark_through"
+        intent.type === "mark_through" || intent.type === "mark_read"
           ? "read"
           : intent.type === "mark_unread"
             ? "unread"
