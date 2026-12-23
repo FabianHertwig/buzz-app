@@ -6404,6 +6404,19 @@ export function createUnread({
       const entry = byId.get(id);
       return entry && agentMention(entry) ? "mention" : "quiet";
     },
+    /** Whether a thread, or without `rootId` a channel's timeline, still
+     * retains an agent's message classified quiet. */
+    hasAgentQuiet(channelId: string, rootId?: string) {
+      indexEvidence();
+      return (byChannel.get(channelId) ?? []).some(
+        (entry) =>
+          entry.agentQuiet &&
+          !agentMention(entry) &&
+          (rootId
+            ? (entry.rootId ?? entry.threadRootId) === rootId
+            : !entry.threadRootId || entry.broadcast),
+      );
+    },
     /** When the channel's newest retained message that is not quiet was
      * posted: agents' messages where agents are quiet and agents-audience
      * coordination are skipped, a mention that still counts is not. */

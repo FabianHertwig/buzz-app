@@ -321,6 +321,46 @@ test("a DM the relay lists unread shows unread, and one it lists read shows read
   expect(h.unread.inbox().items.map((item) => item.id)).toEqual([DM, OTHER_DM]);
 });
 
+test("a thread or Solo chat the relay lists unread shows unread, and items it can't name stay read", async () => {
+  const SOLO = "6c3d4e5f-6a7b-4c8d-9e0f-1a2b3c4d5e6f";
+  const soloRow = (unread: boolean) =>
+    conversationRow(SOLO, { kind: "solo", unread });
+  const h = await setup(
+    [],
+    [
+      conversationRow(CHANNEL, { unread: true }),
+      soloRow(true),
+      threadRow(ROOT_A, CHANNEL, { unread: true }),
+      threadRow(ROOT_B, SOLO, { unread: false }),
+    ],
+  );
+  const read = (item: InboxItem, fields: Partial<InboxItem> = {}) =>
+    ({ ...item, unreadCount: 0, ...fields }) as InboxItem;
+  const single = (channelId: string, messageId: string) => ({
+    id: messageId,
+    target: { kind: "message", channelId, messageId } as const,
+  });
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [
+      read(inboxItem(CHANNEL, ROOT_A)),
+      // Its thread's root is not loaded here.
+      read(inboxItem(CHANNEL), {
+        ...single(CHANNEL, hex("7")),
+        rootId: ROOT_A,
+      }),
+      read(inboxItem(SOLO), { ...single(SOLO, hex("8")), timeline: true }),
+      // The channel's row doesn't say which message is unread, and the Solo
+      // chat's doesn't speak for its threads.
+      read(inboxItem(CHANNEL), single(CHANNEL, hex("9"))),
+      read(inboxItem(SOLO, ROOT_B)),
+    ],
+  });
+  await h.loaded();
+  expect(unreadIds(h.unread)).toEqual([ROOT_A, hex("7"), hex("8")]);
+});
+
 test("live messages count only the relay's eligible kinds", () => {
   const event = message(peer, CHANNEL, "hello", 5);
   expect(liveMessage(event, me.pubkey)?.channelId).toBe(CHANNEL);
@@ -1163,6 +1203,36 @@ test("markTimelineRead always sends the relay row's preview, even behind 4 fast-
   expect(
     h.sent[0]?.map((intent) => ("messageId" in intent ? intent.messageId : "")),
   ).toContain(honestLatest.id);
+});
+
+test("markTimelineRead leaves a message that becomes a listed thread's root during the save unread", async () => {
+  const shown = message(peer, CHANNEL, "shown", 1796742800);
+  const arriving = message(peer, CHANNEL, "arriving", 1796742805);
+  const h = await setup(
+    [shown, arriving],
+    [conversationRow(CHANNEL, { unread: true, preview: arriving.id })],
+  );
+  await h.loaded();
+  const before = h.base.inbox();
+  const save = h.base.markTimelineRead;
+  h.base.markTimelineRead = async (channelId, messageIds) => {
+    const item = {
+      ...inboxItem(CHANNEL, arriving.id),
+      messageIds: [arriving.id],
+    };
+    h.base.inbox = () => ({ ...before, items: [...before.items, item] });
+    return save(channelId, messageIds);
+  };
+  await h.unread.markTimelineRead(CHANNEL, [shown.id]);
+  expect(h.sent).toEqual([
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: shown.id,
+      },
+    ],
+  ]);
 });
 
 test("Mark all as read on a cold list returns at once, then sends the relay marks once the list loads", async () => {

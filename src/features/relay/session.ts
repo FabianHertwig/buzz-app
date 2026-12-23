@@ -2521,6 +2521,35 @@ export function createRelaySession(
         viewer: transport?.viewer ?? "",
         event: unread.event,
         projection: unread.messageProjection,
+        ...(quietAgents && {
+          quietAgents: {
+            suppress({ kind, channelId, rootId, preview }) {
+              const classification = preview && unread.agentQuiet(preview.id);
+              if (classification) return classification === "quiet";
+              // A missing Solo preview can be a broadcast from any thread.
+              const named =
+                kind === "solo"
+                  ? quietAgents.names(channelId)
+                  : !!quietAgents.match(channelId, rootId);
+              if (named && (!preview || !unread.event(preview.id))) return true;
+              // Your scheduled post can replace a quiet preview without
+              // reading the row, which stays quiet while it holds a quiet
+              // post, even after the plugin stops listing it. Elsewhere, a
+              // row your own message previews can be one you marked unread on
+              // another device.
+              return (
+                preview?.pubkey === transport?.viewer &&
+                (named || unread.hasAgentQuiet(channelId, rootId))
+              );
+            },
+            onChange(listener) {
+              stopActivityQuiet.push(
+                unread.subscribeQuietAgents(listener),
+                quietAgents.subscribe(listener),
+              );
+            },
+          },
+        }),
         display: activityMode === "on" ? "relay" : "local",
         connection: () => liveGeneration,
         markChannelsReadThrough: unread.markChannelsReadThrough,

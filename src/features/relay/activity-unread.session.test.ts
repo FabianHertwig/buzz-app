@@ -1674,6 +1674,94 @@ it("Activity lists unread conversations whose messages the newest sample missed,
   );
 });
 
+it("a thread and a Solo chat read here show unread once the relay lists them unread again, until read again", async () => {
+  vi.useFakeTimers();
+  const h = behindBusyChannels(CARRIED_FLAGS);
+  const listed = () => h.unread().map(({ preview }) => preview);
+  const read = async () => {
+    const [chat, , reply] = h.unread();
+    if (!chat || !reply) throw new Error("not listed");
+    await h.session.unread.markReadThrough(reply.readThrough);
+    await h.session.unread.markTimelineRead("chat", chat.messageIds);
+    await h.session.unread.prepareChannelRead(DM)();
+  };
+  await h.session.unread.ensure();
+  h.show();
+  await vi.advanceTimersByTimeAsync(1_000);
+  const all = ["quiet result", "quiet hello", "quiet answer"];
+  expect(listed()).toEqual(all);
+  await read();
+  expect(listed()).toEqual([]);
+  // This relay's next list still has every row unread, as after a Mark as
+  // unread on another device.
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(listed()).toEqual(all);
+  await read();
+  expect(listed()).toEqual([]);
+});
+
+it("Mark as read clears a thread whose newest arrival has an older author time than the reply read before it", async () => {
+  const h = behindBusyChannels(CARRIED_FLAGS);
+  const late = message(h.peer, CHANNEL, "written offline", 11, [
+    ["e", h.root.id, "", "reply"],
+  ]);
+  h.upstream.extra.push(late);
+  h.upstream.rows = [threadRow(h.root.id, CHANNEL, { preview: late.id })];
+  await h.session.unread.ensure();
+  h.show();
+  h.receive([h.root, h.reply, late]);
+  await vi.waitFor(() =>
+    expect(h.unread()).toMatchObject([
+      { messageIds: expect.arrayContaining([h.reply.id, late.id]) },
+    ]),
+  );
+  const [row] = h.unread();
+  if (!row) throw new Error("not listed");
+  for (const save of h.session.unread.prepareReadThrough(row.readThrough))
+    await save();
+  const target = { channel_id: CHANNEL, root_id: h.root.id };
+  await vi.waitFor(() =>
+    expect(h.marks).toEqual(
+      [h.reply.id, late.id].map((message_id) => ({
+        type: "mark_through",
+        target,
+        message_id,
+      })),
+    ),
+  );
+});
+
+it("Mark as read clears a Solo chat whose newest message is the root of a thread listed on its own", async () => {
+  const h = behindBusyChannels(CARRIED_FLAGS);
+  const top = message(h.peer, "chat", "a new topic", 20);
+  const tag = message(h.peer, "chat", "hi @viewer", 21, [
+    ["e", top.id, "", "reply"],
+    ["p", h.viewer.pubkey],
+  ]);
+  h.upstream.extra.push(top, tag);
+  h.upstream.rows = [
+    conversationRow("chat", { kind: "solo", preview: top.id }),
+    threadRow(top.id, "chat", { preview: tag.id }),
+  ];
+  await h.session.unread.ensure();
+  h.show();
+  h.receive([h.solo, top, tag]);
+  await vi.waitFor(() => expect(h.unread()).toHaveLength(2));
+  const chat = h.unread().find((item) => item.timeline);
+  if (!chat) throw new Error("not listed");
+  expect(chat.messageIds).toEqual([h.solo.id]);
+  await h.session.unread.markTimelineRead("chat", chat.messageIds);
+  await vi.waitFor(() =>
+    expect(h.marks).toContainEqual({
+      type: "mark_through",
+      target: { channel_id: "chat" },
+      message_id: top.id,
+    }),
+  );
+  // Its thread is still unread.
+  expect(h.unread()).toMatchObject([{ target: { rootId: top.id } }]);
+});
+
 it("without an Activity subscriber, a missed thread tag still follows for background alerts and later Activity", async () => {
   const h = behindBusyChannels(CARRIED_FLAGS);
   const tagRoot = message(h.peer, CHANNEL, "tagged thread", 16);
