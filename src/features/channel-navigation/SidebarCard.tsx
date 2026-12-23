@@ -442,9 +442,11 @@ function CardContents({
       Body && (
         <Card value={state}>
           {/* A tall body scrolls inside its card instead of pushing the cards
-          below it away. */}
+          below it away. A resizable one is clipped by its grip instead. */}
           <div
-            className={styles.contributionCardBody}
+            className={
+              entry.resizable ? undefined : styles.contributionCardBody
+            }
             data-contribution-body=""
           >
             {/* A body that suspends waits in its own card, not the sidebar's. */}
@@ -467,6 +469,7 @@ function CardContents({
       openDestination,
       active,
       entry.header,
+      entry.resizable,
       setMenuActions,
     ],
   );
@@ -517,6 +520,8 @@ function CardContents({
       icon={entry.icon}
       headerActions={actions}
       headerNotice={notice}
+      heightScope={entry.resizable ? sidebarScope : undefined}
+      ordersRows={false}
     >
       {body}
     </DroppableSidebarSection>
@@ -681,7 +686,11 @@ function PlainSidebarCardRow({
   }, [selected]);
   const trimmedSubtitle = subtitle?.trim();
   return (
-    <div ref={item} className={styles.contributionNavigationItem}>
+    <div
+      ref={item}
+      className={styles.contributionNavigationItem}
+      data-card-row=""
+    >
       <SpringLoadedNavigationItem
         data-sidebar-row-id={rowId}
         data-sidebar-channel-id={wholeChannel ? rowId : undefined}

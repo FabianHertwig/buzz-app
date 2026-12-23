@@ -97,6 +97,7 @@ export function SidebarSection({
   channelCount,
   removalFocus,
   heightScope,
+  ordersRows = true,
   iconView = false,
   unpadded = false,
   rename,
@@ -127,6 +128,8 @@ export function SidebarSection({
   removalFocus?: (() => HTMLElement | null | undefined) | undefined;
   /** Where a card remembers the height its grip was left at; omit to fit. */
   heightScope?: string | undefined;
+  /** False when the card's owner orders its rows, so no Unreads first. */
+  ordersRows?: boolean;
   /** Offer showing the card's rows as identity tiles instead of names. */
   iconView?: boolean;
   /** Let the card's body sit flush against the left, right and bottom edges. */
@@ -196,13 +199,14 @@ export function SidebarSection({
   );
   const unreadsFirst = useSidebarUnreadsFirst(heightScope)(sectionKey);
   // The menu unmounts while hidden, so it must not reopen when shown again.
-  const unreadsFirstChoice = heightScope
-    ? {
-        on: unreadsFirst,
-        set: (on: boolean) =>
-          setSidebarUnreadsFirst(heightScope, sectionKey, on),
-      }
-    : undefined;
+  const unreadsFirstChoice =
+    heightScope && ordersRows
+      ? {
+          on: unreadsFirst,
+          set: (on: boolean) =>
+            setSidebarUnreadsFirst(heightScope, sectionKey, on),
+        }
+      : undefined;
   const displayChoice =
     iconView && heightScope ? { value: display, set: setDisplay } : undefined;
   // View choices stay reachable when the card's own actions are hidden.

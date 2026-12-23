@@ -218,6 +218,8 @@ export type SidebarCardContribution =
       header?: false;
       /** False removes host frame padding so the body sits flush against the card's rounded edges. Absent on older hosts, which draw default padding. */
       padding?: false;
+      /** True gives the body's rows the resize grip and See all of Buzz's own cards. Absent on older hosts, which scroll a tall body. */
+      resizable?: true;
       component: ComponentType<SidebarCardBodyProps>;
       soloRegion?: never;
     }>
@@ -233,6 +235,7 @@ export type SidebarCardContribution =
       collapsible?: never;
       header?: never;
       padding?: never;
+      resizable?: never;
       component?: never;
     }>;
 
@@ -257,6 +260,8 @@ export type SidebarSections = Readonly<{
   soloRegionCards?: true;
   /** A card body gets `setMenuActions` for its header's More actions menu. */
   cardMenuActions?: true;
+  /** `registerCard` accepts `resizable: true` for the host's grip and See all. */
+  resizableCards?: true;
   /** `Row` accepts `{ conversation, subtitle }` for host-drawn conversation rows. */
   conversationRows?: true;
   /** `registerCard` accepts `state` (visibility and header metadata) and `collapsible: false`. */
@@ -341,6 +346,7 @@ export class SidebarSectionsService extends Service implements SidebarSections {
   readonly version = 1 as const;
   readonly soloRegionCards = true as const;
   readonly cardMenuActions = true as const;
+  readonly resizableCards = true as const;
   readonly conversationRows = true as const;
   readonly cardLifecycle = true as const;
 
@@ -408,10 +414,11 @@ export class SidebarSectionsService extends Service implements SidebarSections {
         card.state !== undefined ||
         card.collapsible !== undefined ||
         card.header !== undefined ||
-        card.padding !== undefined
+        card.padding !== undefined ||
+        card.resizable !== undefined
       )
         throw new Error(
-          "A Solo region sidebar card cannot also set component, actions, state, collapsible, header or padding",
+          "A Solo region sidebar card cannot also set component, actions, state, collapsible, header, padding or resizable",
         );
       const token = soloRegionHandleToken(card.soloRegion);
       if (!token)
@@ -464,6 +471,10 @@ export class SidebarSectionsService extends Service implements SidebarSections {
       throw new Error(
         "A sidebar card's state needs snapshot and subscribe functions",
       );
+    if (card.resizable !== undefined && card.resizable !== true)
+      throw new Error("A sidebar card's resizable must be true or left out");
+    if (card.header === false && card.resizable)
+      throw new Error("A sidebar card without a header can't be resizable");
     if (card.header === false && card.actions?.length)
       throw new Error("A sidebar card without a header has no header actions");
     this.cards.register(this.ctx, card);

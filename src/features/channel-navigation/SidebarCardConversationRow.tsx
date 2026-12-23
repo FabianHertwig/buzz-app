@@ -681,7 +681,11 @@ export function SidebarCardConversationRow({
 
   if (renaming) {
     return (
-      <div ref={root} className={styles.contributionNavigationItem}>
+      <div
+        ref={root}
+        className={styles.contributionNavigationItem}
+        data-card-row=""
+      >
         <SoloChatName
           session={session}
           id={channel.id}
@@ -879,7 +883,11 @@ export function SidebarCardConversationRow({
   const trimmedSubtitle = subtitle?.trim();
 
   return (
-    <div ref={root} className={styles.contributionNavigationItem}>
+    <div
+      ref={root}
+      className={styles.contributionNavigationItem}
+      data-card-row=""
+    >
       <ChannelSidebarRow
         channel={channel}
         rowIdentity={rowIdentity}

@@ -353,6 +353,44 @@ test.describe("plugin sidebar contributions", () => {
   );
 
   appTest(
+    "a resizable card's rows resize with the grip and open on their own page",
+    async ({ page, app }) => {
+      await page.addInitScript(() => {
+        window.fixtureResizableCard = true;
+      });
+      await page.goto(app.origin);
+      await openPage(page, "Messages");
+      const card = page.locator(
+        '[data-sidebar-section="plugin:fixture.sidebar-sections/reading"]',
+      );
+      const grip = card.getByRole("separator", { name: "Resize Reading list" });
+      await expect(grip).toHaveAttribute("aria-valuenow", "7");
+      await grip.scrollIntoViewIfNeeded();
+      const box = await grip.boundingBox();
+      const row = await card
+        .getByRole("button", { name: "Article 1", exact: true })
+        .boundingBox();
+      if (!box || !row) throw new Error("Resizable card bounds unavailable");
+      const x = box.x + box.width / 2;
+      const y = box.y + box.height / 2;
+      await page.mouse.move(x, y);
+      await page.mouse.down();
+      await page.mouse.move(x, y - row.height * 2, { steps: 4 });
+      await page.mouse.up();
+      await expect(grip).toHaveAttribute("aria-valuenow", "5");
+
+      await card.getByRole("button", { name: /^See all/ }).click();
+      const back = page.getByRole("button", { name: "Back from Reading list" });
+      await expect(back).toBeVisible();
+      const last = page.getByRole("button", { name: "Article 20" });
+      await last.scrollIntoViewIfNeeded();
+      await expect(last).toBeInViewport();
+      await back.click();
+      await expect(grip).toHaveAttribute("aria-valuenow", "5");
+    },
+  );
+
+  appTest(
     "renders unpadded headerless and titled cards flush against the card edges",
     async ({ page, app }) => {
       await page.addInitScript(() => {

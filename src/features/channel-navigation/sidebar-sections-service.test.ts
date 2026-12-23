@@ -245,7 +245,9 @@ it("scopes soloRegion sidebar cards to the owning plugin's non-composing handle"
       soloRegion: owned.handle,
       component: () => null,
     } as never),
-  ).toThrow(/component, actions, state, collapsible, header or padding/);
+  ).toThrow(
+    /component, actions, state, collapsible, header, padding or resizable/,
+  );
   expect(() =>
     alphaCtx.sidebarSections?.registerCard?.({
       id: "unpadded-solo",
@@ -253,7 +255,9 @@ it("scopes soloRegion sidebar cards to the owning plugin's non-composing handle"
       soloRegion: owned.handle,
       padding: false,
     } as never),
-  ).toThrow(/component, actions, state, collapsible, header or padding/);
+  ).toThrow(
+    /component, actions, state, collapsible, header, padding or resizable/,
+  );
   expect(() =>
     alphaCtx.sidebarSections?.registerCard?.({
       id: "stateful-solo",
@@ -261,7 +265,9 @@ it("scopes soloRegion sidebar cards to the owning plugin's non-composing handle"
       soloRegion: owned.handle,
       state: { snapshot: () => ({}), subscribe: () => () => {} },
     } as never),
-  ).toThrow(/component, actions, state, collapsible, header or padding/);
+  ).toThrow(
+    /component, actions, state, collapsible, header, padding or resizable/,
+  );
   expect(() =>
     alphaCtx.sidebarSections?.registerCard?.({
       id: "fixed-solo",
@@ -269,7 +275,9 @@ it("scopes soloRegion sidebar cards to the owning plugin's non-composing handle"
       soloRegion: owned.handle,
       collapsible: false,
     } as never),
-  ).toThrow(/component, actions, state, collapsible, header or padding/);
+  ).toThrow(
+    /component, actions, state, collapsible, header, padding or resizable/,
+  );
 
   const active = vi
     .spyOn(solo.root.pluginStatus, "isActive")

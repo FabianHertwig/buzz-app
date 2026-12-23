@@ -616,6 +616,20 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             title: "Builds",
             component: MenuCardFixture,
           });
+        if (window.fixtureResizableCard)
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "reading",
+            title: "Reading list",
+            resizable: true,
+            component: ({ Row }) =>
+              Array.from({ length: 20 }, (_, index) => (
+                <Row
+                  key={index}
+                  label={`Article ${index + 1}`}
+                  destination={{ version: 1, kind: "home" }}
+                />
+              )),
+          });
         if (window.fixtureUnpaddedCards) {
           ctx.reflect.get("sidebarSections")?.registerCard?.({
             id: "bleed-scene",
