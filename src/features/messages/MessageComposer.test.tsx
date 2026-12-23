@@ -26570,6 +26570,85 @@ describe.each([
   },
 );
 
+describe.each([true, false])(
+  "with a saved thread draft opened in a second window (Strict Mode %s)",
+  (strict) => {
+    beforeEach(() => {
+      composerStrictMode = strict;
+    });
+    afterEach(() => {
+      composerStrictMode = true;
+    });
+    it.each([
+      ["someone else's message", onBob],
+      ["the thread's own box", noTarget],
+    ] as const)(
+      "keeps the saved tag when the second window opens on %s, and when it is hidden and shown again",
+      async (_name, other) => {
+        const a = mount({ threadRootId: "root", ...onHoney });
+        a.setProfiles(honeyAgent);
+        await a.user.type(a.input(), "thanks");
+        act(() => a.input().blur());
+        await settle();
+        const saved = threadDraft();
+        expect(saved).toMatchObject({
+          recipients: [{ pubkey: first.pubkey, seededFor: "honey" }],
+        });
+        const b = mount({
+          session: a.session,
+          threadRootId: "root",
+          ...other,
+        });
+        b.setProfiles(honeyAgent);
+        await settle();
+        expect(b.input().value.trim()).toBe("thanks");
+        expect(threadDraft()).toEqual(saved);
+        b.present(false);
+        b.present(true);
+        await settle();
+        expect(b.input().value.trim()).toBe("thanks");
+        expect(threadDraft()).toEqual(saved);
+        expect(a.input().value).toContain("@Honey");
+        expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+        await a.user.click(
+          within(a.container).getByRole("button", { name: "Send message" }),
+        );
+        expect(sentReply(a)).toMatchObject({
+          mentions: [first.pubkey],
+          parent: "honey",
+        });
+      },
+    );
+  },
+);
+
+it("clears a second window opened on a saved thread draft, without a conflict, when the first sends before the save delay ends", async () => {
+  const a = mount({ threadRootId: "root", ...onHoney });
+  a.setProfiles(honeyAgent);
+  await a.user.type(a.input(), "thanks");
+  act(() => a.input().blur());
+  await settle();
+  const b = mount({ session: a.session, threadRootId: "root", ...noTarget });
+  b.setProfiles(honeyAgent);
+  expect(b.input().value.trim()).toBe("thanks");
+  await a.user.click(
+    within(a.container).getByRole("button", { name: "Send message" }),
+  );
+  expect(sentReply(a)).toMatchObject({
+    mentions: [first.pubkey],
+    parent: "honey",
+  });
+  await settle();
+  expect(b.input().value.trim()).toBe("");
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Load saved draft" }),
+  ).not.toBeInTheDocument();
+  // The swap was no edit of the viewer's, so a page default still fills it.
+  b.setWorkspaceDefault(first.pubkey);
+  expect(b.input()).toHaveValue("@Honey ");
+});
+
 it("saves the other window's tag once the viewer edits there, and the first window follows without saving back", async () => {
   const a = mount({ threadRootId: "root", ...onHoney });
   a.setProfiles(honeyAgent);
@@ -26709,3 +26788,64 @@ it("still notifies an agent renamed since Buzz tagged it, when the reply moves t
     parent: "honey-2",
   });
 });
+
+it.each(["Save changes", "Cancel edit"])(
+  "keeps a removed tag off the thread's draft through a scheduled edit closed with %s",
+  async (close) => {
+    const h = mount({ threadRootId: "root", ...onThread });
+    const edit = vi.fn(async () => {});
+    const schedules = { status: "ready", schedules: [] };
+    h.retarget({
+      session: {
+        ...h.session,
+        messages: { ...h.session.messages, replyTemplate: () => ({}) },
+        scheduledSends: {
+          subscribe: () => () => {},
+          snapshot: () => schedules,
+          limits: { accepting: true, window: 60, maxAhead: 86400 * 30 },
+          refresh: async () => {},
+          edit,
+        },
+      } as unknown as RelaySession,
+    });
+    h.setProfiles(honeyAgent);
+    removeHoney();
+    const at = Math.floor(Date.now() / 1000) + 3600;
+    act(() =>
+      requestScheduledEdit({
+        id: "a".repeat(32),
+        eventId: "e",
+        createdAt: at - 3600,
+        generation: 1,
+        state: "pending",
+        sendAt: at,
+        channelId: "channel",
+        rootId: "root",
+        message: {
+          id: "m",
+          pubkey: "p",
+          created_at: at,
+          kind: 9,
+          tags: [
+            ["h", "channel"],
+            ["e", "root", "", "root"],
+          ],
+          content: "later",
+        },
+      }),
+    );
+    await h.user.type(h.input(), "!");
+    await h.user.click(screen.getByRole("button", { name: close }));
+    await waitFor(() =>
+      expect(
+        screen.queryByText(/Editing message scheduled for/),
+      ).not.toBeInTheDocument(),
+    );
+    expect(edit).toHaveBeenCalledTimes(close === "Save changes" ? 1 : 0);
+    h.retarget(onBob);
+    h.retarget(onThread);
+    await h.user.type(h.input(), "yo");
+    await h.user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(sentReply(h, -1)).toMatchObject({ text: "yo", mentions: [] });
+  },
+);

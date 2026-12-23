@@ -1218,6 +1218,8 @@ function Composer({
   // While Buzz swaps its own tags: "shown" when only a draft loaded here asked
   // for it, so the swap shows without being saved over the other window's.
   const swapping = useRef<"saved" | "shown" | false>(false);
+  // The draft as such an unsaved swap left it on screen; an edit clears it.
+  const shownSwap = useRef<string | undefined>(undefined);
   const chatCards = value.chatCards;
   const gifs = value.gifs;
   const editorDraft = useMemo(() => {
@@ -2493,6 +2495,7 @@ function Composer({
     edited.current = false;
     // A replacement from storage is not this editor's automatic prefill.
     automaticTag.current = undefined;
+    shownSwap.current = undefined;
     valueRef.current = next;
     updateDraft(next);
     input.current?.reset(next);
@@ -5538,8 +5541,9 @@ function Composer({
       // addresses no one is tagged for it again.
       autoTagged.current =
         pluginDefault && !followUp.recipients.length ? undefined : draftKey;
-      // What the viewer removed was for the message sent: the next starts over.
-      seedDeclined.current.clear();
+      // What the viewer removed was for the message sent: the next starts
+      // over. Saving a scheduled edit sent nothing of the draft's.
+      if (!replaced) seedDeclined.current.clear();
       adoptPrefill(followUp);
       if (id) onSend?.(id);
       if (replaced) {
@@ -6306,6 +6310,15 @@ function Composer({
                     automaticTag.current === JSON.stringify(next)
                   )
                     return;
+                  // Or a swap Buzz showed without saving: that is no edit.
+                  if (
+                    !swapping.current &&
+                    shownSwap.current !== undefined &&
+                    shownSwap.current === JSON.stringify(next)
+                  )
+                    return;
+                  const shown = swapping.current === "shown";
+                  shownSwap.current = shown ? JSON.stringify(next) : undefined;
                   setPasteTooLong(false);
                   // A clear back to the agents Buzz tags here is this
                   // composer's own prefill again, as after a send: nothing is
@@ -6374,14 +6387,13 @@ function Composer({
                           declined(item).delete(item.pubkey);
                     }
                     automaticTag.current = undefined;
-                    viewerEdited.current = draftKey;
+                    // A swap only a loaded draft asked for is no edit of the
+                    // viewer's: it is not saved, and nobody is typing.
+                    if (!shown) viewerEdited.current = draftKey;
                   }
-                  saveDraft(
-                    next,
-                    swapping.current === "shown" ? "prefill" : "editor",
-                  );
+                  saveDraft(next, shown ? "prefill" : "editor");
                   completion.observe(true);
-                  if (textChanged && next.text.trim()) notifyTyping();
+                  if (!shown && textChanged && next.text.trim()) notifyTyping();
                 }}
                 onFormatsChange={setActiveFormats}
                 onEditLink={setLinkEdit}
