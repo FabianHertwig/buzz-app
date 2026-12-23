@@ -99,9 +99,6 @@ const CHECK_MAX_WAIT_FACTOR = 1.5;
 /** Spread added to live-deletion checks so deleting the latest message in a
  * large channel does not trigger a synchronized fleet read burst. */
 export const DELETION_CHECK_JITTER_MS = 2_000;
-/** Cap on deleted message IDs tracked during a single in-flight read; past it,
- * a follow-up check runs unconditionally once the read finishes. */
-const DELETED_DURING_READ_LIMIT = 4_096;
 /** Signals of this client's latest writes it remembers, so it can tell them
  * from another device's; forgetting one costs one extra read. */
 export const OWN_SIGNALS_MAX = 16;
@@ -534,14 +531,6 @@ type LiveRowUpdate = {
       }>;
 };
 
-type DeletedDuringRead = {
-  ids: Set<string>;
-  /** True when the ID cap overflowed or a live override in `liveDuringRead`
-   * was discarded (which may have overwritten an earlier surviving live
-   * message during the same read). */
-  mustCheck: boolean;
-};
-
 export class ActivityStore {
   private readonly host: ActivityApiHost;
   private readonly storage: ActivityStorage;
@@ -611,7 +600,10 @@ export class ActivityStore {
   private liveDuringRead: Map<string, LiveRowUpdate> | undefined;
   /** Deleted target IDs observed while a read is in flight, checked against
    * the resulting rows when that read applies. */
-  private deletedDuringRead: DeletedDuringRead | undefined;
+  private deletedDuringRead: Set<string> | undefined;
+  /** Set when an in-flight read discarded a `liveDuringRead` override or
+   * exceeded the per-read deleted ID cap, forcing a follow-up check. */
+  private discardedLiveDuringRead = false;
   private staleSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private staleSyncAt = 0;
   private flushingHeld = false;
@@ -1233,32 +1225,16 @@ export class ActivityStore {
     const readSeq = ++this.readSeq;
     if (!isCheck) this.covering = readSeq;
     const live = new Map<string, LiveRowUpdate>();
-    const deleted: DeletedDuringRead = { ids: new Set(), mustCheck: false };
     this.liveDuringRead = live;
-    this.deletedDuringRead = deleted;
     try {
       if (list.marker !== null) {
         const sinceSeq = ++this.sinceStarted;
         const page = await this.readPage({ since: list.marker });
         if (shouldDrop())
-          return {
-            list,
-            sinceSeq,
-            readSeq,
-            page,
-            dropped: true as const,
-            deleted,
-          };
+          return { list, sinceSeq, readSeq, page, dropped: true as const };
         if (!page.reset) {
           this.applyPageWithLive(list, page, live);
-          return {
-            list,
-            sinceSeq,
-            readSeq,
-            page,
-            dropped: false as const,
-            deleted,
-          };
+          return { list, sinceSeq, readSeq, page, dropped: false as const };
         }
         this.readCounts.reset++;
       }
@@ -1270,7 +1246,6 @@ export class ActivityStore {
           readSeq,
           page: undefined,
           dropped: true as const,
-          deleted,
         };
       if (live.size) {
         for (const [key, update] of live) {
@@ -1288,12 +1263,9 @@ export class ActivityStore {
         readSeq,
         page: undefined,
         dropped: false as const,
-        deleted,
       };
     } finally {
       if (this.liveDuringRead === live) this.liveDuringRead = undefined;
-      if (this.deletedDuringRead === deleted)
-        this.deletedDuringRead = undefined;
     }
   }
 
@@ -1329,16 +1301,18 @@ export class ActivityStore {
       return;
     }
     const writeSeqAtStart = this.writeSeq;
+    const deleted = new Set<string>();
+    this.deletedDuringRead = deleted;
+    this.discardedLiveDuringRead = false;
     try {
-      const { list, sinceSeq, readSeq, page, dropped, deleted } =
-        await this.readOnce(
-          this.list,
-          isCheck,
-          () =>
-            this.closed ||
-            epoch !== this.epoch ||
-            (isCheck && this.writeSeq !== writeSeqAtStart),
-        );
+      const { list, sinceSeq, readSeq, page, dropped } = await this.readOnce(
+        this.list,
+        isCheck,
+        () =>
+          this.closed ||
+          epoch !== this.epoch ||
+          (isCheck && this.writeSeq !== writeSeqAtStart),
+      );
       // Cleared or closed meanwhile: this read was for what came before.
       if (this.closed || epoch !== this.epoch) return;
       if (dropped) {
@@ -1381,16 +1355,18 @@ export class ActivityStore {
           page.removed.length > 0 ||
           page.totals !== null,
       );
-      if (
-        deleted.mustCheck ||
-        (deleted.ids.size > 0 && this.hasPreview(deleted.ids))
-      )
+      if (this.discardedLiveDuringRead || this.hasPreview(deleted))
         this.scheduleCheck(DELETION_CHECK_JITTER_MS);
       if (this.heldRetryTimer === undefined) this.flushHeld();
     } catch (error) {
       if (this.closed || epoch !== this.epoch) return;
       this.failed(error);
       this.again = false;
+    } finally {
+      if (this.deletedDuringRead === deleted) {
+        this.deletedDuringRead = undefined;
+        this.discardedLiveDuringRead = false;
+      }
     }
   }
 
@@ -2025,6 +2001,7 @@ export class ActivityStore {
   }
 
   private hasPreview(ids: ReadonlySet<string>) {
+    if (!ids.size) return false;
     for (const row of this.list.rows.values())
       if (row.preview && ids.has(row.preview.id)) return true;
     return false;
@@ -2042,12 +2019,10 @@ export class ActivityStore {
     const mentions =
       !message.own && !message.agents && !!message.mentionsViewer;
     const targetKeys = this.list.targets(message);
-    const shownBefore =
-      message.own && message.sentHere && targetKeys.length
-        ? this.snapshot().rows
-        : undefined;
-    const clearedUnread = Boolean(
-      shownBefore && targetKeys.some((key) => shownBefore.get(key)?.unread),
+    const clearsUnread = Boolean(
+      message.own &&
+        message.sentHere &&
+        targetKeys.some((key) => this.list.rows.get(key)?.unread),
     );
     // Your own message adds nothing to read, so a waiting mark still covers
     // its row.
@@ -2087,7 +2062,7 @@ export class ActivityStore {
     for (const entry of covering)
       Object.assign(entry, capturePreview(this.list.rowFor(entry.intent)));
     this.emit();
-    if (mentions || clearedUnread) {
+    if (mentions || clearsUnread) {
       this.scheduleCheck();
     } else if (elsewhere) {
       const shown = this.snapshot().rows;
@@ -2101,13 +2076,11 @@ export class ActivityStore {
    * knows the fallback preview and whether the row stays unread. */
   observeDeletions(ids: ReadonlySet<string>) {
     if (this.closed || !ids.size) return;
-    const live = this.liveDuringRead;
-    let discardedLive = false;
-    if (live) {
-      for (const update of live.values()) {
+    if (this.liveDuringRead) {
+      for (const update of this.liveDuringRead.values()) {
         if (update.preview && ids.has(update.preview.id)) {
           delete update.preview;
-          discardedLive = true;
+          this.discardedLiveDuringRead = true;
           if (update.definite && update.definite.state !== "marked")
             delete update.definite;
         } else if (
@@ -2115,17 +2088,15 @@ export class ActivityStore {
           ids.has(update.definite.messageId)
         ) {
           delete update.definite;
-          discardedLive = true;
+          this.discardedLiveDuringRead = true;
         }
       }
     }
-    const duringRead = this.deletedDuringRead;
-    if (duringRead) {
-      if (discardedLive) duringRead.mustCheck = true;
+    if (this.deletedDuringRead) {
       for (const id of ids) {
-        if (duringRead.ids.size < DELETED_DURING_READ_LIMIT)
-          duringRead.ids.add(id);
-        else duringRead.mustCheck = true;
+        if (this.deletedDuringRead.size < LIST_MAX_ROWS)
+          this.deletedDuringRead.add(id);
+        else this.discardedLiveDuringRead = true;
       }
       return;
     }
@@ -2157,6 +2128,7 @@ export class ActivityStore {
     this.rewoundMarker = undefined;
     this.liveDuringRead = undefined;
     this.deletedDuringRead = undefined;
+    this.discardedLiveDuringRead = false;
     this.refreshed = false;
     this.lastReadSuccessAt = 0;
     this.echoedAt.clear();
@@ -2181,6 +2153,7 @@ export class ActivityStore {
     this.stopTimers();
     this.liveDuringRead = undefined;
     this.deletedDuringRead = undefined;
+    this.discardedLiveDuringRead = false;
     this.held = [];
     this.heldInFlight = [];
     this.lifetime.abort();

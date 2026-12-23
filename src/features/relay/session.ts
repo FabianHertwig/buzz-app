@@ -1480,12 +1480,8 @@ export function createRelaySession(
               runtimePerformance.end(unreadFrame);
             }
             localEpoch++;
-            if (incomingPhase === "live") relayBinding?.live(visible, events);
-            else if (
-              provenance?.phase === "live" &&
-              provenance.sourceChannels?.length
-            )
-              relayBinding?.live([], events);
+            if (provenance?.phase === "live")
+              relayBinding?.live(incomingPhase ? visible : [], events);
             const writesFrame = runtimePerformance.begin(
               "events.reconcile.acceptors.writes",
             );

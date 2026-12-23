@@ -71,35 +71,21 @@ function liveObserver(
   sentHere: (id: string) => boolean,
 ) {
   const seen = new Set<string>();
-  const remember = (id: string) => {
-    if (seen.has(id)) return false;
-    seen.add(id);
-    if (seen.size > SEEN_LIMIT)
-      seen.delete(seen.values().next().value as string);
-    return true;
-  };
   return (
     events: readonly RelayEvent[],
-    deletions: readonly RelayEvent[] = events,
+    raw: readonly RelayEvent[] = events,
   ) => {
     for (const event of events) {
       const message = liveMessage(event, viewer);
-      if (!message || !remember(message.id)) continue;
+      if (!message || seen.has(message.id)) continue;
+      seen.add(message.id);
+      if (seen.size > SEEN_LIMIT)
+        seen.delete(seen.values().next().value as string);
       store.observe(
         message.own ? { ...message, sentHere: sentHere(message.id) } : message,
       );
     }
-    let unseen: RelayEvent[] | undefined;
-    for (const event of deletions) {
-      if (event.kind !== 5 && event.kind !== 9005) continue;
-      if (!remember(event.id)) continue;
-      if (!unseen) unseen = [];
-      unseen.push(event);
-    }
-    if (unseen) {
-      const deleted = deletionTargets(unseen);
-      if (deleted.size) store.observeDeletions(deleted);
-    }
+    store.observeDeletions(deletionTargets(raw));
   };
 }
 
