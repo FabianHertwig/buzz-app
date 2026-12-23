@@ -17,6 +17,7 @@ import { READ_STATE_SIGNAL_KIND } from "./activity-api";
 import { OWN_SIGNALS_MAX, type ActivityStore } from "./activity-store";
 import { liveMessage } from "./activity-unread";
 import type { RelayEvent } from "./events";
+import { deletionTargets } from "./threads";
 import type { CarryoverChannel } from "./unread";
 import type { OwnFilter, OwnSink } from "./live";
 
@@ -63,14 +64,17 @@ export type RelayActivityBinding = Readonly<{
   target?: Pick<EventTarget, "addEventListener" | "removeEventListener">;
 }>;
 
-/** Applies new live messages to the rows once each. */
+/** Applies new live messages and live deletions to the rows once each. */
 function liveObserver(
   store: ActivityStore,
   viewer: string,
   sentHere: (id: string) => boolean,
 ) {
   const seen = new Set<string>();
-  return (events: readonly RelayEvent[]) => {
+  return (
+    events: readonly RelayEvent[],
+    raw: readonly RelayEvent[] = events,
+  ) => {
     for (const event of events) {
       const message = liveMessage(event, viewer);
       if (!message || seen.has(message.id)) continue;
@@ -81,6 +85,7 @@ function liveObserver(
         message.own ? { ...message, sentHere: sentHere(message.id) } : message,
       );
     }
+    store.observeDeletions(deletionTargets(raw));
   };
 }
 
