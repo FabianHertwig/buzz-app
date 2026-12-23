@@ -314,6 +314,8 @@ class ActivityList {
   mentions: ReadonlyMap<string, UnreadMention> | undefined;
   /** The relay may have an unread mention `mentions` lacks. */
   mentionsOwed = true;
+  /** Counts local reads of mentions, which an answer in flight can predate. */
+  mentionDrops = 0;
 
   constructor(page?: ActivityPage) {
     this.rows = new Map(page?.rows.map((row) => [activityRowKey(row), row]));
@@ -380,16 +382,18 @@ class ActivityList {
     if (page.totals) this.nameMentions(page.unreadMentions);
   }
 
-  /** Keeps the mentions the relay names as unread. One it names that is not
-   * held, or an older relay that names none, needs them read again. */
+  /** Keeps the held mentions the relay names as unread, once they are loaded.
+   * One it names that is not held, or an older relay that names none, needs
+   * them read again. */
   private nameMentions(ids: ActivityPage["unreadMentions"]) {
     if (ids === null) return;
     const held = this.mentions;
     this.mentions =
+      held &&
       ids &&
       new Map(
         ids.flatMap((id) => {
-          const mention = held?.get(id);
+          const mention = held.get(id);
           return mention ? [[id, mention] as const] : [];
         }),
       );
@@ -398,6 +402,7 @@ class ActivityList {
 
   /** Drops the mentions `read` accepts, until the next read confirms it. */
   private dropMentions(read: (mention: UnreadMention, id: string) => boolean) {
+    this.mentionDrops++;
     if (!this.mentions?.size) return;
     this.mentions = new Map(
       [...this.mentions].filter(([id, mention]) => !read(mention, id)),
@@ -1408,10 +1413,16 @@ export class ActivityStore {
     if (!this.loadMentions || !list.mentionsOwed || !list.totals?.mention)
       return;
     if (this.closed || this.failures) return;
+    const drops = list.mentionDrops;
     try {
-      list.mentions = parseUnreadMentionPage(
+      const mentions = parseUnreadMentionPage(
         await this.request(UNREAD_MENTIONS_QUERY),
       );
+      if (list.mentionDrops !== drops) {
+        this.again = true;
+        return;
+      }
+      list.mentions = mentions;
       list.mentionsOwed = false;
     } catch {
       list.mentions = undefined;

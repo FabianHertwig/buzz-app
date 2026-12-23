@@ -2764,3 +2764,55 @@ test("unread mentions are read only when the relay names one not held, and marks
   ]);
   expect(held()).toEqual([hex("3")]);
 });
+
+test("mentions stay unloaded until their first read, and one that a mark overtakes is read again", async () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  relay.read(
+    firstPage([conversationRow(CHANNEL)], { totals: totals({ mention: 1 }) }),
+  );
+  await createTestStore({ host: relay.host, storage }).sync();
+  const store = createTestStore({
+    host: relay.host,
+    storage,
+    carried: true,
+    nipRsSettled: true,
+    loadMentions: true,
+  });
+  const since = (count: number) => ({
+    rows: [],
+    totals: totals({ mention: count }),
+    marker: "101.0",
+    unread_mentions: { ids: count ? [hex("1")] : [], after: 1 },
+  });
+  relay.read(since(1));
+  relay.read({
+    rows: [{ kind: "mention", id: hex("1"), channel_id: CHANNEL }],
+    next: null,
+  });
+  relay.read(since(0));
+  const { request } = relay.host;
+  const loading: unknown[] = [];
+  relay.host.request = async (path, body, signal) => {
+    if (path.startsWith("/me/mentions")) {
+      loading.push(store.snapshot().mentions);
+      // Your own post reads the channel while the answer is on its way.
+      store.observe({
+        channelId: CHANNEL,
+        id: hex("c"),
+        pubkey: ME,
+        createdAt: 1796742900,
+        broadcast: false,
+        agents: false,
+        own: true,
+        sentHere: true,
+      });
+    }
+    return request(path, body, signal);
+  };
+  await store.sync();
+  // Restarting shows no empty list, which the badge would count as no tags.
+  expect(loading).toEqual([undefined]);
+  expect(store.snapshot().mentions?.size ?? 0).toBe(0);
+  expect(store.snapshot().totals?.mention).toBe(0);
+});
