@@ -16,7 +16,10 @@ import { SearchField } from "../../shared/design-system/ui/SearchField";
 import { Button } from "../../shared/design-system/ui/Button";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
-import { AvatarStack } from "../../shared/design-system/ui/AvatarStack";
+import {
+  AvatarStack,
+  AvatarStackCount,
+} from "../../shared/design-system/ui/AvatarStack";
 import {
   AtIcon,
   CaretDownIcon,
@@ -349,7 +352,24 @@ export function MentionPicker({
         <PopoverTrigger
           disabled={disabled}
           render={
-            audience && audience.recipients.length > 1 ? (
+            audience && audience.recipients.length > 1 && audience.overflow ? (
+              // More than the composer's faces show: the rest are counted
+              // here, and this menu lists everyone.
+              <Button
+                variant="subtle"
+                size="sm"
+                disabled={disabled}
+                ref={trigger}
+                type="button"
+                title="Change agents"
+                aria-label={`Sending to ${audience.recipients
+                  .map((person) => person.name)
+                  .join(", ")}. Change agents`}
+              >
+                <AvatarStackCount count={audience.overflow} size="small" />
+                <CaretDownIcon size={12} aria-hidden="true" />
+              </Button>
+            ) : audience && audience.recipients.length > 1 ? (
               // Several agents: the composer shows them as removable
               // avatars, and this opens the menu.
               <IconButton
@@ -370,6 +390,7 @@ export function MentionPicker({
                 disabled={disabled}
                 ref={trigger}
                 type="button"
+                style={{ maxWidth: "100%" }}
                 aria-label={
                   audience.recipients.length
                     ? `Sending to ${audience.recipients
@@ -390,7 +411,9 @@ export function MentionPicker({
                     shape: "squircle",
                   }))}
                 />
-                {audience.recipients[0]?.name ?? "Choose agent"}
+                <span className={styles.audienceName}>
+                  {audience.recipients[0]?.name ?? "Choose agent"}
+                </span>
                 <CaretDownIcon size={12} aria-hidden="true" />
               </Button>
             ) : (

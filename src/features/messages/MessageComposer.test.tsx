@@ -10,6 +10,7 @@ import type { HostCompletionResult } from "../conversation/completion";
 import { Context } from "@deepseek-ai/cordis";
 import { PluginRuntime } from "../../plugins/runtime";
 import { ConversationService } from "../conversation/service";
+import { WorkspaceControl } from "../solo/WorkspaceControl";
 import * as emojiPlugin from "../../bundled/emoji";
 import { File as NodeFile } from "node:buffer";
 import { createMemberAdditions } from "../channel-members/operations";
@@ -1149,6 +1150,102 @@ it("types into a mention-heavy draft without redrawing its recipient chips", asy
   expect(renders).not.toHaveBeenCalled();
   expect(h.input()).toHaveValue(`${text}xyz`);
   expect(chips()).toHaveLength(20);
+});
+
+it("keeps a failed workspace move's message when the control folds, until a retry, and leaves other notices", async () => {
+  // jsdom lays nothing out: boxes are 30 wide, and the row is wide or tight.
+  let tight = false;
+  const resizes = new Set<() => void>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(private readonly check: () => void) {}
+      observe() {
+        resizes.add(this.check);
+      }
+      unobserve() {}
+      disconnect() {
+        resizes.delete(this.check);
+      }
+    },
+  );
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue({
+    ...new DOMRect(0, 0, 30, 20).toJSON(),
+  });
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() =>
+    tight ? 60 : 1000,
+  );
+  vi.spyOn(Element.prototype, "scrollWidth", "get").mockImplementation(
+    function (this: Element) {
+      return this.querySelectorAll("button:not([hidden])").length * 30;
+    },
+  );
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+  const assign = vi.fn(async () => {});
+  assign.mockRejectedValueOnce(new Error("Couldn't move this chat"));
+  const snapshot = {
+    status: "ready",
+    data: {
+      sections: [{ id: "notes", name: "Notes", order: 0 }],
+      assignments: { channel: "notes" },
+      starred: [],
+      muted: [],
+    },
+  };
+  const session = {
+    sidebarPreferences: {
+      snapshot: () => snapshot,
+      subscribe: () => () => {},
+      assign,
+    },
+  } as unknown as RelaySession;
+  const h = mount({
+    trailingTool: <WorkspaceControl session={session} channelId="channel" />,
+  });
+  await h.user.click(screen.getByRole("button", { name: "Workspace: Notes" }));
+  await h.user.click(
+    await screen.findByRole("menuitemradio", { name: "No workspace" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Couldn't move this chat",
+  );
+
+  await act(async () => {
+    tight = true;
+    for (const check of resizes) check();
+  });
+  expect(screen.queryByRole("button", { name: "Workspace: Notes" })).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Couldn't move this chat",
+  );
+
+  // The retry comes from the menu, where the control is a new one.
+  const retry = async () => {
+    await h.user.click(screen.getByRole("button", { name: "More tools" }));
+    const row = await screen.findByRole("menuitem", { name: /^Workspace/ });
+    act(() => row.focus());
+    await h.user.keyboard("{ArrowRight}");
+    const none = await screen.findByRole("menuitemradio", {
+      name: "No workspace",
+    });
+    act(() => none.focus());
+    await h.user.keyboard("{Enter}");
+  };
+  await retry();
+  await waitFor(() => expect(assign).toHaveBeenCalledTimes(2));
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  // Another notice isn't the control's to clear.
+  act(() => {
+    h.commands().insertText("x".repeat(200_000));
+  });
+  expect(screen.getByRole("alert")).toHaveTextContent("Message is too long");
+  await retry();
+  await waitFor(() => expect(assign).toHaveBeenCalledTimes(3));
+  expect(screen.getByRole("alert")).toHaveTextContent("Message is too long");
 });
 
 it("retires reply controls immediately and preserves the draft when replying again", () => {
@@ -7164,6 +7261,41 @@ it("sends and restores model and effort per Solo chat and agent", async () => {
   });
 });
 
+it("sends a saved Solo model and effort while formatting hides the model control", async () => {
+  const { mountChat, write, openPicker, modelButton, send } =
+    soloModelPreferenceHarness();
+  const h = mountChat();
+  await write(h, "a");
+  await openPicker(h);
+  await h.user.click(modelButton());
+  await h.user.click(
+    await screen.findByRole("menuitemradio", { name: "Deep" }),
+  );
+  await send(h);
+  await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
+  h.unmount();
+
+  // Reopened, the saved pick resolves while formatting hides the control.
+  const reopened = mountChat();
+  await write(reopened, "b");
+  // By keyboard, formatting opens without its exit animation, so what it
+  // hides leaves at once.
+  screen.getByRole("button", { name: "Toggle formatting" }).focus();
+  await reopened.user.keyboard("{Enter}");
+  await waitFor(() =>
+    expect(
+      reopened.container.querySelector('[aria-label^="Model and effort"]'),
+    ).toBeNull(),
+  );
+  await reopened.user.click(
+    screen.getByRole("button", { name: "Send message" }),
+  );
+  await waitFor(() => expect(reopened.messages.send).toHaveBeenCalledOnce());
+  expect(reopened.messages.send.mock.calls[0]?.at(-1)).toEqual({
+    [first.pubkey]: { model: "deep" },
+  });
+});
+
 it("retains an explicitly selected default Solo model and effort after provider defaults change", async () => {
   const efforts = [
     { id: "low", label: "Low" },
@@ -9094,6 +9226,72 @@ it("restores live profile avatars with one removal control per exact recipient",
   expect(
     screen.queryByRole("region", { name: "Explicit mentions" }),
   ).not.toBeInTheDocument();
+});
+
+it("shows up to three tagged faces, then two and a count that lists and removes everyone", async () => {
+  const h = mount();
+  const [one, two, three, four] = ["c", "d", "e", "f"].map((letter, index) => ({
+    pubkey: letter.repeat(64),
+    name: `Person ${index + 1}`,
+  })) as [
+    MentionRecipient,
+    MentionRecipient,
+    MentionRecipient,
+    MentionRecipient,
+  ];
+  act(() => {
+    for (const person of [one, two, three]) h.commands().insertMention(person);
+  });
+  const region = () =>
+    screen.getByRole("region", { name: "Explicit mentions" });
+  // Three fit as faces, with no count.
+  expect(within(region()).getAllByRole("button")).toHaveLength(3);
+  act(() => h.commands().insertMention(four));
+  // Four: two faces and "+2", so the count never hides just one.
+  const faces = region().querySelectorAll('[data-mention-recipient=""]');
+  expect(faces).toHaveLength(2);
+  const more = within(region()).getByRole("button", {
+    name: "2 more people tagged",
+  });
+  expect(more).toHaveTextContent("+2");
+  await h.user.click(more);
+  const list = await screen.findByRole("menu");
+  expect(within(list).getAllByRole("menuitem")).toHaveLength(4);
+  act(() =>
+    h.commands().insertMention({ pubkey: "9".repeat(64), name: "Person 5" }),
+  );
+  expect(
+    within(region()).getByRole("button", { name: "3 more people tagged" }),
+  ).toBeInTheDocument();
+  // Removing keeps the list open while people are still left out.
+  act(() =>
+    within(list)
+      .getByRole("menuitem", { name: "Remove mention Person 5" })
+      .click(),
+  );
+  expect(screen.getByRole("menu")).toBe(list);
+  expect(within(list).getAllByRole("menuitem")).toHaveLength(4);
+  // Focus moves to a neighbouring row, not back to the draft.
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      within(list).getByRole("menuitem", { name: "Remove mention Person 4" }),
+    ),
+  );
+  expect(screen.getByRole("menu")).toBe(list);
+  act(() =>
+    within(list)
+      .getByRole("menuitem", { name: "Remove mention Person 4" })
+      .click(),
+  );
+  await waitFor(() =>
+    expect(within(region()).queryByRole("button", { name: /more/ })).toBeNull(),
+  );
+  // Three left: everyone shows as a face again and the list closes itself.
+  expect(within(region()).getAllByRole("button")).toHaveLength(3);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  expect(h.input().querySelectorAll(".inline-chip")).toHaveLength(3);
+  // The list closed itself, so focus returns to the draft.
+  await waitFor(() => expect(h.input()).toHaveFocus());
 });
 
 // Explicit notification intent must remain visible even where Markdown previews are suppressed.

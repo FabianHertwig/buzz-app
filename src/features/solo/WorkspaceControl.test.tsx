@@ -5,6 +5,8 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import type { RelaySession } from "../relay/session";
 import { WorkspaceControl } from "./WorkspaceControl";
+import { ComposerMenuContext } from "../conversation/composer-menu";
+import { MenuPopup, MenuRoot } from "../../shared/design-system/ui/Menu";
 import { createSoloRegionFixture } from "../channel-navigation/solo-navigation-testing";
 
 afterEach(cleanup);
@@ -40,6 +42,53 @@ it("moves a saved chat without changing project defaults", async () => {
     await screen.findByRole("menuitemradio", { name: "No workspace" }),
   );
   expect(assign).toHaveBeenCalledWith("chat", undefined);
+});
+
+it("draws itself as a row of a folded composer's menu, with the workspace at its end", async () => {
+  const { session, assign } = fixture();
+  const user = userEvent.setup();
+  const menu = { anchor: () => null, hold: () => () => {} };
+  render(
+    <MenuRoot open>
+      <MenuPopup>
+        <ComposerMenuContext value={menu}>
+          <WorkspaceControl session={session} channelId="chat" />
+        </ComposerMenuContext>
+      </MenuPopup>
+    </MenuRoot>,
+  );
+  const row = screen.getByRole("menuitem", { name: /^Workspace/ });
+  expect(row).toHaveTextContent("Buzz App");
+  act(() => row.focus());
+  await user.keyboard("{ArrowRight}");
+  const none = await screen.findByRole("menuitemradio", {
+    name: "No workspace",
+  });
+  act(() => none.focus());
+  await user.keyboard("{Enter}");
+  expect(assign).toHaveBeenCalledWith("chat", undefined);
+});
+
+it("shows a failed save beside itself outside a composer, until a retry", async () => {
+  const { session, assign } = fixture();
+  assign.mockRejectedValueOnce(new Error("Couldn't move this chat"));
+  const user = userEvent.setup();
+  render(<WorkspaceControl session={session} channelId="chat" />);
+  const move = async () => {
+    await user.click(
+      screen.getByRole("button", { name: "Workspace: Buzz App" }),
+    );
+    await user.click(
+      await screen.findByRole("menuitemradio", { name: "No workspace" }),
+    );
+  };
+  await move();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Couldn't move this chat",
+  );
+  await move();
+  expect(assign).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("alert")).toBeNull();
 });
 
 it("changes a new-chat project locally instead of moving a saved channel", async () => {

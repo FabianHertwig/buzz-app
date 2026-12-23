@@ -96,6 +96,14 @@ import { Checkbox } from "../../shared/design-system/ui/Checkbox";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
+import { AvatarStackCount } from "../../shared/design-system/ui/AvatarStack";
+import {
+  MenuItem,
+  MenuPopup,
+  MenuRoot,
+  MenuTrailing,
+  MenuTrigger,
+} from "../../shared/design-system/ui/Menu";
 import { useBringAgents } from "./useBringAgents";
 import { useOutsideMentions } from "./useOutsideMentions";
 import { OutsideReferenceNotice } from "./OutsideReferenceNotice";
@@ -233,14 +241,24 @@ import { useShowingDraft } from "./draft-places";
 import { normalizeName } from "../search/person-match";
 import { ComposerAccessories } from "../conversation/ComposerAccessories";
 import { ComposerTools } from "../conversation/ComposerTools";
+import {
+  type ComposerNotice,
+  ComposerNoticeContext,
+} from "../conversation/composer-notice";
 import { ComposerLinkDialog } from "./ComposerLinkDialog";
 import { ComposerLinkMenu } from "./ComposerLinkMenu";
 import { ComposerFormattingTools } from "./ComposerFormattingTools";
+import { AttachRow, ComposerToolMenu, FormattingRow } from "./ComposerToolMenu";
+import { type FoldSlot, useToolbarFold } from "./useToolbarFold";
 import { useMarkdownAsTypedPreference } from "./markdown-input-preference";
 import { AgentsContext, useSessionState } from "../agents/react";
 import { currentTeam } from "../agents/current-team";
 import { visibleTeams } from "../agents/visible-teams";
-import { ComposerModels, type DraftPicks } from "./ComposerModels";
+import {
+  ComposerModelsControl,
+  type DraftPicks,
+  useComposerModels,
+} from "./ComposerModels";
 import type { MentionPicks } from "../relay/messages";
 import type {
   ConversationExtensions,
@@ -5549,7 +5567,7 @@ function Composer({
      * another agent left to address the draft, tagged or picked, is
      * unchecked, which also drops its tag; anywhere else, or for a
      * reference, the tag alone goes. */
-    removeMention: (pubkey: string) => {
+    removeMention: (pubkey: string, stay?: boolean) => {
       const others = (person: MentionRecipient) => person.pubkey !== pubkey;
       const person =
         routing && (addressed.some(others) || routed.some(others))
@@ -5557,8 +5575,14 @@ function Composer({
           : undefined;
       if (person) audience?.toggle(person);
       else input.current?.removeRecipient(pubkey);
-      // The removed avatar took focus with it; typing resumes in the draft.
+      // The removed avatar took focus with it; typing resumes in the draft,
+      // unless the list it was removed from stays open. A list that closes
+      // as its row leaves can drop focus a frame later, so look again then.
+      if (stay) return;
       input.current?.focus();
+      requestAnimationFrame(() => {
+        if (document.activeElement === document.body) input.current?.focus();
+      });
     },
     removeQuiet: (start: number) => {
       input.current?.removeQuiet(start);
@@ -5639,6 +5663,141 @@ function Composer({
     (a, b) => a === b,
   );
   const attachDisabled = editingDisabled || !!editing.target || replyHeld;
+  // Model and effort resolve here, whether the control shows on the toolbar,
+  // in its menu or not at all (formatting open), so what is sent never
+  // depends on where the control is drawn.
+  const models = useComposerModels({
+    profiles: session.profiles,
+    media: session.media,
+    pubkeys: addressedKeys,
+    value: picks,
+    resettable: stickyPicks,
+    explicitOnly: !!submission && stickyPicks,
+    onChange: changePicks,
+    onResolved: (next, error) => {
+      resolvedPicks.current =
+        next === undefined
+          ? undefined
+          : {
+              source: picksSnapshot,
+              pubkeys: addressedKeys,
+              value: next,
+              error,
+            };
+    },
+    startsThread,
+    place: sessionPlace,
+    enabled:
+      active &&
+      !editing.target &&
+      (!submission || ownSoloConversation) &&
+      !!addressedKeys.length,
+  });
+  // The toolbar keeps to one row. Short of room its controls leave for a
+  // menu one at a time from the end of the row, the row's order being their
+  // priority; then, with four or more tagged people, the faces go down to one
+  // and a count. It holds while a recording, schedule's picker or a popup
+  // opened from the menu is open.
+  const toolbarRow = useRef<HTMLDivElement>(null);
+  const [schedulePicker, setSchedulePicker] = useState(false);
+  const [menuHolds, setMenuHolds] = useState(0);
+  const holdFold = useCallback(() => {
+    let held = true;
+    setMenuHolds((count) => count + 1);
+    return () => {
+      if (!held) return;
+      held = false;
+      setMenuHolds((count) => count - 1);
+    };
+  }, []);
+  // Four or more tagged people add a last step, down to one face and a count.
+  const facesShown = severalAddressed
+    ? new Set(stableAddressed.map((item) => item.pubkey)).size
+    : !routing
+      ? new Set(selectedRecipients.map((item) => item.pubkey)).size
+      : 0;
+  const scheduled =
+    (!editing.target && !replacing && schedulingSession?.scheduledSends) ||
+    undefined;
+  // A failed control's message, so its retry takes back only that.
+  const controlError = useRef<string>(undefined);
+  const controlNotice = useMemo<ComposerNotice>(
+    () => ({
+      show(message) {
+        controlError.current = message;
+        setError(message);
+      },
+      clear() {
+        const shown = controlError.current;
+        controlError.current = undefined;
+        if (shown !== undefined)
+          setError((now) => (now === shown ? undefined : now));
+      },
+    }),
+    [],
+  );
+  const project = !editing.target && trailingTool && (
+    <ComposerNoticeContext value={controlNotice}>
+      {trailingTool}
+    </ComposerNoticeContext>
+  );
+  const hasProject = !!project;
+  const foldSlots = useMemo(() => {
+    // The row's own controls, left to right, past the recipients; they leave
+    // from the right.
+    const order = [
+      ...(canAttach ? ["attach"] : []),
+      ...(!markdownAsTyped ? ["formatting"] : []),
+      ...(scheduled ? ["schedule"] : []),
+      ...(models.shown ? ["model"] : []),
+      ...(hasProject ? ["workspace"] : []),
+    ].reverse();
+    const slots: FoldSlot[] = order.map((id) => ({ id, kind: "control" }));
+    if (facesShown > 3) slots.push({ id: "faces", kind: "step" });
+    return slots;
+  }, [
+    canAttach,
+    markdownAsTyped,
+    scheduled,
+    models.shown,
+    hasProject,
+    facesShown,
+  ]);
+  const [menuRows, setMenuRows] = useState<HTMLDivElement | null>(null);
+  const { hidden, wraps: toolbarWraps } = useToolbarFold(
+    toolbarRow,
+    foldSlots,
+    voice.capturing || schedulePicker || menuHolds > 0,
+    // Folded, the menu's button stands in for what left; unfolded, the draft.
+    (folded) => {
+      const more = folded.size
+        ? toolbarRow.current?.querySelector<HTMLElement>("[data-tool-menu]")
+        : undefined;
+      if (more) more.focus();
+      else input.current?.focus();
+    },
+    menuRows,
+  );
+  const folded = foldSlots.some(
+    (slot) => slot.kind === "control" && hidden.has(slot.id),
+  );
+  const facesFloor = hidden.has("faces");
+  const foldSlot = useCallback(
+    (id: string, node: ReactNode) => (
+      <span className={styles.foldSlot} data-fold-slot={id}>
+        {node}
+      </span>
+    ),
+    [],
+  );
+  const menuSlot = useCallback(
+    (id: string, node: ReactNode) => (
+      <span className={styles.foldSlot} data-fold-row={id}>
+        {node}
+      </span>
+    ),
+    [],
+  );
   const renderLeadingTools = useCallback(
     (tools: ReactNode) => (
       <>
@@ -5656,6 +5815,8 @@ function Composer({
               mentions={stableNamedPubkeys}
               disabled={editingDisabled}
               remove={leadingCommands.removeMention}
+              floor={facesFloor}
+              countedElsewhere
             />
           )}
           {tools}
@@ -5666,35 +5827,25 @@ function Composer({
               mentions
               disabled={editingDisabled}
               remove={leadingCommands.removeMention}
+              floor={facesFloor}
             />
           )}
         </div>
+        {/* The chooser the attach button and its menu row open. */}
         {canAttach && (
-          <>
-            <input
-              ref={picker}
-              type="file"
-              multiple
-              hidden
-              aria-label="Choose attachments"
-              onChange={(event) => {
-                leadingCommands.attach(
-                  Array.from(event.currentTarget.files ?? []),
-                );
-                event.currentTarget.value = "";
-              }}
-            />
-            <IconButton
-              hint="familiar"
-              size="sm"
-              type="button"
-              aria-label="Attach files"
-              title="Attach files"
-              disabled={attachDisabled}
-              onClick={() => picker.current?.click()}
-              icon={<PaperclipIcon size={16} />}
-            />
-          </>
+          <input
+            ref={picker}
+            type="file"
+            multiple
+            hidden
+            aria-label="Choose attachments"
+            onChange={(event) => {
+              leadingCommands.attach(
+                Array.from(event.currentTarget.files ?? []),
+              );
+              event.currentTarget.value = "";
+            }}
+          />
         )}
       </>
     ),
@@ -5708,9 +5859,41 @@ function Composer({
       editingDisabled,
       leadingCommands,
       canAttach,
-      attachDisabled,
+      facesFloor,
     ],
   );
+  const attachButton = canAttach && !hidden.has("attach") && (
+    <IconButton
+      hint="familiar"
+      size="sm"
+      type="button"
+      aria-label="Attach files"
+      title="Attach files"
+      disabled={attachDisabled}
+      onClick={() => picker.current?.click()}
+      icon={<PaperclipIcon size={16} />}
+    />
+  );
+  // What every composer tool gets, on the toolbar or as a menu row.
+  const toolProps = {
+    ...(canAttach && !editing.target && !replyHeld
+      ? { capture: voiceCommands.capture }
+      : {}),
+    session,
+    scope,
+    channelId,
+    threadRootId,
+    disabled: editingDisabled,
+    inviteAgents: agentChoices && !editing.target,
+    recipients,
+    audience: audience && {
+      ...audience,
+      overflow: severalAddressed
+        ? facesShown - recipientFaces(facesShown, facesFloor)
+        : 0,
+    },
+    ...toolCommands,
+  };
   const disclosure =
     !editing.target && forwarded.disclosure ? (
       <ForwardDisclosure
@@ -6480,143 +6663,170 @@ function Composer({
             </div>
           )}
           {voice.element}
-          <div className={styles.composerActions} hidden={voice.capturing}>
+          {canBroadcast && submission?.sendButton !== false && (
+            <div className={styles.composerBroadcast} hidden={voice.capturing}>
+              <Checkbox
+                variant="toolbar"
+                size="sm"
+                label="Also send to channel"
+                checked={alsoSendToChannel}
+                disabled={editingDisabled || sendPending}
+                onCheckedChange={setAlsoSendToChannel}
+              />
+            </div>
+          )}
+          <div
+            ref={toolbarRow}
+            className={styles.composerActions}
+            data-composer-toolbar=""
+            data-wraps={toolbarWraps || undefined}
+            hidden={voice.capturing}
+          >
             <div className={styles.composerToolRow}>
               {active && (
                 <ComposerFormattingTools
                   formatting={!markdownAsTyped}
                   disabled={editingDisabled}
-                  singleRow={chatPresentation || !!trailingTool}
-                  // Schedule follows the formatting toggle, then conversation
-                  // controls (Berd's project).
-                  trailing={
-                    !editing.target ? (
+                  folded={hidden.has("formatting")}
+                  // Schedule follows the tools, then the conversation's
+                  // settings: the model and the workspace. The menu's button
+                  // ends them once anything has left for it.
+                  trailing={(formatting) => {
+                    const schedule = (anchor?: Element | null) =>
+                      scheduled && (
+                        <ScheduleSend
+                          {...(anchor !== undefined
+                            ? { submenu: { anchor } }
+                            : {})}
+                          onPickerChange={setSchedulePicker}
+                          scheduled={scheduled}
+                          channelId={channelId}
+                          {...(threadRootId
+                            ? { rootId: sourceRootId ?? threadRootId }
+                            : {})}
+                          disabled={
+                            disabled ||
+                            replyHeld ||
+                            (stickyPicks &&
+                              (pickReadPending || pickReadFailed)) ||
+                            untagged ||
+                            compacting ||
+                            !!accepted ||
+                            conflict ||
+                            sendPending ||
+                            admitting ||
+                            sending ||
+                            attachments.blocked ||
+                            pendingImagePastes > 0 ||
+                            (!draft.trim() &&
+                              !chatCards?.length &&
+                              !attachments.items.length &&
+                              !gifs?.length)
+                          }
+                          onSchedule={(at) => void send(true, at)}
+                        />
+                      );
+                    // It stays mounted while hidden, so a reset that
+                    // removes it can hand focus back to the draft.
+                    const modelControl = (
+                      <ComposerModelsControl
+                        models={models}
+                        disabled={
+                          editingDisabled || pickReadFailed || !picksLoaded
+                        }
+                        focusAfterPickerRemoval={() => input.current?.focus()}
+                        onRetryInventory={() =>
+                          void session.agentChoices.refresh()
+                        }
+                      />
+                    );
+                    const attachRow = canAttach && hidden.has("attach") && (
+                      <AttachRow
+                        disabled={attachDisabled}
+                        open={() => picker.current?.click()}
+                      />
+                    );
+                    const formattingRow = formatting && (
+                      <FormattingRow formatting={formatting} />
+                    );
+                    return (
                       <>
-                        {!replacing && schedulingSession?.scheduledSends && (
-                          <ScheduleSend
-                            scheduled={schedulingSession.scheduledSends}
-                            channelId={channelId}
-                            {...(threadRootId
-                              ? { rootId: sourceRootId ?? threadRootId }
-                              : {})}
-                            disabled={
-                              disabled ||
-                              replyHeld ||
-                              (stickyPicks &&
-                                (pickReadPending || pickReadFailed)) ||
-                              untagged ||
-                              compacting ||
-                              !!accepted ||
-                              conflict ||
-                              sendPending ||
-                              admitting ||
-                              sending ||
-                              attachments.blocked ||
-                              pendingImagePastes > 0 ||
-                              (!draft.trim() &&
-                                !chatCards?.length &&
-                                !attachments.items.length &&
-                                !gifs?.length)
+                        {!hidden.has("schedule") &&
+                          foldSlot("schedule", schedule())}
+                        {!hidden.has("model") &&
+                          foldSlot("model", modelControl)}
+                        {!hidden.has("workspace") &&
+                          foldSlot("workspace", project)}
+                        {folded && (
+                          <ComposerToolMenu
+                            hold={holdFold}
+                            rowsRef={setMenuRows}
+                            returnFocus={formatting?.returnFocus}
+                            tools={(anchor) => (
+                              <>
+                                {attachRow && menuSlot("attach", attachRow)}
+                                {formattingRow &&
+                                  menuSlot("formatting", formattingRow)}
+                                {hidden.has("schedule") &&
+                                  menuSlot("schedule", schedule(anchor))}
+                              </>
+                            )}
+                            settings={
+                              <>
+                                {hidden.has("model") &&
+                                  menuSlot("model", modelControl)}
+                                {hidden.has("workspace") &&
+                                  menuSlot("workspace", project)}
+                              </>
                             }
-                            onSchedule={(at) => void send(true, at)}
                           />
                         )}
-                        {trailingTool}
                       </>
-                    ) : undefined
-                  }
+                    );
+                  }}
                   activeFormats={activeFormats}
                   toggleFormat={(format) => input.current?.toggleFormat(format)}
+                  focusDraft={() => input.current?.focus()}
                   editLink={() => {
                     const edit = input.current?.editLink();
                     if (edit) setLinkEdit(edit);
                   }}
                 >
-                  {extensions ? (
-                    <ComposerTools
-                      registry={extensions.tools}
-                      {...(canAttach && !editing.target && !replyHeld
-                        ? { capture: voiceCommands.capture }
-                        : {})}
-                      renderLeading={renderLeadingTools}
-                      session={session}
-                      scope={scope}
-                      channelId={channelId}
-                      threadRootId={threadRootId}
-                      disabled={editingDisabled}
-                      inviteAgents={agentChoices && !editing.target}
-                      recipients={recipients}
-                      audience={audience}
-                      {...toolCommands}
-                    />
-                  ) : (
-                    renderLeadingTools(null)
-                  )}
+                  {(toggle) => {
+                    // Attach sits just past the recipients; formatting after
+                    // the tools.
+                    const leading = (tools: ReactNode) => (
+                      <>
+                        {renderLeadingTools(tools)}
+                        {attachButton && foldSlot("attach", attachButton)}
+                      </>
+                    );
+                    return (
+                      <>
+                        {extensions ? (
+                          <ComposerTools
+                            registry={extensions.tools}
+                            renderLeading={leading}
+                            {...toolProps}
+                          />
+                        ) : (
+                          leading(null)
+                        )}
+                        {toggle && foldSlot("formatting", toggle)}
+                      </>
+                    );
+                  }}
                 </ComposerFormattingTools>
               )}
-              {active &&
-                !editing.target &&
-                (!submission || ownSoloConversation) &&
-                !!addressedKeys.length && (
-                  <ComposerModels
-                    profiles={session.profiles}
-                    media={session.media}
-                    pubkeys={addressedKeys}
-                    value={picks}
-                    disabled={editingDisabled || pickReadFailed || !picksLoaded}
-                    resettable={stickyPicks}
-                    explicitOnly={!!submission && stickyPicks}
-                    onChange={changePicks}
-                    focusAfterPickerRemoval={() => input.current?.focus()}
-                    onResolved={(next, error) => {
-                      resolvedPicks.current =
-                        next === undefined
-                          ? undefined
-                          : {
-                              source: picksSnapshot,
-                              pubkeys: addressedKeys,
-                              value: next,
-                              error,
-                            };
-                    }}
-                    onRetryInventory={() => void session.agentChoices.refresh()}
-                    startsThread={startsThread}
-                    place={sessionPlace}
-                  />
-                )}
               {active && !editing.target && extensions && (
                 <ComposerTools
                   registry={extensions.tools}
                   placement="send"
-                  {...(canAttach && !replyHeld
-                    ? { capture: voiceCommands.capture }
-                    : {})}
-                  session={session}
-                  scope={scope}
-                  channelId={channelId}
-                  threadRootId={threadRootId}
-                  disabled={editingDisabled}
-                  inviteAgents={agentChoices && !editing.target}
-                  recipients={recipients}
-                  audience={audience}
-                  {...toolCommands}
+                  {...toolProps}
                 />
               )}
               {submission?.sendButton !== false && (
-                <div
-                  className={styles.composerSendGroup}
-                  data-thread-broadcast={canBroadcast || undefined}
-                >
-                  {canBroadcast && (
-                    <Checkbox
-                      variant="toolbar"
-                      size="sm"
-                      label="Also send to channel"
-                      checked={alsoSendToChannel}
-                      disabled={editingDisabled || sendPending}
-                      onCheckedChange={setAlsoSendToChannel}
-                    />
-                  )}
+                <div className={styles.composerSendGroup}>
                   <IconButton
                     variant={
                       draft.trim() ||
@@ -6884,6 +7094,14 @@ function ComposerContext({ children }: { children: ReactNode }) {
   );
 }
 
+/** How many tagged people show as faces: up to three, two once there are
+ * more so the count never hides just one, and one at the toolbar's last
+ * fold step, which only exists once there's a count. */
+function recipientFaces(count: number, floor: boolean) {
+  if (count <= 3) return count;
+  return floor ? 1 : 2;
+}
+
 /** Presentation stays host-owned even when the optional mention tool is disabled. */
 function RecipientAvatars({
   session,
@@ -6891,6 +7109,8 @@ function RecipientAvatars({
   mentions,
   disabled,
   remove,
+  floor,
+  countedElsewhere = false,
 }: {
   session: ComposerSession | RelaySession;
   recipients: readonly MentionRecipient[];
@@ -6898,9 +7118,18 @@ function RecipientAvatars({
    * of them, or these keys. */
   mentions: boolean | readonly string[];
   disabled: boolean;
-  remove(pubkey: string): void;
+  /** With `stay`, focus stays where the caller puts it. */
+  remove(pubkey: string, stay?: boolean): void;
+  /** At the toolbar's last fold step, one face before the count. */
+  floor: boolean;
+  /** Who's left out is counted elsewhere, such as in Solo's agents button;
+   * otherwise a count after the faces opens a list of everyone. */
+  countedElsewhere?: boolean;
 }) {
   const reduceMotion = useReducedMotion();
+  const [listOpen, setListOpen] = useState(false);
+  /** The row focus moves to once a removed row has left the open list. */
+  const refocus = useRef<HTMLElement | null>(null);
   const enter = useCallback(
     (node: HTMLButtonElement | null) => {
       if (
@@ -6935,6 +7164,21 @@ function RecipientAvatars({
   const agentPubkeys = useKnownAgentPubkeys(session, profiles);
   const mentioned = (pubkey: string) =>
     typeof mentions === "boolean" ? mentions : mentions.includes(pubkey);
+  const shown = recipientFaces(unique.length, floor);
+  const hidden = unique.length - shown;
+  // The list closes itself once everyone fits as faces again.
+  if (listOpen && !hidden) setListOpen(false);
+  const shape = (pubkey: string) =>
+    agentPubkeys.has(pubkey) ? ("squircle" as const) : ("circle" as const);
+  const artwork = (recipient: MentionRecipient) => (
+    <Avatar
+      alt=""
+      fallback={recipient.name}
+      src={avatarMedia(profiles.get(recipient.pubkey)?.picture, session.media)}
+      size="small"
+      shape={shape(recipient.pubkey)}
+    />
+  );
   return (
     <section
       className={styles.mentionRecipients}
@@ -6944,8 +7188,7 @@ function RecipientAvatars({
           : "Sending to"
       }
     >
-      {unique.map((recipient) => {
-        const profile = profiles.get(recipient.pubkey);
+      {unique.slice(0, shown).map((recipient) => {
         const mention = mentioned(recipient.pubkey);
         return (
           <IconButton
@@ -6969,15 +7212,7 @@ function RecipientAvatars({
                 }
                 aria-hidden="true"
               >
-                <Avatar
-                  alt=""
-                  fallback={recipient.name}
-                  src={avatarMedia(profile?.picture, session.media)}
-                  size="small"
-                  shape={
-                    agentPubkeys.has(recipient.pubkey) ? "squircle" : "circle"
-                  }
-                />
+                {artwork(recipient)}
                 <span className={styles.mentionRecipientRemove}>
                   <XIcon size={16} />
                 </span>
@@ -6986,6 +7221,67 @@ function RecipientAvatars({
           />
         );
       })}
+      {hidden > 0 && !countedElsewhere && (
+        <MenuRoot
+          open={listOpen}
+          onOpenChange={(open, details) => {
+            // The removed row takes focus out with it; the list stays.
+            if (!open && details.reason === "focus-out" && refocus.current) {
+              details.cancel();
+              return;
+            }
+            setListOpen(open);
+          }}
+        >
+          <MenuTrigger
+            disabled={disabled}
+            render={
+              <IconButton
+                type="button"
+                size="toolbar"
+                data-mention-recipient="more"
+                title={`${hidden} more ${hidden === 1 ? "person" : "people"} tagged`}
+                aria-label={`${hidden} more ${hidden === 1 ? "person" : "people"} tagged`}
+                icon={<AvatarStackCount count={hidden} size="small" />}
+              />
+            }
+          />
+          <MenuPopup side="top" align="start">
+            {unique.map((recipient) => (
+              <MenuItem
+                key={recipient.pubkey}
+                closeOnClick={false}
+                aria-label={`Remove ${mentioned(recipient.pubkey) ? "mention" : "agent"} ${recipient.name}`}
+                onClick={(event) => {
+                  // Removing one who leaves the rest fitting as faces closes
+                  // the list, and typing resumes in the draft; otherwise the
+                  // list stays open with focus on the next row.
+                  const left = unique.length - 1;
+                  if (left - recipientFaces(left, floor) <= 0) {
+                    remove(recipient.pubkey);
+                    return;
+                  }
+                  const row = event.currentTarget;
+                  refocus.current = (row.nextElementSibling ??
+                    row.previousElementSibling) as HTMLElement | null;
+                  remove(recipient.pubkey, true);
+                  requestAnimationFrame(() => {
+                    const next = refocus.current;
+                    refocus.current = null;
+                    if (next?.isConnected) next.focus();
+                  });
+                }}
+              >
+                {artwork(recipient)}
+                {recipient.name}
+                <MenuTrailing>
+                  <XIcon size={16} aria-hidden="true" />
+                </MenuTrailing>
+              </MenuItem>
+            ))}
+          </MenuPopup>
+        </MenuRoot>
+      )}
     </section>
   );
 }

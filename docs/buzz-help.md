@@ -343,8 +343,8 @@ if that desktop app is up and running.
   Use ↓ to return to the latest reply and follow new replies as they arrive.
   To find text across a long thread, use conversation search (⌘F or Ctrl+F).
   **Find on screen** and text selection cover only the part currently rendered.
-- **Thread replies.** Select **Also send to channel** beside Send when writing a
-  direct reply to show it in the channel as well as in the thread.
+- **Thread replies.** Select **Also send to channel** above the toolbar when
+  writing a direct reply to show it in the channel as well as in the thread.
 - **Minimized messages.** In a channel or conversation **…**
   menu, choose **Gutter marks** (the default) or **Compact rows** for
   thread titles, verified agent relays and supported plugin cards, including
@@ -418,6 +418,13 @@ if that desktop app is up and running.
   a selected contact or the agents you tagged in your latest message. It may
   also leave recipients empty. Typing, clearing or choosing recipients keeps
   your choice; an agent-only chat still needs an agent before it can send.
+  The toolbar stays on one row where it can. When the message box is too
+  narrow for all of it, buttons move into **More tools** (**⋯**) one at a time from the right:
+  the workspace, the model control, **Schedule send**, formatting and, last,
+  attaching files. They come back in reverse as it widens. If buttons that
+  can't move into the menu still don't fit, the toolbar wraps, with Send at the
+  end. **Also send to channel** sits on its own line above the toolbar in
+  threads.
 - **Schedule send.** Where the community supports it, the clock button beside
   the formatting button posts the message later, even if your devices are off
   then. It suggests in an hour, this time tomorrow or this time next week, or

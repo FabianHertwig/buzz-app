@@ -1,6 +1,6 @@
 .tools {
   display: flex;
-  flex: 1 1 var(--composer-tools-basis, 0%);
+  flex: 1 1 0%;
   min-width: 0;
   position: relative;
   min-height: var(--size-control-sm);
@@ -16,12 +16,15 @@
 }
 .ingress {
   min-width: 0;
-  flex-wrap: wrap;
-}
-.tools[data-single-row] .ingress {
   flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: thin;
+}
+/* The tools never shrink: the toolbar folds instead, and its row keeps room
+ * for them, so they never run under Send. */
+.ingress > * {
+  flex-shrink: 0;
+}
+.tools:has(> .ingress) {
+  flex: 1 0 auto;
 }
 .expanded {
   min-width: 0;
@@ -57,4 +60,21 @@
   width: max-content;
   /* Keep keyboard outlines inside the scroll clip without shifting icons. */
   padding-block: var(--space-half);
+}
+/* One line for the toolbar's width read (see useToolbarFold). */
+[data-measuring] .tools {
+  flex: none;
+}
+[data-measuring] .tools .ingress {
+  flex-wrap: nowrap;
+  overflow: visible;
+}
+/* The toolbar's safety net (see useToolbarFold): once nothing more can fold
+ * and the row still doesn't fit, the tools wrap within the row's width. */
+[data-wraps]:not([data-measuring]) .tools:has(> .ingress) {
+  flex: 1 1 auto;
+  max-width: 100%;
+}
+[data-wraps]:not([data-measuring]) .tools .ingress {
+  flex-wrap: wrap;
 }

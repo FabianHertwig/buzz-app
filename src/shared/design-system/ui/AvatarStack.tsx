@@ -180,6 +180,28 @@ export function AvatarStack({
   );
 }
 
+/** A stack's overflow count on its own, such as the face of a control that
+ * lists the people a stack leaves out. It only draws the count; the
+ * enclosing control supplies the accessible name. */
+export function AvatarStackCount({
+  count,
+  size = "compact",
+}: {
+  count: number;
+  size?: "compact" | "small" | "mini";
+}) {
+  return (
+    <span
+      className={`${styles.root} text-caption`}
+      aria-hidden="true"
+      data-size={size}
+      data-alone=""
+    >
+      <span className={styles.count}>+{count}</span>
+    </span>
+  );
+}
+
 const EASE_OUT = [0.23, 1, 0.32, 1] as const;
 
 /** How far apart overlapping badge avatars start, in pixels. */
