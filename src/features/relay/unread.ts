@@ -430,6 +430,11 @@ export interface UnreadCapability {
     target: ReadTarget,
     viewRoot?: string,
   ): Promise<ReadMutationResult>;
+  /** Undoes a read of one message. Unlike `markUnreadLocal`, it stays on this
+   * device: the relay can only mark everything from a message on unread. */
+  undoMessageRead(
+    target: Extract<ReadTarget, { kind: "message" }>,
+  ): Promise<ReadMutationResult>;
   clearUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
   readonly syncedManualUnread: false;
 }
@@ -5166,6 +5171,7 @@ export function createUnread({
           .catch(() => undefined);
       return result;
     },
+    undoMessageRead: (target) => capability.markUnreadLocal(target),
     async clearUnreadLocal(target) {
       const key = targetKey(target);
       const channelValid = channelIntentValid(target.channelId);

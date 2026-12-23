@@ -850,6 +850,33 @@ it("Mark as read leaves a muted channel's unseen mention unread", async () => {
   });
 });
 
+it("undoing one message's read leaves later messages read on the relay", async () => {
+  const h = markable();
+  await h.unread.ensure();
+  h.relay.write(applied(1));
+  h.relay.write(applied(1));
+  const target = {
+    kind: "message",
+    channelId: CHANNEL,
+    messageId: h.plain.id,
+  } as const;
+  await h.unread.markMessageRead(CHANNEL, h.plain.id);
+  await h.unread.undoMessageRead(target);
+  expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBe(true);
+  // The next write is the first after the read: Undo sent none.
+  await h.unread.markUnreadLocal({ kind: "channel", channelId: DM });
+  await vi.waitFor(() =>
+    expect(h.relay.writes()).toMatchObject([
+      { body: { intents: [{ type: "mark_read", message_id: h.plain.id }] } },
+      {
+        body: {
+          intents: [{ type: "mark_unread", target: { channel_id: DM } }],
+        },
+      },
+    ]),
+  );
+});
+
 it("a read on another device clears only the mark the relay had", async () => {
   vi.useFakeTimers();
   const h = markable();
