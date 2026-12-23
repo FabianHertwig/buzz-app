@@ -272,11 +272,12 @@ export function bindRelayActivity({
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(
       () => {
+        let clearedRead = false;
         if (reconnectPending) {
           reconnectPending = false;
-          store.reconnect();
+          clearedRead = store.reconnect();
         }
-        const covered = store.coveringRead > readsBefore;
+        const covered = !clearedRead && store.coveringRead > readsBefore;
         const readList = covered ? store.whenRead : store.sync;
         if (reconnected) catchUp(readList);
         else void readList();

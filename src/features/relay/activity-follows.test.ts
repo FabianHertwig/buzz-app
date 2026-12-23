@@ -976,6 +976,19 @@ it("reconnect clears network and 5xx backoff for reads and writes after the spre
   await h.store.whenFlushed();
   expect(h.store.relayStatus).toBe("ready");
   expect(h.store.heldCount).toBe(0);
+
+  // A read that starts and fails during the reconnect spread (with its retry
+  // timer scheduled after the spread fires) must trigger a replacement read
+  // rather than cancelling the retry and leaving the list stale.
+  readStatus = 503;
+  h.bound.reconnect();
+  await vi.advanceTimersByTimeAsync(4_800);
+  await h.store.sync();
+  expect(h.store.relayStatus).toBe("stale");
+  readStatus = 200;
+  await vi.advanceTimersByTimeAsync(300);
+  await h.store.whenRead();
+  expect(h.store.relayStatus).toBe("ready");
 });
 
 it("leaving a channel triggers a since read that drops its row, threads, and unread and mention totals", async () => {

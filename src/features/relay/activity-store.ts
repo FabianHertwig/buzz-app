@@ -84,8 +84,8 @@ const BACKOFF_MAX_MS = 5 * 60_000;
 /** The longest `Retry-After` honoured, so a huge one can't overflow a timer
  * into an immediate retry. */
 const RETRY_AFTER_MAX_MS = 60 * 60_000;
-/** Maximum intents queued in memory; past this cap, the oldest intents are
- * dropped. */
+/** Maximum intents queued in memory while writes are held or retrying; past
+ * this cap, the oldest intents are dropped. */
 export const MAX_HELD_INTENTS = 1_000;
 /** Attempts for a mark made with writes open before a non-transient `unknown`
  * outcome drops it, so a permanently failing mark cannot wedge the queue.
@@ -559,7 +559,6 @@ export class ActivityStore {
   private status: ActivityStatus;
   private failures = 0;
   private retryAt = 0;
-  private retryAfterUntil = 0;
   private retryClearable = false;
   private lastReadSuccessAt = 0;
   /** When a write echo last refreshed each row, since the last list read. */
@@ -605,7 +604,6 @@ export class ActivityStore {
   private heldInFlight: HeldIntent[] = [];
   private heldDropped = 0;
   private heldFailures = 0;
-  private heldRetryAfterUntil = 0;
   private heldRetryClearable = false;
   private heldRetryTimer: ReturnType<typeof setTimeout> | undefined;
   private postWriteSyncTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1297,35 +1295,25 @@ export class ActivityStore {
     }
   }
 
-  /** Whether a failure reflects a connectivity or server outage whose backoff
-   * a reconnect may clear (never rate limiting or client errors). */
+  /** Whether a failure reflects a connectivity or server outage without a
+   * relay `Retry-After`, so a reconnect may clear its backoff. */
   private static isOutageError(error: unknown) {
     return (
       !(error instanceof ActivityReadError) ||
-      error.status === 408 ||
-      error.status >= 500
+      ((error.status === 408 || error.status >= 500) &&
+        error.retryAfterMs === 0)
     );
   }
 
   private failed(error: unknown) {
     this.failures++;
     this.readCounts.failures++;
-    const now = this.now();
-    const asked =
-      error instanceof ActivityReadError
-        ? Math.min(RETRY_AFTER_MAX_MS, error.retryAfterMs)
-        : 0;
-    if (asked > 0) {
+    if (error instanceof ActivityReadError && error.retryAfterMs > 0)
       this.readCounts.retryAfter++;
-      this.retryAfterUntil = Math.max(this.retryAfterUntil, now + asked);
-    }
     this.retryClearable = ActivityStore.isOutageError(error);
     this.healthSeq++;
-    const wait = Math.max(
-      retryDelay(error, this.failures, this.random),
-      Math.max(0, this.retryAfterUntil - now),
-    );
-    this.retryAt = now + wait;
+    const wait = retryDelay(error, this.failures, this.random);
+    this.retryAt = this.now() + wait;
     const known =
       this.list.rows.size ||
       this.list.marker !== null ||
@@ -1336,7 +1324,6 @@ export class ActivityStore {
     this.retryTimer = setTimeout(() => {
       this.retryTimer = undefined;
       this.retryAt = 0;
-      this.retryAfterUntil = 0;
       void this.sync();
     }, wait);
   }
@@ -1397,7 +1384,6 @@ export class ActivityStore {
       this.refreshed = true;
       this.failures = 0;
       this.retryAt = 0;
-      this.retryAfterUntil = 0;
       this.retryClearable = false;
       clearTimeout(this.retryTimer);
       this.retryTimer = undefined;
@@ -1460,51 +1446,29 @@ export class ActivityStore {
    * read, plus one more after it when asked meanwhile. Waits out a backoff. */
   sync = (): Promise<void> => this.startSync(false);
 
-  /** Clears read and write backoffs caused by network or server errors when
-   * the connection returns, keeping any relay `Retry-After` floor intact and
-   * leaving rate-limit (429) backoffs alone. */
-  reconnect() {
-    if (this.closed) return;
-    const now = this.now();
-    if (
+  /** Clears read and write backoffs caused by network or server errors (with
+   * no relay `Retry-After`) when the connection returns. Returns whether a
+   * pending read retry was cleared so callers can start a replacement read. */
+  reconnect(): boolean {
+    if (this.closed) return false;
+    const clearedRead =
       this.retryClearable &&
-      (this.retryTimer !== undefined || this.retryAt > 0)
-    ) {
+      (this.retryTimer !== undefined || this.retryAt > 0);
+    if (clearedRead) {
       clearTimeout(this.retryTimer);
       this.retryTimer = undefined;
       this.failures = 0;
+      this.retryAt = 0;
       this.retryClearable = false;
-      if (this.retryAfterUntil > now) {
-        const wait = this.retryAfterUntil - now;
-        this.retryAt = this.retryAfterUntil;
-        this.retryTimer = setTimeout(() => {
-          this.retryTimer = undefined;
-          this.retryAt = 0;
-          this.retryAfterUntil = 0;
-          void this.sync();
-        }, wait);
-      } else {
-        this.retryAt = 0;
-        this.retryAfterUntil = 0;
-      }
     }
     if (this.heldRetryClearable && this.heldRetryTimer !== undefined) {
       clearTimeout(this.heldRetryTimer);
       this.heldRetryTimer = undefined;
       this.heldFailures = 0;
       this.heldRetryClearable = false;
-      if (this.heldRetryAfterUntil > now) {
-        const wait = this.heldRetryAfterUntil - now;
-        this.heldRetryTimer = setTimeout(() => {
-          this.heldRetryTimer = undefined;
-          this.heldRetryAfterUntil = 0;
-          this.flushHeld();
-        }, wait);
-      } else {
-        this.heldRetryAfterUntil = 0;
-        this.flushHeld();
-      }
+      this.flushHeld();
     }
+    return clearedRead;
   }
 
   /** `sync()` in place of the read scheduled after a write, unless your own
@@ -1897,8 +1861,10 @@ export class ActivityStore {
             );
             applied.push(entry.intent);
           });
-          this.held.unshift(...retry);
-          this.trimHeld();
+          if (retry.length) {
+            this.held.unshift(...retry);
+            this.trimHeld();
+          }
           if (
             batch.some(
               ({ intent }, at) =>
@@ -1915,31 +1881,16 @@ export class ActivityStore {
           this.healthSeq++;
           this.emit();
           if (retry.length) {
-            const now = this.now();
-            const asked =
-              error instanceof ActivityReadError
-                ? Math.min(RETRY_AFTER_MAX_MS, error.retryAfterMs)
-                : 0;
-            if (asked > 0)
-              this.heldRetryAfterUntil = Math.max(
-                this.heldRetryAfterUntil,
-                now + asked,
-              );
             this.heldRetryClearable =
               failed && ActivityStore.isOutageError(error);
-            const delay = Math.max(
-              retryDelay(error, ++this.heldFailures, this.random),
-              Math.max(0, this.heldRetryAfterUntil - now),
-            );
+            const delay = retryDelay(error, ++this.heldFailures, this.random);
             this.heldRetryTimer = setTimeout(() => {
               this.heldRetryTimer = undefined;
-              this.heldRetryAfterUntil = 0;
               this.flushHeld();
             }, delay);
             return;
           }
           this.heldFailures = 0;
-          this.heldRetryAfterUntil = 0;
           this.heldRetryClearable = false;
         }
         if (!this.closed && epoch === this.epoch && !this.held.length)
@@ -1984,12 +1935,13 @@ export class ActivityStore {
   }
 
   /** Queues every mark through the single ordered write queue (capped at
-   * `MAX_HELD_INTENTS`) and overlays it onto `snapshot()` without mutating the
-   * confirmed list before relay confirmation. Once open, a mark goes out at
-   * once, or with the next batch while a POST is in flight. Transient
-   * failures (network errors, 408, 429, 5xx) and marks held behind the move
-   * retry in order until they land; per-intent `unknown` outcomes and other
-   * non-terminal 4xx drop after `MAX_SEND_ATTEMPTS`; HTTP 400/404 are terminal. */
+   * `MAX_HELD_INTENTS` while writes are held or retrying) and overlays it onto
+   * `snapshot()` without mutating the confirmed list before relay confirmation.
+   * Once open, a mark goes out at once, or with the next batch while a POST is
+   * in flight. Transient failures (network errors, 408, 429, 5xx) and marks
+   * held behind the move retry in order until they land; per-intent `unknown`
+   * outcomes and other non-terminal 4xx drop after `MAX_SEND_ATTEMPTS`; HTTP
+   * 400/404 are terminal. */
   send = async (
     intents: readonly ReadIntent[],
     captured?: ReadonlyMap<ReadIntent, CapturedRowPreview>,
@@ -2004,7 +1956,7 @@ export class ActivityStore {
         ...(duringHold ? { duringHold } : {}),
       });
     }
-    this.trimHeld();
+    if (!this.writesOpen || this.heldRetryTimer !== undefined) this.trimHeld();
     this.healthSeq++;
     this.emit();
     if (this.writesOpen) this.writeSeq++;
@@ -2297,7 +2249,6 @@ export class ActivityStore {
     this.heldInFlight = [];
     this.flushingHeld = false;
     this.heldFailures = 0;
-    this.heldRetryAfterUntil = 0;
     this.heldRetryClearable = false;
     this.rowReadSeq.clear();
     this.list = new ActivityList();
@@ -2305,7 +2256,6 @@ export class ActivityStore {
     void Promise.resolve(this.storage.clear()).catch(() => {});
     this.failures = 0;
     this.retryAt = 0;
-    this.retryAfterUntil = 0;
     this.retryClearable = false;
     this.emit();
   }
@@ -2315,9 +2265,7 @@ export class ActivityStore {
     if (this.flagsQueued) this.persistFlags();
     this.closed = true;
     this.stopTimers();
-    this.retryAfterUntil = 0;
     this.retryClearable = false;
-    this.heldRetryAfterUntil = 0;
     this.heldRetryClearable = false;
     this.liveDuringRead = undefined;
     this.deletedDuringRead = undefined;

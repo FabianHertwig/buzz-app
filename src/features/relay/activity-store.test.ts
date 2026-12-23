@@ -3093,7 +3093,22 @@ test("network failures, 429, and 5xx never drop a mark on MAX_SEND_ATTEMPTS, whi
   expect(row(store, `dm:${DM}`)?.unread).toBe(false);
   expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
 
-  // Even with writes open, an outage queue stays bounded at MAX_HELD_INTENTS.
+  // On a healthy relay, a large single-call sweep (> MAX_HELD_INTENTS) sends every mark without dropping.
+  const sweepSize = MAX_HELD_INTENTS + 200;
+  for (let b = 0; b < sweepSize / 100; b++) relay.write(applied(100));
+  relay.read({ rows: [], totals: null, marker: "100.7" });
+  const writesBeforeSweep = relay.writes().length;
+  await store.send(
+    Array.from({ length: sweepSize }, (_, i) =>
+      through(CHANNEL, i.toString(16).padStart(64, "0")),
+    ),
+  );
+  await store.whenFlushed();
+  expect(relay.writes()).toHaveLength(writesBeforeSweep + sweepSize / 100);
+  expect(store.heldCount).toBe(0);
+  expect(store.healthSnapshot().writes.dropped).toBe(0);
+
+  // While writes are retrying during an outage, the queue stays bounded at MAX_HELD_INTENTS.
   relay.write({}, { status: 503 });
   await store.send([through(DM, hex("c"))]);
   const extra = Array.from({ length: MAX_HELD_INTENTS + 19 }, (_, i) =>
