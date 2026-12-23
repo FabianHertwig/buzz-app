@@ -4,6 +4,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { StrictMode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import { MessageEditScope } from "../../features/messages/MessageEditScope";
 import type { ChannelMessage } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import { SaveToggle } from "./SaveToggle";
@@ -145,24 +146,26 @@ it("saves and marks unread, keeping a message saved already", async () => {
   const close = vi.fn();
   const onSaved = vi.fn();
   render(
-    <SaveToggle
-      message={message}
-      session={
-        {
-          reminders: { create, snapshot: () => state(false) },
-          unread: { markUnreadLocal },
-        } as unknown as RelaySession
-      }
-      close={close}
-      onSaved={onSaved}
-      markUnread
-    />,
+    <MessageEditScope threadRootId="root">
+      <SaveToggle
+        message={message}
+        session={
+          {
+            reminders: { create, snapshot: () => state(false) },
+            unread: { markUnreadLocal },
+          } as unknown as RelaySession
+        }
+        close={close}
+        onSaved={onSaved}
+        markUnread
+      />
+    </MessageEditScope>,
   );
   await waitFor(() => expect(close).toHaveBeenCalledOnce());
   expect(onSaved).toHaveBeenCalledExactlyOnceWith("r2");
   expect(markUnreadLocal).toHaveBeenCalledExactlyOnceWith(
     { kind: "message", channelId: "c", messageId: "m" },
-    undefined,
+    "root",
   );
   cleanup();
   const cancel = vi.fn();

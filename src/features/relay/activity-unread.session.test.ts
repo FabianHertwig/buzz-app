@@ -770,42 +770,45 @@ it("a catch-up still saving when its visit leaves does not undo that visit's mar
   });
 });
 
-it("a message marked unread here shows read once its row is read on another device", async () => {
-  vi.useFakeTimers();
-  const h = markable();
-  h.relay.write(applied(1));
-  h.relay.write(
-    applied(1, [
-      {
-        ...conversationRow(CHANNEL, { preview: h.plain.id }),
-        unread_from: h.plain.id,
-      },
-    ]),
-  );
-  await h.unread.ensure();
-  await h.unread.reading(CHANNEL).catchUp(h.plain.id);
-  await h.mark(CHANNEL, h.plain.id);
-  expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(true);
-  expect(rowUnread(h.snapshot(), false, false)).toBe(true);
-  // Our own write is answered before the other device's read arrives.
-  await vi.advanceTimersByTimeAsync(0);
-  expect(h.relay.writes()).toHaveLength(2);
-  h.relay.read({
-    rows: [conversationRow(CHANNEL, { unread: false, preview: h.plain.id })],
-    totals: totals(),
-    marker: "200.1",
-  });
-  await vi.advanceTimersByTimeAsync(60_000);
-  expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(false);
-  expect(rowUnread(h.snapshot(), false, false)).toBe(false);
-  // A later message makes the row unread, not the old one again.
-  h.receive([message(h.peer, CHANNEL, "later", 20)], {
-    phase: "live",
-    channelId: CHANNEL,
-  });
-  expect(rowUnread(h.snapshot(), false, false)).toBe(true);
-  expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(false);
-});
+it.each([true, false])(
+  "a message marked unread here shows read once its row is read on another device (relay names the message: %s)",
+  async (named) => {
+    vi.useFakeTimers();
+    const h = markable();
+    h.relay.write(applied(1));
+    h.relay.write(
+      applied(1, [
+        {
+          ...conversationRow(CHANNEL, { preview: h.plain.id }),
+          unread_from: named ? h.plain.id : null,
+        },
+      ]),
+    );
+    await h.unread.ensure();
+    await h.unread.reading(CHANNEL).catchUp(h.plain.id);
+    await h.mark(CHANNEL, h.plain.id);
+    expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(true);
+    expect(rowUnread(h.snapshot(), false, false)).toBe(true);
+    // Our own write is answered before the other device's read arrives.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.relay.writes()).toHaveLength(2);
+    h.relay.read({
+      rows: [conversationRow(CHANNEL, { unread: false, preview: h.plain.id })],
+      totals: totals(),
+      marker: "200.1",
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(false);
+    expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+    // A later message makes the row unread, not the old one again.
+    h.receive([message(h.peer, CHANNEL, "later", 20)], {
+      phase: "live",
+      channelId: CHANNEL,
+    });
+    expect(rowUnread(h.snapshot(), false, false)).toBe(true);
+    expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(false);
+  },
+);
 
 it("Mark as read leaves a muted channel's unseen mention unread", async () => {
   const peer = keypair();
@@ -948,7 +951,7 @@ it("a mark read on another device while the app was closed is cleared once its m
   expect(h.session.unread.attention(CHANNEL, plain.id).marked).toBeUndefined();
 });
 
-it("a DM message marked unread on this device stays in Activity and lights its row, though the relay lists the DM read", async () => {
+it("a DM message marked unread here shows in Activity and lights its row until it is read", async () => {
   const h = markable();
   await h.unread.ensure();
   await h.unread.reading(DM).catchUp(h.dm.id);
@@ -1122,7 +1125,7 @@ it("a device-marked DM preview reuses folded edits and image attachment labels, 
   expect(bogus?.threadOnly).toBeUndefined();
 });
 
-it("a reply marked unread on this device keeps its thread in Activity, though the relay lists the thread read", async () => {
+it("a reply marked unread here keeps its thread in Activity", async () => {
   const h = markable();
   await h.unread.reading(CHANNEL, h.top.id).catchUp(h.reply.id, h.top.id);
   expect(h.unread.activity(CHANNEL).items).toEqual([]);

@@ -6,6 +6,7 @@ import "@testing-library/jest-dom/vitest";
 import { composerDOMFixture } from "./composer-testing";
 import type { ComposerInputElement } from "./composer-dom";
 import { MessageComposer } from "./MessageComposer";
+import { MessageEditScope } from "./MessageEditScope";
 import {
   act,
   cleanup,
@@ -1891,7 +1892,9 @@ async function heldUnreadAction(action: "read" | "unread") {
       <MenuRoot>
         <MenuTrigger>Read actions</MenuTrigger>
         <MenuPopup>
-          <MessageReadStateItem row={row} session={current} />
+          <MessageEditScope threadRootId="root">
+            <MessageReadStateItem row={row} session={current} />
+          </MessageEditScope>
         </MenuPopup>
       </MenuRoot>
     </MessageManagement>
@@ -1906,7 +1909,7 @@ async function heldUnreadAction(action: "read" | "unread") {
   else
     expect(mutation).toHaveBeenCalledExactlyOnceWith(
       { kind: "message", channelId: "room", messageId: row.id },
-      undefined,
+      "root",
     );
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   return { result, mutation, mounted, surface, session };
