@@ -35002,6 +35002,7 @@ describe("synced teams", () => {
     await vi.waitFor(() => expect(held).toBe(1));
     // Its config channels are up again first.
     await vi.waitFor(() => expect(f.service.snapshot().syncsTeams).toBe(true));
+    expect(f.service.snapshot().agentsRead).toBe(false);
     const unread =
       /^Can't tell yet whether npub…\w+ is in relay\.example\.test; try again shortly$/;
     await expect(f.service.saveTeam(crew([bot, hostedKey]))).rejects.toThrow(
@@ -35009,6 +35010,7 @@ describe("synced teams", () => {
     );
     fail();
     await settle();
+    expect(f.service.snapshot().agentsRead).toBe(false);
     await expect(f.service.saveTeam(crew([bot, hostedKey]))).rejects.toThrow(
       unread,
     );
@@ -35021,6 +35023,7 @@ describe("synced teams", () => {
       expect(f.service.find(hostedKey)?.place).toBe("hosted");
       expect(f.service.snapshot().syncsTeams).toBe(true);
     });
+    expect(f.service.snapshot().agentsRead).toBe(true);
     await f.service.saveTeam(crew([bot, hostedKey]));
     expect(f.saveTeam).toHaveBeenCalledWith(
       expect.objectContaining({ members: [bot, hostedKey] }),

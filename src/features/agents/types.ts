@@ -1743,6 +1743,9 @@ export type AgentsSnapshot = Readonly<{
   /** Whether the selected community's config channels are up, so a new team
    * made there syncs. What `teamHere` says of a new team changes with it. */
   syncsTeams?: boolean;
+  /** Whether the viewer's agent records in the selected community have been
+   * read. Until then `agents` may lack hosted ones and ones on other devices. */
+  agentsRead?: boolean;
   error?: string;
 }>;
 export type { Carry, Team };
