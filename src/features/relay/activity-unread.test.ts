@@ -389,12 +389,25 @@ test("mark all read sends one mark per unread row", async () => {
 });
 
 test.each(["markAllChannelsRead", "markChannelRead"] as const)(
-  "%s reads muted rows while the relay counts a mention unread",
+  "%s reads muted rows not read yet while the relay counts a mention unread",
   async (mark) => {
+    const unknown = { id: null, at: 1796742805 };
     const rows = [
-      conversationRow(CHANNEL, { unread: false, muted: true }),
-      { ...threadRow(ROOT_A, CHANNEL, { unread: false }), state: "muted" },
+      {
+        ...conversationRow(CHANNEL, { unread: false, muted: true }),
+        read_through: unknown,
+      },
+      {
+        ...threadRow(ROOT_A, CHANNEL, { unread: false }),
+        state: "muted",
+        read_through: unknown,
+      },
       threadRow(ROOT_B, CHANNEL, { unread: false }),
+      // Muted, and already read through its newest reply.
+      {
+        ...threadRow(hex("3"), CHANNEL, { unread: false, preview: hex("b") }),
+        state: "muted",
+      },
     ];
     const h = await setup([], rows, [], undefined, true, 1);
     await h.loaded();

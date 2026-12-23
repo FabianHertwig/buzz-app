@@ -238,8 +238,8 @@ export type LiveActivityMessage = Readonly<{
   own: boolean;
   /** Your own message, sent from this client. */
   sentHere?: boolean;
-  /** Someone else's reply in a thread you started. */
-  inOwnThread?: boolean;
+  /** Someone else's direct reply to a message of yours. */
+  answersYou?: boolean;
 }>;
 
 export type CapturedRowPreview = Readonly<{
@@ -2019,7 +2019,8 @@ export class ActivityStore {
   /** Applies a live message to its rows (the contract's rule), until the
    * next `since` read corrects them. Only the relay knows whether your own
    * message from elsewhere read its row, so if the row shows unread, ask. A
-   * reply for people in your thread lists it, so if it is not listed, ask. */
+   * reply for people to your message lists its thread, so if it is not listed,
+   * ask. */
   observe(message: LiveActivityMessage) {
     if (this.closed) return;
     const at = Math.floor(this.now() / 1000);
@@ -2055,7 +2056,7 @@ export class ActivityStore {
       }
     }
     if (
-      message.inOwnThread &&
+      message.answersYou &&
       !message.agents &&
       !this.list.rows.has(`thread:${message.rootId}`)
     )

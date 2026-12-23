@@ -83,8 +83,6 @@ export type ActivityRow = Readonly<{
   preview: Readonly<{ id: string; pubkey: string; createdAt: number }> | null;
   unread: boolean;
   muted: boolean;
-  /** The message the row was last read through, possibly deleted since. */
-  readThrough?: string;
   /** The message the relay lists the row as marked unread from. */
   unreadFrom?: string | undefined;
   /** The message you last read the row through; absent when the relay does not
@@ -203,13 +201,11 @@ export function parseActivityRow(raw: unknown): ActivityRow | undefined {
   const preview = parsePreview(raw.preview);
   if (!identity || !status) return;
   if (preview === undefined) return;
-  const readThrough = record(raw.read_through) && raw.read_through.id;
   return Object.freeze({
     ...identity,
     at: raw.at,
     preview,
     ...status,
-    ...(matches(readThrough, HEX) ? { readThrough } : {}),
     ...(matches(raw.unread_from, HEX) ? { unreadFrom: raw.unread_from } : {}),
     ...(record(raw.read_through) && matches(raw.read_through.id, HEX)
       ? { readThrough: raw.read_through.id }
@@ -233,7 +229,6 @@ export function activityRowWire(row: ActivityRow) {
     },
     unread: row.unread,
     state: row.muted ? "muted" : "default",
-    ...(row.readThrough ? { read_through: { id: row.readThrough } } : {}),
     ...(row.unreadFrom ? { unread_from: row.unreadFrom } : {}),
     ...(row.readThrough ? { read_through: { id: row.readThrough } } : {}),
   };

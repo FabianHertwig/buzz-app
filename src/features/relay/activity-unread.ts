@@ -73,12 +73,14 @@ const isContent = (event: RelayEvent) =>
 export function liveMessage(event: RelayEvent, viewer: string) {
   const channelId = channelOf(event);
   if (!isContent(event) || !channelId) return;
+  const ref = threadReference(event);
   return {
     channelId,
     id: event.id,
     pubkey: event.pubkey,
     createdAt: event.created_at,
-    rootId: threadReference(event)?.rootId,
+    rootId: ref?.rootId,
+    parentId: ref?.parentId,
     broadcast: isBroadcast(event),
     agents: agentAudience(event),
     own: event.pubkey === viewer,
@@ -510,13 +512,19 @@ class ActivityIntents {
       : [];
   }
 
-  /** Whether a read sweeps this row: unread on the relay; or muted while the
-   * relay counts a mention unread, since a muted row never says it holds one;
-   * or, before carryover lands, unread in NIP-RS (the pending `carry_unread`
-   * may make it unread, and the mark queues after it). */
+  /** Whether a read sweeps this row: unread on the relay; or muted and not
+   * read through its preview while the relay counts a mention unread, since a
+   * muted row never says it holds one; or, before carryover lands, unread in
+   * NIP-RS (the pending `carry_unread` may make it unread, and the mark queues
+   * after it). */
   private sweeps(row: ActivityRow) {
     if (row.unread) return true;
-    if (row.muted && this.rows.hasMentions()) return true;
+    if (
+      row.muted &&
+      row.readThrough !== row.preview?.id &&
+      this.rows.hasMentions()
+    )
+      return true;
     if (this.rows.carried()) return false;
     const local = this.base.snapshot(rowTarget(row));
     return local.manual !== "none" || (local.observedCount ?? 0) > 0;
