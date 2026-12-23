@@ -390,3 +390,50 @@ it("reads a folded control again once what it shows changes, whatever the width"
     expect(back.state.hidden).toEqual(before.state.hidden);
   }
 });
+
+it("makes room for a tool brought back from the menu, keeping the menu for even one", () => {
+  // As the host reads it: a tool in use leaves the slots and joins what
+  // never folds.
+  const use = (toolbar: Bar, id: string): Bar => {
+    const { [id]: width = 0, ...controls } = toolbar.controls;
+    return { ...toolbar, base: toolbar.base + width, controls };
+  };
+  const run = (
+    state: FoldState,
+    toolbar: Bar,
+    width: number,
+    kept: boolean,
+  ) => {
+    let next = state;
+    for (let reads = 0; reads < 10; reads += 1) {
+      const before = next;
+      next = solveFold(next, slots(toolbar), {
+        ...read(toolbar, next, width),
+        kept,
+      });
+      if (next === before) return next;
+    }
+    throw new Error("Never settled");
+  };
+  const full = bar();
+  const folded = run(unfolded, full, 380, false);
+  expect(folded.hidden).toEqual(["cost", "workspace", "model", "schedule"]);
+  // The model is back, so the next in line leaves for it.
+  const using = run(folded, use(full, "model"), 380, true);
+  expect(using.hidden).toEqual([
+    "cost",
+    "workspace",
+    "schedule",
+    "issues",
+    "voice",
+  ]);
+  expect(run(using, full, 380, false).hidden).toEqual(folded.hidden);
+
+  const two = { ...full, controls: { cost: 80, emoji: 30 }, steps: {} };
+  const both = run(unfolded, two, 180, false);
+  expect(both.hidden).toEqual(["cost", "emoji"]);
+  expect(run(both, use(two, "emoji"), 180, true).hidden).toEqual(["cost"]);
+  expect(run(both, use(two, "emoji"), 400, true).hidden).toEqual([]);
+  // With the menu there already, one is enough where one makes room.
+  expect(run(unfolded, two, 210, true).hidden).toEqual(["cost"]);
+});

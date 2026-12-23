@@ -14,6 +14,7 @@ import {
 import {
   DotsThreeIcon,
   PaperclipIcon,
+  PuzzleIcon,
   TextAaIcon,
 } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
@@ -26,6 +27,7 @@ import {
   MenuTrigger,
 } from "../../shared/design-system/ui/Menu";
 import type { FoldedFormatting } from "./ComposerFormattingTools";
+import type { InstalledButton } from "./useInstalledTools";
 
 /** Attach as a row of the folded toolbar's menu. */
 export function AttachRow({
@@ -39,6 +41,45 @@ export function AttachRow({
       </MenuIcon>
       Attach files
     </MenuItem>
+  );
+}
+
+/** An installed plugin's tool in the folded toolbar's menu: it only draws its
+ * own buttons, so the host gives each a row that `press`es it, named by the
+ * tool and, of several, the button. */
+export function InstalledToolRows({
+  title,
+  buttons,
+  press,
+}: Readonly<{
+  title: string;
+  buttons: readonly InstalledButton[];
+  press(button: InstalledButton): void;
+}>) {
+  const row = (label: string, button?: InstalledButton) => (
+    <MenuItem
+      key={button?.index ?? "none"}
+      label={label}
+      disabled={!button || button.disabled}
+      onClick={() => {
+        // The menu hands focus back to its button first.
+        if (button) requestAnimationFrame(() => press(button));
+      }}
+    >
+      <MenuIcon>
+        <PuzzleIcon size={16} />
+      </MenuIcon>
+      {label}
+    </MenuItem>
+  );
+  if (buttons.length < 2) return row(title, buttons[0]);
+  return buttons.map((button) =>
+    row(
+      button.name && button.name.toLowerCase() !== title.toLowerCase()
+        ? `${title}: ${button.name}`
+        : title,
+      button,
+    ),
   );
 }
 

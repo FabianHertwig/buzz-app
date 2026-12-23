@@ -255,7 +255,14 @@ import {
 import { ComposerLinkDialog } from "./ComposerLinkDialog";
 import { ComposerLinkMenu } from "./ComposerLinkMenu";
 import { ComposerFormattingTools } from "./ComposerFormattingTools";
-import { AttachRow, ComposerToolMenu, FormattingRow } from "./ComposerToolMenu";
+import {
+  AttachRow,
+  ComposerToolMenu,
+  FormattingRow,
+  InstalledToolRows,
+} from "./ComposerToolMenu";
+import { PluginDialogFocus } from "../plugin-ui/dialog-focus";
+import { useInstalledTools } from "./useInstalledTools";
 import { type FoldSlot, useToolbarFold } from "./useToolbarFold";
 import { useMarkdownAsTypedPreference } from "./markdown-input-preference";
 import { AgentsContext, useSessionState } from "../agents/react";
@@ -5715,7 +5722,9 @@ function Composer({
     return () => {
       if (!held) return;
       held = false;
-      setMenuHolds((count) => count - 1);
+      // Let the closing popup hand focus back to More tools first. If
+      // the row then unfolds, the toolbar can return focus to the draft.
+      queueMicrotask(() => setMenuHolds((count) => count - 1));
     };
   }, []);
   // Four or more tagged people add a last step, down to one face and a count.
@@ -5752,10 +5761,28 @@ function Composer({
   const hasProject = !!project;
   const rowTools = useComposerToolOrder(extensions?.tools);
   const sendTools = useComposerToolOrder(extensions?.tools, "send");
+  const installedTools = useMemo(
+    () =>
+      new Set(
+        [...rowTools, ...sendTools]
+          .filter((tool) => tool.installed)
+          .map((tool) => tool.key),
+      ),
+    [rowTools, sendTools],
+  );
+  const {
+    out: toolsInUse,
+    rows: toolButtons,
+    press: pressTool,
+    dialogFocus,
+    focusToolbar,
+  } = useInstalledTools(toolbarRow, installedTools.size > 0, input);
   const foldSlots = useMemo(() => {
     // The row's own order, left to right, past the recipients.
     const row = [
-      ...rowTools.filter((tool) => tool.folds),
+      ...rowTools.filter(
+        (tool) => tool.folds && !toolsInUse.includes(tool.key),
+      ),
       ...(canAttach ? [{ key: "attach", order: attachOrder }] : []),
       ...(!markdownAsTyped
         ? [{ key: "formatting", order: formattingOrder }]
@@ -5769,7 +5796,9 @@ function Composer({
       ...(models.shown ? ["model"] : []),
       ...(hasProject ? ["workspace"] : []),
       ...(!editing.target
-        ? sendTools.filter((tool) => tool.folds).map((tool) => tool.key)
+        ? sendTools
+            .filter((tool) => tool.folds && !toolsInUse.includes(tool.key))
+            .map((tool) => tool.key)
         : []),
     ].reverse();
     const slots: FoldSlot[] = order.map((id) => ({ id, kind: "control" }));
@@ -5783,6 +5812,7 @@ function Composer({
   }, [
     rowTools,
     sendTools,
+    toolsInUse,
     canAttach,
     markdownAsTyped,
     scheduled,
@@ -5796,15 +5826,10 @@ function Composer({
     toolbarRow,
     foldSlots,
     voice.capturing || schedulePicker || menuHolds > 0,
-    // Folded, the menu's button stands in for what left; unfolded, the draft.
-    (folded) => {
-      const more = folded.size
-        ? toolbarRow.current?.querySelector<HTMLElement>("[data-tool-menu]")
-        : undefined;
-      if (more) more.focus();
-      else input.current?.focus();
-    },
+    (folded) => focusToolbar(folded.size > 0),
     menuRows,
+    toolsInUse.length > 0,
+    toolButtons,
   );
   const folded = foldSlots.some(
     (slot) => slot.kind === "control" && hidden.has(slot.id),
@@ -5812,12 +5837,29 @@ function Composer({
   const compact = hidden.has("compact");
   const facesFloor = hidden.has("faces");
   const foldSlot = useCallback(
-    (id: string, node: ReactNode) => (
-      <span className={styles.foldSlot} data-fold-slot={id}>
-        {node}
-      </span>
-    ),
-    [],
+    (id: string, node: ReactNode) => {
+      const parked = hidden.has(id) && !toolsInUse.includes(id);
+      const installed = installedTools.has(id);
+      return (
+        <span
+          className={styles.foldSlot}
+          data-fold-slot={id}
+          data-installed-tool={installed ? "" : undefined}
+          data-fold-out={toolsInUse.includes(id) ? "" : undefined}
+          data-fold-parked={parked ? "" : undefined}
+          inert={parked || undefined}
+        >
+          {installed ? (
+            <PluginDialogFocus value={() => dialogFocus(id)}>
+              {node}
+            </PluginDialogFocus>
+          ) : (
+            node
+          )}
+        </span>
+      );
+    },
+    [installedTools, toolsInUse, hidden, dialogFocus],
   );
   const menuSlot = useCallback(
     (id: string, node: ReactNode) => (
@@ -5826,6 +5868,17 @@ function Composer({
       </span>
     ),
     [],
+  );
+  const installedRow = useCallback(
+    (id: string, title: string) =>
+      !toolsInUse.includes(id) && (
+        <InstalledToolRows
+          title={title}
+          buttons={toolButtons.get(id) ?? []}
+          press={(button) => pressTool(id, button)}
+        />
+      ),
+    [toolsInUse, toolButtons, pressTool],
   );
   const renderLeadingTools = useCallback(
     (tools: ReactNode) => (
@@ -6799,6 +6852,7 @@ function Composer({
                                     menu
                                     hidden={hidden}
                                     slot={menuSlot}
+                                    installedRow={installedRow}
                                     host={[
                                       {
                                         key: "attach",
@@ -6846,6 +6900,7 @@ function Composer({
                                     menu
                                     hidden={hidden}
                                     slot={menuSlot}
+                                    installedRow={installedRow}
                                     {...toolProps}
                                   />
                                 ),

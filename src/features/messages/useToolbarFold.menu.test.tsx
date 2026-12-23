@@ -1,6 +1,17 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { PluginDialogFocus } from "../plugin-ui/dialog-focus";
+import { pluginUi } from "../plugin-ui/service";
+import { useInstalledTools } from "./useInstalledTools";
 import { type FoldSlot, useToolbarFold } from "./useToolbarFold";
 
 // jsdom lays nothing out, so each box is as wide as its `data-width`, the row
@@ -60,18 +71,26 @@ function Late({ children }: { children: ReactNode }) {
 /** A row that never folds (100), three 30-wide controls and a 20-wide menu
  * button; the menu lists what's hidden, and the `empty` control's menu row
  * draws nothing. Focus that leaves with a control goes to the menu button. */
-function Toolbar({ empty }: { empty?: string }) {
+function Toolbar({ empty, tool }: { empty?: string; tool?: ReactNode }) {
+  const draft = useRef<HTMLInputElement>(null);
   const row = useRef<HTMLDivElement>(null);
   const [menu, setMenu] = useState<HTMLElement | null>(null);
+  const { rows, press, dialogFocus, focusToolbar } = useInstalledTools(
+    row,
+    !!tool,
+    draft,
+  );
+  const action = rows.get("preview")?.[0];
   const { hidden } = useToolbarFold(
     row,
-    slots,
+    tool ? [...slots, { kind: "control", id: "preview" }] : slots,
     false,
-    () => row.current?.querySelector<HTMLElement>("[data-tool-menu]")?.focus(),
+    (folded) => focusToolbar(folded.size > 0),
     menu,
   );
   return (
     <>
+      {tool && <input ref={draft} aria-label="Draft" />}
       <div
         ref={(element) => {
           row.current = element;
@@ -104,24 +123,42 @@ function Toolbar({ empty }: { empty?: string }) {
               </span>
             ),
         )}
-        <button
-          type="button"
-          data-tool-menu=""
-          data-width={20}
-          hidden={!hidden.size}
-        >
-          More
-        </button>
+        {tool && (
+          <span
+            data-installed-tool=""
+            data-fold-slot="preview"
+            hidden={hidden.has("preview")}
+          >
+            <PluginDialogFocus value={() => dialogFocus("preview")}>
+              {tool}
+            </PluginDialogFocus>
+          </span>
+        )}
+        {hidden.size > 0 && (
+          <button type="button" data-tool-menu="" data-width={20}>
+            More
+          </button>
+        )}
       </div>
       {hidden.size > 0 && (
         <Late>
           <div ref={setMenu} role="menu">
             {[...hidden].map((id) => (
               <div key={id} data-fold-row={id}>
-                {id !== empty && (
-                  <div role="menuitem" tabIndex={-1}>
-                    {id}
-                  </div>
+                {id === "preview" && action ? (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => press(id, action)}
+                  >
+                    {action.name}
+                  </button>
+                ) : (
+                  id !== empty && (
+                    <div role="menuitem" tabIndex={-1}>
+                      {id}
+                    </div>
+                  )
                 )}
               </div>
             ))}
@@ -152,9 +189,16 @@ it("keeps a control whose menu row draws nothing on the row when the menu comes 
   expect(screen.queryByRole("menuitem", { name: "voice" })).toBeNull();
 });
 
-it("gives focus to the menu button when folding away the focused control takes two passes, and leaves it alone after", async () => {
+it("recovers focus across two passes without taking over a modal dialog", async () => {
   width = 190;
-  render(<Toolbar />);
+  const { rerender } = render(
+    <>
+      <Toolbar />
+      <div role="dialog" aria-modal="true">
+        <input />
+      </div>
+    </>,
+  );
   await act(async () => {});
   const frames = () => act(() => new Promise((done) => setTimeout(done, 50)));
   screen.getByRole("button", { name: "voice" }).focus();
@@ -172,4 +216,125 @@ it("gives focus to the menu button when folding away the focused control takes t
   resizeTo(190);
   await frames();
   expect(document.activeElement).toBe(document.body);
+
+  // A dialog that closes during a fold owns its own focus return.
+  screen.getByRole("textbox").focus();
+  resizeTo(130);
+  rerender(<Toolbar />);
+  await frames();
+  expect(document.activeElement).toBe(document.body);
+});
+
+// Keep the installed tool mounted when folded, as the composer does.
+// The plugin can finish loading, change its button or move focus itself.
+async function preview({ late = false, move = false, direct = false } = {}) {
+  let loaded = () => {};
+  function Preview({ change }: { change?: string }) {
+    const [open, setOpen] = useState(false);
+    return (
+      <>
+        <button
+          type="button"
+          data-width={30}
+          key={change === "replace" ? "replacement" : "original"}
+          disabled={change === "disable"}
+          onClick={() => {
+            if (late) loaded = () => setOpen(true);
+            else setOpen(true);
+          }}
+        >
+          {change === "rename" || change === "replace" ? "Edit" : "Preview"}
+        </button>
+        <pluginUi.Dialog
+          title="Preview draft"
+          open={open}
+          onOpenChange={setOpen}
+        >
+          <button
+            type="button"
+            onClick={() => {
+              setOpen(false);
+              if (move) draft.focus();
+            }}
+          >
+            Done
+          </button>
+        </pluginUi.Dialog>
+      </>
+    );
+  }
+  width = 120;
+  const { rerender } = render(<Toolbar tool={<Preview />} />);
+  const draft = screen.getByRole("textbox");
+  const more = screen.getByRole("button", { name: "More" });
+  if (direct) {
+    resizeTo(240);
+    fireEvent.click(await screen.findByRole("button", { name: "Preview" }));
+  } else {
+    more.focus();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Preview" }));
+  }
+  if (late) {
+    await act(async () => {});
+    draft.focus();
+    act(() => loaded());
+  }
+  const done = await screen.findByRole("button", { name: "Done" });
+  await waitFor(() => expect(document.activeElement).toBe(done));
+  return {
+    draft,
+    more,
+    done,
+    change: (change: string) =>
+      rerender(<Toolbar tool={<Preview change={change} />} />),
+  };
+}
+
+it.each([true, false])(
+  "returns to the same button after a rename (direct: %s)",
+  async (direct) => {
+    const dialog = await preview({ direct });
+    if (!direct) resizeTo(240);
+    dialog.change("rename");
+    fireEvent.click(dialog.done);
+    const renamed = await screen.findByRole("button", { name: "Edit" });
+    await waitFor(() => expect(document.activeElement).toBe(renamed));
+  },
+);
+
+it.each(["disable", "replace"])(
+  "falls back to the draft when the plugin changes the opener (%s)",
+  async (change) => {
+    const dialog = await preview();
+    resizeTo(240);
+    dialog.change(change);
+    fireEvent.click(dialog.done);
+    await waitFor(() => expect(document.activeElement).toBe(dialog.draft));
+  },
+);
+
+it("follows the opener only when the dialog itself returned to More", async () => {
+  for (const move of [false, true]) {
+    const { draft, more, done } = await preview({ move });
+    fireEvent.click(done);
+    if (move) {
+      // The plugin already focused the draft. Tabbing back to More is a new visit.
+      await waitFor(() => expect(document.activeElement).toBe(draft));
+      await userEvent.tab();
+    }
+    await waitFor(() => expect(document.activeElement).toBe(more));
+    resizeTo(240);
+    const target = move
+      ? draft
+      : screen.getByRole("button", { name: "Preview" });
+    await waitFor(() => expect(document.activeElement).toBe(target));
+    cleanup();
+  }
+});
+
+it("forgets the press if focus moved on before the dialog opened", async () => {
+  const { draft, done } = await preview({ late: true });
+  resizeTo(240);
+  fireEvent.click(done);
+  await waitFor(() => expect(document.activeElement).toBe(draft));
 });

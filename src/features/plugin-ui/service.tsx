@@ -148,6 +148,7 @@ import {
   UserStatusDisplay,
   plugin as userStatus,
 } from "../user-status/StatusDisplay";
+import { usePluginDialogFocus } from "./dialog-focus";
 import type {
   PluginAccordionProps,
   PluginAlertDialogProps,
@@ -386,11 +387,13 @@ const controls = {
   Dialog: function PluginDialog(props: PluginDialogProps) {
     const anchor = useRef<HTMLSpanElement>(null);
     const host = readPluginProps(dialogProps, props);
+    const finalFocus = usePluginDialogFocus(host.open);
     return (
       <Dialog
         {...host}
         title={<span ref={anchor}>{host.title}</span>}
         initialFocus={initialFocus(anchor)}
+        finalFocus={finalFocus}
       />
     );
   },
