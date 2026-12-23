@@ -1331,7 +1331,7 @@ test("a held since response preserves newer live updates and reconciles totals",
 
   // 4b. A live message then its deletion arrive during a held since read whose
   // response already reflects the deletion: it must not put the deleted message
-  // back as unread.
+  // back as unread, and still reconciles in case an earlier live message survived.
   {
     const { relay, store } = loaded([
       conversationRow(CHANNEL, { unread: false, preview: hex("a") }),
@@ -1343,22 +1343,64 @@ test("a held since response preserves newer live updates and reconciles totals",
       totals: totals(),
       marker: "100.6",
     });
-    const synced = store.sync();
+    relay.read({ rows: [], totals: null, marker: "100.7" });
+    void store.sync();
     await gate.arrived();
     store.observe({ ...message, id: hex("f") });
     expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(true);
     store.observeDeletions(new Set([hex("f")]));
     gate.release();
-    await synced;
+    await gate.arrived();
     expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
       unread: false,
       preview: { id: hex("a") },
     });
     expect(store.snapshot().totals?.channel).toBe(0);
-    expect(relay.reads()).toHaveLength(2);
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(2));
+    expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
+      unread: false,
+      preview: { id: hex("a") },
+    });
+    expect(store.snapshot().totals?.channel).toBe(0);
   }
 
-  // 4c. A live deletion arrives during a held since read that predates the
+  // 4c. Two live messages arrive during a held since read (whose response
+  // predates both) and the second is deleted: discarding the live override
+  // triggers a follow-up check that restores the surviving first message.
+  {
+    const { relay, store } = loaded([
+      conversationRow(CHANNEL, { unread: false, preview: hex("a") }),
+    ]);
+    await store.sync();
+    const gate = holdReads(relay);
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: false, preview: hex("a") })],
+      totals: totals(),
+      marker: "100.6",
+    });
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+      totals: totals({ channel: 1 }),
+      marker: "100.7",
+    });
+    void store.sync();
+    await gate.arrived();
+    store.observe({ ...message, id: hex("b") });
+    store.observe({ ...message, id: hex("c") });
+    store.observeDeletions(new Set([hex("c")]));
+    gate.release();
+    await gate.arrived();
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(2));
+    expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
+      unread: true,
+      preview: { id: hex("b") },
+    });
+    expect(store.snapshot().totals?.channel).toBe(1);
+  }
+
+  // 4d. A live deletion arrives during a held since read that predates the
   // deletion: the store schedules a follow-up check and clears the row.
   {
     const { relay, store } = loaded([

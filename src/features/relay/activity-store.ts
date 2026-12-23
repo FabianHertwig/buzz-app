@@ -536,7 +536,10 @@ type LiveRowUpdate = {
 
 type DeletedDuringRead = {
   ids: Set<string>;
-  overflow: boolean;
+  /** True when the ID cap overflowed or a live override in `liveDuringRead`
+   * was discarded (which may have overwritten an earlier surviving live
+   * message during the same read). */
+  mustCheck: boolean;
 };
 
 export class ActivityStore {
@@ -1230,7 +1233,7 @@ export class ActivityStore {
     const readSeq = ++this.readSeq;
     if (!isCheck) this.covering = readSeq;
     const live = new Map<string, LiveRowUpdate>();
-    const deleted: DeletedDuringRead = { ids: new Set(), overflow: false };
+    const deleted: DeletedDuringRead = { ids: new Set(), mustCheck: false };
     this.liveDuringRead = live;
     this.deletedDuringRead = deleted;
     try {
@@ -1379,7 +1382,7 @@ export class ActivityStore {
           page.totals !== null,
       );
       if (
-        deleted.overflow ||
+        deleted.mustCheck ||
         (deleted.ids.size > 0 && this.hasPreview(deleted.ids))
       )
         this.scheduleCheck(DELETION_CHECK_JITTER_MS);
@@ -2099,10 +2102,12 @@ export class ActivityStore {
   observeDeletions(ids: ReadonlySet<string>) {
     if (this.closed || !ids.size) return;
     const live = this.liveDuringRead;
+    let discardedLive = false;
     if (live) {
       for (const update of live.values()) {
         if (update.preview && ids.has(update.preview.id)) {
           delete update.preview;
+          discardedLive = true;
           if (update.definite && update.definite.state !== "marked")
             delete update.definite;
         } else if (
@@ -2110,15 +2115,17 @@ export class ActivityStore {
           ids.has(update.definite.messageId)
         ) {
           delete update.definite;
+          discardedLive = true;
         }
       }
     }
     const duringRead = this.deletedDuringRead;
     if (duringRead) {
+      if (discardedLive) duringRead.mustCheck = true;
       for (const id of ids) {
         if (duringRead.ids.size < DELETED_DURING_READ_LIMIT)
           duringRead.ids.add(id);
-        else duringRead.overflow = true;
+        else duringRead.mustCheck = true;
       }
       return;
     }
