@@ -2292,7 +2292,7 @@ export function ChannelInventory({
     if (includeRowOnly && !channel.archived) {
       actions.push(
         <ChannelLifecycleMenu
-          key="lifecycle"
+          key={`lifecycle:${channel.id}`}
           separator={false}
           noun={lifecycleNoun(channel)}
           channel={channel}

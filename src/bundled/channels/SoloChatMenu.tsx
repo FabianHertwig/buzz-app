@@ -11,6 +11,7 @@ import {
   MenuIcon,
   MenuItem,
   MenuSeparator,
+  useValueAtMenuOpen,
 } from "../../shared/design-system/ui/Menu";
 import {
   HashArrowInIcon,
@@ -64,6 +65,10 @@ export function SoloChatMenuItems({
   const regions = useSoloNavigation(session);
   // Archived chats keep only what still applies, including Unarchive.
   const active = !channel.archived;
+  // Added to an open menu, these would push a host's own items down.
+  const showsLifecycle = useValueAtMenuOpen(
+    (!channel.readOnly || channel.viewerRole === "guest") && !channel.cached,
+  );
   return (
     <>
       {includeChannelControls &&
@@ -150,18 +155,16 @@ export function SoloChatMenuItems({
             {conversionLabel(session, channel.id)}
           </MenuItem>
         )}
-      {onLifecycle &&
-        (!channel.readOnly || channel.viewerRole === "guest") &&
-        !channel.cached && (
-          <ChannelLifecycleMenu
-            channel={channel}
-            session={session}
-            disabled={!!handoff?.lifecycleDialog}
-            separator
-            noun="chat"
-            choose={onLifecycle}
-          />
-        )}
+      {onLifecycle && showsLifecycle && (
+        <ChannelLifecycleMenu
+          channel={channel}
+          session={session}
+          disabled={!!handoff?.lifecycleDialog}
+          separator
+          noun="chat"
+          choose={onLifecycle}
+        />
+      )}
     </>
   );
 }
