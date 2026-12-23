@@ -2006,6 +2006,9 @@ export class ActivityStore {
     if (intent.type !== "set_state") return false;
     const previous = this.list.intend(intent);
     if (!previous) return false;
+    // Whether an unmuted row is unread is for the relay to say.
+    const row = this.list.rowFor(intent);
+    if (row && previous.muted && !row.muted) readHere.add(row);
     if (previous.muted !== (intent.state === "muted")) {
       applied.rewound = true;
       this.rewoundMarker ??= { marker: applied.marker };

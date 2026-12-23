@@ -632,7 +632,7 @@ type MessageMark = {
   /** The message the row was read through before the mark, unless the row was
    * already unread then: reading through it again reads nothing new. */
   readonly through: string | undefined;
-  /** The row's read position, just before this message, while the relay gives
+  /** The row's read position, just before this message, when the relay gave
    * the message as `unreadFrom`. */
   namedAt?: number | undefined;
 };
@@ -665,6 +665,8 @@ class MessageMarks {
     return `${scopeKeyOf(scope)}:${messageId}`;
   }
 
+  /** Call before the mark is saved, so a read on another device meanwhile
+   * does not clear it, and the result if it was not. */
   add(messageId: string, intent: ReadIntent) {
     const scope = intent.target;
     const visits = [...this.visits].filter(([, id]) => id === scope.channelId);
@@ -672,7 +674,9 @@ class MessageMarks {
     const [earlier] = this.unread(scope);
     // Marks read since say nothing of who marks the row from now on.
     if (!earlier) this.forget(scope);
-    this.marks.set(this.key(scope, messageId), {
+    const key = this.key(scope, messageId);
+    const previous = this.marks.get(key);
+    this.marks.set(key, {
       messageId,
       scope,
       intent,
@@ -683,6 +687,10 @@ class MessageMarks {
           ? undefined
           : row?.readThrough,
     });
+    return () => {
+      if (previous) this.marks.set(key, previous);
+      else this.marks.delete(key);
+    };
   }
 
   /** Follows the marks a restart left, from the list saved before it. */
@@ -729,7 +737,7 @@ class MessageMarks {
    * the messages read, and the marks the read cleared, on replies below them
    * too. `mark_read` leaves a row marked unread, so once no mark is left in a
    * scope, its row is read again through where it was read before them, unless
-   * another device marked it from elsewhere. */
+   * the relay has it unread from a message it did not take from here. */
   track(): (ids: readonly string[]) => ReadIntent[] {
     const before = [...this.marks].filter(([, mark]) => this.saved(mark));
     return (ids) => {
@@ -744,7 +752,9 @@ class MessageMarks {
         ({ scope, through }): ReadIntent[] => {
           if (this.unread(scope).length) return [];
           const from = this.rows.row(readTarget(scope))?.unreadFrom;
-          const ours = !from || this.marks.has(this.key(scope, from));
+          const mark = from ? this.marks.get(this.key(scope, from)) : undefined;
+          const ours =
+            !from || (mark?.intent && this.store.applied(mark.intent));
           // Kept until now, to know the row's `unreadFrom` as this device's.
           this.forget(scope);
           return through && ours
@@ -767,13 +777,13 @@ class MessageMarks {
       const { messageId, scope, intent } = mark;
       const row = this.store.confirmedRow(scope);
       if (!row) continue;
-      if (row.unreadFrom)
-        mark.namedAt = row.unreadFrom === messageId ? row.readAt : undefined;
+      if (row.unreadFrom === messageId) mark.namedAt = row.readAt;
       if (!this.store.readSince(intent)) continue;
       const reached =
         !row.unreadFrom &&
         mark.namedAt !== undefined &&
-        (row.readAt ?? 0) >= mark.namedAt;
+        row.readAt !== undefined &&
+        row.readAt >= mark.namedAt;
       if (!readOnRelay(row) && !reached) continue;
       this.marks.delete(key);
       if (
@@ -1075,38 +1085,48 @@ function readMarks(
   marks: MessageMarks,
 ) {
   const captured = base.markCapturedMessagesRead?.bind(base);
+  type Steps = Parameters<UnreadCapability["markReadThrough"]>[0];
   const through = (
-    target: ReadTarget,
-    messageId: string,
+    steps: Steps,
     read: ReturnType<MessageMarks["track"]>,
-  ): ReadIntent[] =>
-    target.kind === "message"
-      ? read([target.messageId])
-      : [{ type: "mark_through", target: activityTarget(target), messageId }];
+  ): ReadIntent[] => {
+    const messages = steps.flatMap(({ target }) =>
+      target.kind === "message" ? [target.messageId] : [],
+    );
+    return [
+      ...steps.flatMap(({ target, messageId }): ReadIntent[] =>
+        target.kind === "message"
+          ? []
+          : [
+              {
+                type: "mark_through",
+                target: activityTarget(target),
+                messageId,
+              },
+            ],
+      ),
+      ...(messages.length ? read(messages) : []),
+    ];
+  };
   return {
     async markThrough(target: ReadTarget, messageId: string) {
       const read = marks.track();
       const result = await base.markThrough(target, messageId);
-      send(through(target, messageId, read));
+      send(through([{ target, messageId }], read));
       return result;
     },
-    async markReadThrough(
-      steps: Parameters<UnreadCapability["markReadThrough"]>[0],
-    ) {
+    async markReadThrough(steps: Steps) {
       const read = marks.track();
       const results = await base.markReadThrough(steps);
-      const done = steps.slice(0, results.length);
-      send(done.flatMap((step) => through(step.target, step.messageId, read)));
+      send(through(steps.slice(0, results.length), read));
       return results;
     },
-    prepareReadThrough(
-      steps: Parameters<UnreadCapability["prepareReadThrough"]>[0],
-    ) {
+    prepareReadThrough(steps: Steps) {
       const runs = base.prepareReadThrough(steps);
       return steps.slice(0, runs.length).map((step, at) => async () => {
         const read = marks.track();
         const result = await (runs[at] as (typeof runs)[number])();
-        send(through(step.target, step.messageId, read));
+        send(through([step], read));
         return result;
       });
     },
@@ -1311,12 +1331,13 @@ function rowMarks(
         target: scope,
         ...(messageId && { messageId }),
       };
+      const undo = messageId ? marks.add(messageId, intent) : undefined;
       try {
         const result = await base.markUnreadLocal(target);
-        if (messageId) marks.add(messageId, intent);
         send([intent]);
         return result;
       } catch (error) {
+        undo?.();
         if (
           target.kind !== "thread" ||
           !relayOnlyThread(target.channelId, target.rootId)
