@@ -340,6 +340,26 @@ it("settles folded when a control frees more than it reads, and unfolds once the
   // Someone tagged leaves: the same width has room again.
   toolbar.base -= 40;
   expect(settle(folded, full - 2, toolbar).state.hidden).toEqual([]);
+
+  // Past a zero-width step (a channel has no lone agent pill to compact), a
+  // misread control after it must settle instead of cycling across the step.
+  const channel: Bar = {
+    ...bar(),
+    steps: { compact: 0, faces: 0 },
+    misread: { emoji: 2 },
+  };
+  const edge = channel.base + (channel.controls.emoji ?? 0) + channel.more;
+  for (const available of [edge - 2, edge - 1, edge]) {
+    const settled = settle(unfolded, available, channel);
+    expect(settled.reads).toBeLessThan(8);
+  }
+  const pastStep = settle(unfolded, edge - 2, channel).state;
+  expect(pastStep.hidden).toContain("emoji");
+  expect(settle(pastStep, full, channel).state.hidden).toEqual([]);
+  channel.base -= 40;
+  expect(settle(pastStep, edge - 2, channel).state.hidden).not.toContain(
+    "emoji",
+  );
 });
 
 it("starts over when the text scale changes, so nothing stays hidden with room for it", () => {
@@ -436,4 +456,26 @@ it("makes room for a tool brought back from the menu, keeping the menu for even 
   expect(run(both, use(two, "emoji"), 400, true).hidden).toEqual([]);
   // With the menu there already, one is enough where one makes room.
   expect(run(unfolded, two, 210, true).hidden).toEqual(["cost"]);
+});
+
+it("keeps a step's width accurate when a returning control changed width while hidden", () => {
+  const toolbar = bar();
+  const wide = settle(unfolded, full, toolbar).state;
+  const folded = settle(wide, 200, toolbar).state;
+  expect(folded.hidden).toContain("compact");
+  expect(folded.widths.cost).toBe(80);
+  expect(folded.widths.compact).toBe(50);
+
+  // Cost shrinks while folded without changing `shows`; unfolding across
+  // `compact` must attribute the delta to `cost`, not `compact`.
+  toolbar.controls.cost = 20;
+  const reopened = settle(folded, full, toolbar).state;
+  expect(reopened.hidden).toEqual([]);
+  expect(reopened.widths.cost).toBe(20);
+  expect(reopened.widths.compact).toBe(50);
+
+  const narrowed = settle(reopened, 220, toolbar).state;
+  const fresh = settle(unfolded, 220, toolbar).state;
+  expect(narrowed.hidden).toEqual(fresh.hidden);
+  expect(narrowed.hidden).toHaveLength(9);
 });

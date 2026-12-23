@@ -338,3 +338,21 @@ it("forgets the press if focus moved on before the dialog opened", async () => {
   fireEvent.click(done);
   await waitFor(() => expect(document.activeElement).toBe(draft));
 });
+
+it("keeps a parked installed tool whose button stops drawing on the row without looping", async () => {
+  width = 110;
+  render(
+    <>
+      <style>{"[data-installed-tool][hidden] button { display: none; }"}</style>
+      <Toolbar
+        tool={
+          <button type="button" data-width={30}>
+            Plugin
+          </button>
+        }
+      />
+    </>,
+  );
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: "Plugin" })).toBeTruthy();
+});
