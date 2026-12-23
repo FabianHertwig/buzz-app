@@ -164,12 +164,15 @@ export function ChannelSidebarDnd({
   writable,
   onMove,
   onReorder,
+  onDraggingChange,
   overlay,
   children,
 }: {
   writable: boolean;
   onMove: (channelId: string, sectionKey: string) => void;
   onReorder: (sectionKey: string, overKey: string) => void;
+  /** A row or card drag started (true) or ended (false). */
+  onDraggingChange?: ((dragging: boolean) => void) | undefined;
   overlay: (id: string, group: boolean) => ReactNode;
   children: ReactNode;
 }) {
@@ -190,17 +193,22 @@ export function ChannelSidebarDnd({
       autoScroll={{ threshold: { x: 0, y: 0.15 }, acceleration: 20 }}
       // The sidebar's own status is its loading notice; drag announcements live outside it.
       accessibility={{ container: document.body }}
-      onDragStart={({ active }) =>
+      onDragStart={({ active }) => {
         setDragging({
           id: String(active.id),
           group: !!active.data.current?.group,
           headerless: !!active.data.current?.headerless,
           unpadded: !!active.data.current?.unpadded,
-        })
-      }
-      onDragCancel={() => setDragging(undefined)}
+        });
+        onDraggingChange?.(true);
+      }}
+      onDragCancel={() => {
+        setDragging(undefined);
+        onDraggingChange?.(false);
+      }}
       onDragEnd={({ active, over }) => {
         setDragging(undefined);
+        onDraggingChange?.(false);
         if (!over) return;
         if (active.data.current?.group) {
           if (over.id !== active.id)

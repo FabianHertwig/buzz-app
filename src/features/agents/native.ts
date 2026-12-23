@@ -126,12 +126,14 @@ export type AgentUpload = Readonly<{
   duration?: number;
 }>;
 /** A community media blob saved to a local file for the agent; `data`
- * (base64) is the image itself when the agent can be shown it. */
+ * (base64) is the image itself when the agent can be shown it, and `preview`
+ * a resized copy when it is too large. */
 export type AgentMedia = Readonly<{
   path: string;
   type: string;
   size: number;
   data?: string;
+  preview?: string;
 }>;
 /** A repository's URL and the `Authorization` header Git sends there. */
 export type GitAuth = Readonly<{ url: string; header: string }>;

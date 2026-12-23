@@ -3,6 +3,7 @@ import type { ConfirmedRoster } from "./channel-roster-persistence";
 import {
   channelJoinRole,
   channelTtl,
+  channelTtlDeadline,
   channelVisibility,
 } from "./channel-details-protocol";
 import { huddleParent } from "../huddle/lifecycle";
@@ -377,6 +378,45 @@ export class DiscoveryState {
       if (creator) authors.add(creator);
     }
     return [...authors];
+  }
+  /** The one answer to "which list counts now" for every decision about a
+   * channel's membership, roles or permissions. `authors` are the keys a
+   * decision's read asks (`rosterAuthors`, so a newer list from the next
+   * authority is found when one exists). `roster` is the list that counts:
+   * the held one, when the channel is settled and its signer is one of
+   * `authors`. During a handoff the outgoing authority's list stays current
+   * until the next authority publishes (NIP-MA, "Handoff"), so a settled
+   * channel can count a list its signer no longer signs. In any other state
+   * there is no answer: unconfirmed, never a "no". */
+  currentRoster(id: string): {
+    status: "settled" | "transition" | "unknown";
+    authors: string[];
+    roster: RelayEvent | undefined;
+  } {
+    const { status } = this.membership(id);
+    const authors = this.rosterAuthors(id);
+    const roster = this.rosters.get(id);
+    return {
+      status,
+      authors,
+      roster:
+        status === "settled" && roster && authors.includes(roster.pubkey)
+          ? roster
+          : undefined,
+    };
+  }
+  /** NIP-MA: the channel is settled on the relay as its signer and isn't
+   * public. The relay removes a leaver's access before it emits the roster, so
+   * on such a channel a writer-consistency read of the relay's list that
+   * returned nothing is the viewer's loss (the evidence is the read's own: see
+   * the store's `settle`); a failed read is no answer at all. A channel whose
+   * metadata names an authority (an upgrade) is not settled on the relay. */
+  relayManagedPrivate(id: string): boolean {
+    return (
+      this.membership(id).status === "settled" &&
+      this.rosterSigner(id) === this.relayAuthor &&
+      !this.open(id)
+    );
   }
   /** NIP-MA: the channel's metadata names an authority (or none) other than
    * the one its settled chain reached, so this session missed a signed step:
@@ -1421,6 +1461,8 @@ export class DiscoveryState {
       ? this.chains.get(id)?.authority
       : undefined;
     const ttlSeconds = event && channelTtl(event);
+    const ttlDeadline =
+      ttlSeconds !== undefined && event ? channelTtlDeadline(event) : undefined;
     // Legacy generated rooms lack creation proof. This is presentation only;
     // their parent still needs independent signed lifecycle evidence.
     const legacyHuddle =
@@ -1458,6 +1500,7 @@ export class DiscoveryState {
         : {}),
       ...(event && hasTag(event, "archived", "true") ? { archived: true } : {}),
       ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
+      ...(ttlDeadline !== undefined ? { ttlDeadline } : {}),
       ...(identity?.labels.length ? { labels: identity.labels } : {}),
       ...(identity?.creator ? { creator: identity.creator } : {}),
       ...(authority ? { membershipAuthority: authority } : {}),

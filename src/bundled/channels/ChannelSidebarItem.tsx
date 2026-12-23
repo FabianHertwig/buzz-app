@@ -5,7 +5,9 @@ import {
   memo,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
+  useState,
   useSyncExternalStore,
   type ComponentType,
   type ReactElement,
@@ -31,7 +33,9 @@ import {
 } from "../../shared/design-system/icons/index";
 import { channelIcon } from "../../features/channels/channel-icon";
 import { ChannelActivityPopover } from "./ChannelActivityPopover";
-import { channelDurationLabel } from "./ChannelDurationField";
+import { Tooltip } from "../../shared/design-system/ui/Tooltip";
+import { archiveDeadline } from "./archive-countdown";
+import { useArchiveCountdown } from "./useArchiveCountdown";
 import { ChatSharedMark, soloSharedMarkId } from "./ChatSharedMark";
 import { ChannelSidebarRow } from "./ChannelSidebarRow";
 import { ChannelSidebarTile } from "./ChannelSidebarTile";
@@ -281,6 +285,11 @@ function ChannelSidebarItemCore({
     channel.channelType === "dm" && dmAgents
       ? `${channel.name}, with agents ${dmAgents}`
       : undefined;
+  // Working takes the clock's place.
+  const temporaryMarker = channel.ttlSeconds !== undefined &&
+    agents.length === 0 && (
+      <TemporaryMarker session={session} channel={channel} focusHint={!tiled} />
+    );
   const plainRow = (
     <ChannelSidebarRow
       channel={channel}
@@ -314,6 +323,16 @@ function ChannelSidebarItemCore({
         ) : undefined
       }
       tooltip={dmAgentsLabel}
+      tileDetail={
+        tiled &&
+        channel.ttlSeconds !== undefined && (
+          <TemporaryCountdown
+            session={session}
+            channel={channel}
+            prefix=" · "
+          />
+        )
+      }
       menuAction={menuAction}
       rowActionKind={rowActionKind}
       actionMenuOpen={actionsMenuOpen}
@@ -387,7 +406,17 @@ function ChannelSidebarItemCore({
       }
       badge={
         <>
-          <span className={styles.indicatorStack} data-channel-indicators="">
+          <span
+            className={tiled ? styles.indicatorStack : styles.indicatorRow}
+            data-channel-indicators=""
+          >
+            <WorkingAgentsBadge
+              agents={agents}
+              profiles={agentProfiles}
+              channelName={channel.name}
+              waiting={waiting}
+            />
+            {!tiled && temporaryMarker}
             <span className={styles.indicatorLayer}>
               {solo ? (
                 // Solo is bold in a list. A tile has no text to bold, so it
@@ -413,16 +442,8 @@ function ChannelSidebarItemCore({
                 />
               )}
             </span>
-            <WorkingAgentsBadge
-              agents={agents}
-              profiles={agentProfiles}
-              channelName={channel.name}
-              waiting={waiting}
-            />
           </span>
-          {channel.ttlSeconds !== undefined && agents.length === 0 && (
-            <TemporaryMarker ttlSeconds={channel.ttlSeconds} />
-          )}
+          {tiled && temporaryMarker}
         </>
       }
       wrapSelect={(trigger) => {
@@ -586,18 +607,88 @@ function ContributedChannelRow({
   );
 }
 
-/** Quiet lifetime metadata; the working badge takes the trailing slot while agents work. */
-function TemporaryMarker({ ttlSeconds }: { ttlSeconds: number }) {
-  const label = `Temporary channel. Cleans up after ${channelDurationLabel(ttlSeconds)} without activity.`;
+/** The temporary clock's label, as text, for a tile's name hint. */
+function TemporaryCountdown({
+  session,
+  channel,
+  prefix,
+}: {
+  session: RelaySession;
+  channel: ChannelSummary;
+  prefix: string;
+}) {
+  const label = useTemporaryCountdown(session, channel);
+  return label ? `${prefix}${label}` : null;
+}
+
+function useTemporaryCountdown(session: RelaySession, channel: ChannelSummary) {
+  return useArchiveCountdown(
+    archiveDeadline(useLiveChannelSummary(session.channels, channel)),
+  );
+}
+
+/** Quiet warning that cleanup is near; the working badge takes the trailing
+ * slot while agents work. Its hint and accessible name share one label that
+ * stays current as time passes. */
+function TemporaryMarker({
+  session,
+  channel,
+  focusHint,
+}: {
+  session: RelaySession;
+  channel: ChannelSummary;
+  /** List rows open the hint on keyboard focus; a tile's name hint already
+   * carries the time, and a second hint would replace it. */
+  focusHint: boolean;
+}) {
+  const label = useTemporaryCountdown(session, channel);
+  const [marker, setMarker] = useState<HTMLElement | null>(null);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
+  // Keyboard focus on the row opens the clock's hint at once, as hover content
+  // does for focus elsewhere. The row's name already carries the label, so
+  // the hint adds sight, not speech. A click focuses without opening it.
+  useEffect(() => {
+    const row = focusHint ? marker?.closest("button") : undefined;
+    if (!row) return;
+    const focus = () =>
+      setFocused(
+        document.documentElement.hasAttribute("data-keyboard-navigation") &&
+          !row.closest("[data-action-menu-open]"),
+      );
+    const blur = () => setFocused(false);
+    const key = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setFocused(false);
+    };
+    if (row.matches(":focus")) focus();
+    row.addEventListener("focus", focus);
+    row.addEventListener("blur", blur);
+    row.addEventListener("keydown", key);
+    return () => {
+      row.removeEventListener("focus", focus);
+      row.removeEventListener("blur", blur);
+      row.removeEventListener("keydown", key);
+    };
+  }, [marker, focusHint]);
+  if (!label) return null;
   return (
-    <span
-      className={styles.temporaryMarker}
-      data-channel-temporary=""
-      role="img"
-      aria-label={label}
-      title={label}
+    <Tooltip
+      content={label}
+      open={hovered || focused}
+      onOpenChange={(open) => {
+        setHovered(open);
+        if (!open) setFocused(false);
+      }}
     >
-      <ClockIcon size={16} />
-    </span>
+      <span
+        ref={setMarker}
+        className={styles.temporaryMarker}
+        data-channel-temporary=""
+        role="img"
+        aria-label={label}
+      >
+        <ClockIcon size={16} />
+      </span>
+    </Tooltip>
   );
 }

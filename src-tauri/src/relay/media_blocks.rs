@@ -33,6 +33,16 @@ type Slot = Arc<OnceCell<Arc<Block>>>;
 
 static BLOCKS: Mutex<VecDeque<((Url, u64), Slot)>> = Mutex::new(VecDeque::new());
 
+/// Drops the blocks of one community's media, or every block. A fetch still
+/// in flight fills only the slot its own readers hold, so no read that starts
+/// after this is answered with bytes fetched before it.
+pub(crate) fn clear(origin: Option<&Url>) {
+    BLOCKS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .retain(|((url, _), _)| origin.is_some_and(|origin| url.origin() != origin.origin()));
+}
+
 fn slot(url: &Url, index: u64) -> Slot {
     let mut blocks = BLOCKS
         .lock()

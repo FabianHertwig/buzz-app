@@ -1,5 +1,5 @@
 import { test, expect } from "vitest";
-import { mkdtemp, writeFile, symlink, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, symlink, rm, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,13 +33,14 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
-import type { NavigationToolbar } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, HostRetrieveFileRequest, HostRetrievedFile, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, ComposerRecipientSet, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { NavigationToolbar, MinimizationPolicy, MinimizedMessageContext, MinimizedMessagePresentation } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
     commands: [{ id: "status", program: "example-cli", args: ["status"], maxOutputBytes: 65536 }],
     networkOrigins: ["https://api.example.com"],
+    processes: [{ id: "agent", program: "example-agent", agentEnv: true }],
     managedFiles: true,
     publicImages: true,
     publicPages: true,
@@ -107,12 +108,37 @@ export function apply(ctx: Context) {
   // @ts-expect-error Older hosts may not support gutter contributions.
   ctx.conversation.registerGutterMark({ id: "review", title: "Review", matches: () => true, badge: KindBadge });
   ctx.conversation.registerGutterMark?.({ id: "review", title: "Review", matches: () => true, badge: KindBadge });
+  const supported: true | undefined = ctx.conversation.minimizedMessages;
+  const minimized: MinimizedMessagePresentation = {
+    eligible: (message, context: MinimizedMessageContext) => !!(message.threadTitle || context.threadRoot?.threadTitle),
+    title: message => message.content,
+    badge: ({ message }) => createElement("span", null, message.replyCount),
+    open: message => !!message.edited,
+    subscribe: () => () => {},
+  };
+  if (supported) ctx.conversation.registerMessage({ id: "status", title: "Status", matches: () => true, minimized, component: () => null });
+  const minimization: MinimizationPolicy = {
+    id: "highlight", keepExpanded: ({ viewer, message, layout }) => viewer === message.authorId && layout === "timeline",
+    subscribe: () => () => {},
+  };
+  // @ts-expect-error Older hosts omit minimization policies.
+  ctx.conversation.registerMinimizationPolicy(minimization);
+  ctx.conversation.registerMinimizationPolicy?.(minimization);
+  ctx.conversation.registerGutterMark?.({ id: "count", title: "Count", matches: () => true, badge: ({ message }) => createElement("span", null, message?.replyCount) });
   const gate: SendGate = { id: "later", hold: (message: OutgoingMessage) => message.text === "Later" };
   ctx.conversation.registerSendGate(gate);
   const detailsPolicy: DetailsPolicy = { id: "solo", title: "Solo", opensByDefault: (_message, context: DetailsPolicyContext) => { const kind: ConversationKind | undefined = context.conversationKind; return kind === "solo" && !context.isLatest ? true : undefined; } };
   ctx.conversation.registerDetailsPolicy(detailsPolicy);
   const composerDefault: ComposerDefault = { id: "owner", recipient: (channelId: string) => (channelId === "record" ? "a".repeat(64) : undefined), subscribe: () => () => {} };
   ctx.conversation.registerComposerDefault(composerDefault);
+  if (ctx.conversation.composerRecipientSets === true) {
+    ctx.conversation.registerComposerDefault({ id: "contacts", recipient: () => ["a".repeat(64)], subscribe: () => () => {} });
+    ctx.conversation.registerComposerDefault({ id: "handoff", recipient: () => ({ source: "latest-message" }), subscribe: () => () => {} });
+  }
+  if (ctx.conversation.workspaceSlots?.composerRecipientSets === true && ctx.conversation.latestMessageLookup?.thread === true) {
+    const workspaceDefault: ComposerRecipientSet = { source: "latest-message" };
+    void workspaceDefault;
+  }
   const held: OutgoingMessage = { channelId: "record", text: "Later", recipients: [], references: [], attachments: [], picks: {} };
   const sent: Promise<string> = ctx.conversation.publish(ctx.relay.snapshot().session, held);
   void sent;
@@ -159,6 +185,15 @@ export function apply(ctx: Context) {
     subscribe: () => () => {},
   };
   ctx.notifications.dockBadge(dockBadge);
+  const sounds = ctx.notifications.soundNames();
+  const removeSound: () => void = ctx.notifications.soundSelector({
+    id: "conversation-sound",
+    select: ({ target, category }) => target.kind === "conversation" && category === "mention" ? "ping" : undefined,
+  });
+  const stopPreview: () => void = ctx.notifications.previewSound(sounds[0]);
+  void [removeSound, stopPreview];
+  // @ts-expect-error Selectors cannot select silence or an unbundled sound.
+  ctx.notifications.soundSelector({ id: "invalid-sound", select: () => "silent" });
   const unread: UnreadCapability = ctx.relay.snapshot().session.unread;
   const conversations: ReturnType<UnreadCapability["inbox"]> = unread.inbox();
   if (unread.markCapturedMessagesRead) {
@@ -259,6 +294,12 @@ export function apply(ctx: Context) {
       void [saved.path, saved.size, saved.sha256, saved.expiresAt, acknowledged];
     });
   });
+  const retrieval: HostRetrieveFileRequest = { url: "https://api.example.com/report.pdf", maxBytes: 50 * 1024 * 1024, timeoutMs: 120_000 };
+  void host.retrieveFile?.(retrieval).then((result: HostRetrievedFile) => {
+    void [result.status, result.file?.path, result.file?.sha256, result.type, result.location];
+  });
+  // @ts-expect-error File retrieval has no caller headers.
+  host.retrieveFile?.({ ...retrieval, headers: {} });
   void host.webhookGateway?.putIntegration("https://example.com", "id", { provider: "x" }).catch((error: WebhookGatewayError) => {
     void [error.status, error.code];
   });
@@ -398,7 +439,11 @@ export function apply(ctx: Context) {
   const hostRows: SidebarRows | undefined = ctx.reflect.get("sidebarRows");
   const supportsSortModifiers: true | undefined = hostRows?.sortModifiers;
   const supportsMenuGroups: true | undefined = hostRows?.menuGroups;
-  void [supportsSortModifiers, supportsMenuGroups];
+  const opened: boolean | undefined = hostRows?.openChannelMenu?.(
+    { session: relaySession, channelId: "record" }, document.createElement("button"),
+    { clientX: 24, clientY: 36 },
+  );
+  void [supportsSortModifiers, supportsMenuGroups, opened];
   const exportGroup: readonly SidebarRowMenuGroup[] = [
     { id: "example.export", label: "Export" },
     { id: "formats", label: "Formats" },
@@ -766,6 +811,10 @@ export function observePlugin(ctx: Context) {
 }
 `,
     );
+    await copyFile(
+      join(root, "tests/fixtures/file-handoff-consumer/plugin.ts"),
+      join(dir, "file-handoff-consumer.ts"),
+    );
     await writeFile(
       join(dir, "tsconfig.json"),
       JSON.stringify({
@@ -785,6 +834,7 @@ export function observePlugin(ctx: Context) {
           "consumer.ts",
           "plugin-status-consumer.ts",
           "document-consumer.ts",
+          "file-handoff-consumer.ts",
         ],
       }),
     );

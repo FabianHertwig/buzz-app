@@ -42,6 +42,7 @@ const ALLOWED_ENUM_STRINGS: Readonly<Record<string, readonly string[]>> = {
   mode: ["shadow", "on"],
   relay: ["unsupported", "empty", "loading", "ready", "stale"],
   carryover: ["held", "done"],
+  "health.timing.relayStart": ["fill", "since"],
 };
 
 function assertOnlyEnumsAndNumbers(value: unknown, path = ""): void {
@@ -87,6 +88,7 @@ function makeSession(
     withActivityApi?: boolean;
     flag?: string;
     loadRoster?: boolean;
+    scope?: string;
   },
 ) {
   vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", options.flag ?? "shadow");
@@ -113,7 +115,7 @@ function makeSession(
     ),
   ];
   const saved = {
-    v: 1,
+    v: 2,
     marker: "100.5",
     rows: [
       conversationRow(options.channelId, {
@@ -128,6 +130,7 @@ function makeSession(
     {
       viewer: viewer.pubkey,
       relayAuthor: relayKey.pubkey,
+      ...(options.scope ? { scope: options.scope } : {}),
       query: async () => channelEvents,
       media: () => undefined,
       ...(options.withActivityApi === false ? {} : { activityApi: relay.host }),
@@ -304,6 +307,7 @@ it("hides shadow diagnostics from external plugins while exposing a frozen read-
   expect(externalProxy?.quietAgents).toBeUndefined();
   expect(externalProxy?.contributions).toBeUndefined();
   expect(externalProxy?.shadow).toBeUndefined();
+  expect(externalProxy?.shadowCommunities).toBeUndefined();
   expect(externalProxy?.subscribeShadow).toBeUndefined();
 
   // Even clearing pluginOwner via ctx.extend cannot bypass positive bundled provenance.
@@ -314,6 +318,7 @@ it("hides shadow diagnostics from external plugins while exposing a frozen read-
     | (BundledUnread & Record<string, unknown>)
     | undefined;
   expect(forgedProxy?.shadow).toBeUndefined();
+  expect(forgedProxy?.shadowCommunities).toBeUndefined();
   expect(forgedProxy?.subscribeShadow).toBeUndefined();
 
   const proxy = scopes.get("example.bundled")?.reflect.get("unread") as
@@ -337,14 +342,45 @@ it("hides shadow diagnostics from external plugins while exposing a frozen read-
     channelId: CHANNEL,
     flag: "shadow",
     withActivityApi: false,
+    scope: "wss://alpha.example.org",
+  });
+  const secondSession = makeSession(shadowReports, {
+    channelId: DM,
+    channelKind: "dm",
+    flag: "shadow",
+    scope: "wss://beta.example.org",
   });
   const report = proxy?.shadow();
-  expect(report?.relay).toBe("unsupported");
+  expect(report?.relay).toBe("ready");
+  assertOnlyEnumsAndNumbers(report);
   expect(() => {
-    (report as { relay: string }).relay = "ready";
+    (report as { relay: string }).relay = "unsupported";
+  }).toThrow(TypeError);
+
+  const communities = proxy?.shadowCommunities();
+  expect(communities).toHaveLength(2);
+  expect(Object.isFrozen(communities)).toBe(true);
+  expect(communities?.[0]).toMatchObject({
+    communityOrigin: "wss://alpha.example.org",
+    mode: "shadow",
+    relay: "unsupported",
+    carryover: "held",
+  });
+  expect(communities?.[1]).toMatchObject({
+    communityOrigin: "wss://beta.example.org",
+    mode: "shadow",
+    relay: "ready",
+  });
+  expect(() => {
+    (communities?.[0] as { relay: string }).relay = "ready";
   }).toThrow(TypeError);
 
   session.owner.dispose();
+  expect(proxy?.shadowCommunities().map((c) => c.communityOrigin)).toEqual([
+    "wss://beta.example.org",
+  ]);
+  secondSession.owner.dispose();
+  expect(proxy?.shadowCommunities()).toEqual([]);
   await runtime.dispose();
   await root.fiber.dispose();
 });
@@ -390,6 +426,8 @@ it("isolates throwing subscribeShadow listeners during session setup and teardow
     withActivityApi: false,
   });
   expect(proxy.shadow()?.relay).toBe("unsupported");
+  // Changes are told once, in a later task.
+  await new Promise((resolve) => setTimeout(resolve));
   expect(healthy).toHaveBeenCalledTimes(2);
   expect(reported).toHaveLength(1);
 
@@ -403,6 +441,7 @@ it("isolates throwing subscribeShadow listeners during session setup and teardow
     withActivityApi: true,
   });
   expect(proxy.shadow()?.relay).toBe("ready");
+  await new Promise((resolve) => setTimeout(resolve));
   expect(healthy).toHaveBeenCalledTimes(1);
 
   // Teardown finishes cleanly for both sessions even when the bad listener throws.
@@ -444,7 +483,7 @@ it("includes manual whole-thread marks (Undo) in shadow comparison whether the r
   });
   const relay = scriptedRelay();
   const saved = {
-    v: 1,
+    v: 2,
     marker: "100.5",
     rows: [
       conversationRow(CHANNEL, { unread: false }),
@@ -638,7 +677,7 @@ it("ignores display-only cached mutes in shadow row comparison when preference r
     metadata(relayKey, CHANNEL, CHANNEL, 10, []),
   ];
   const saved = {
-    v: 1,
+    v: 2,
     marker: "100.5",
     rows: [
       conversationRow(CHANNEL, {

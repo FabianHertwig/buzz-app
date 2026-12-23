@@ -1,6 +1,10 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { bindRelayActivity } from "./activity-binding";
-import { MuteSync, type CarryoverSource } from "./activity-carryover";
+import {
+  MUTE_CLICK_WAIT_MS,
+  MuteSync,
+  type CarryoverSource,
+} from "./activity-carryover";
 import {
   applied,
   CHANNEL,
@@ -121,6 +125,230 @@ it("sends each change once, for unlisted channels too, and never touches a mute 
     { intents: [setState(CHANNEL, "muted")] },
     { intents: [setState(CHANNEL, "default")] },
   ]);
+  h.mutes.dispose();
+});
+
+it("sends a mute the preferences already show when the relay row disagrees, and an older read can't undo it", async () => {
+  // Preferences say muted, the relay says unmuted (unmuted on another device).
+  const h = await setup([mutedRow(CHANNEL, false)], [CHANNEL]);
+  const muted = () => h.store.snapshot().rows.get(`channel:${CHANNEL}`)?.muted;
+  // A read that starts before the write and answers after it.
+  const realRequest = h.relay.host.request;
+  let releaseSince: (() => void) | undefined;
+  h.relay.host.request = async (path, body, signal) => {
+    if (body === undefined && !releaseSince)
+      await new Promise<void>((resolve) => {
+        releaseSince = resolve;
+      });
+    return realRequest(path, body, signal);
+  };
+  h.relay.read({
+    rows: [mutedRow(CHANNEL, false)],
+    totals: null,
+    marker: "100.6",
+  });
+  h.relay.read({ rows: [], totals: null, marker: "100.7" });
+  const older = h.store.sync();
+  await vi.waitFor(() => expect(releaseSince).toBeDefined());
+  // Applied without an echoed row: the listed row shows it anyway.
+  h.relay.write(applied(1));
+  await expect(h.mutes.request(CHANNEL, "muted")).resolves.toBe("applied");
+  expect(h.relay.writes().map((w) => w.body)).toEqual([
+    { intents: [setState(CHANNEL, "muted")] },
+  ]);
+  expect(muted()).toBe(true);
+  releaseSince?.();
+  await older;
+  expect(muted()).toBe(true);
+  h.mutes.dispose();
+});
+
+it.each([
+  "the read lands first",
+  "the mute reply lands first",
+  "a second read runs at the reply",
+] as const)(
+  "a later unmute from another device survives this device's mute when %s",
+  async (first) => {
+    const h = await setup([mutedRow(CHANNEL, false)], [CHANNEL]);
+    const muted = () =>
+      h.store.snapshot().rows.get(`channel:${CHANNEL}`)?.muted;
+    // The relay applies this mute at change 41 and the phone's unmute at 42.
+    let releaseRead!: () => void;
+    let releaseWrite!: () => void;
+    const readHeld = new Promise<void>((resolve) => {
+      releaseRead = resolve;
+    });
+    const writeHeld = new Promise<void>((resolve) => {
+      releaseWrite = resolve;
+    });
+    let reads = 0;
+    h.relay.host.request = async (path, body) => {
+      if (body !== undefined) {
+        await writeHeld;
+        return Response.json(applied(1));
+      }
+      if (++reads === (first === "a second read runs at the reply" ? 2 : 1))
+        await readHeld;
+      // Nothing changed after 42.
+      const rows = path.includes("since=42") ? [] : [mutedRow(CHANNEL, false)];
+      return Response.json({ rows, totals: null, marker: "42" });
+    };
+    const mute = h.store.carry([
+      { type: "set_state", target: { channelId: CHANNEL }, state: "muted" },
+    ]);
+    const read = h.store.sync();
+    if (first === "a second read runs at the reply") {
+      await read;
+      // The second read starts from 42 and answers after the mute reply.
+      const second = h.store.sync();
+      releaseWrite();
+      await mute;
+      releaseRead();
+      await second;
+    } else if (first === "the read lands first") {
+      releaseRead();
+      await read;
+      releaseWrite();
+      await mute;
+    } else {
+      releaseWrite();
+      await mute;
+      releaseRead();
+      await read;
+    }
+    await vi.waitFor(() => expect(muted()).toBe(false));
+  },
+);
+
+it("keeps the marker from before a two-conversation mute when the second conflict shows on a later read, across a restart", async () => {
+  const storage = movedStorage();
+  const h = await setup(
+    [mutedRow(CHANNEL, false), mutedRow(DM, false, "dm")],
+    [CHANNEL, DM],
+    storage,
+  );
+  // The relay mutes CHANNEL at 41 and DM at 42; the phone unmutes CHANNEL at
+  // 43 and DM at 44.
+  const changes: Record<string, unknown[]> = {
+    "100.5": [mutedRow(CHANNEL, false), mutedRow(DM, false, "dm")],
+    "43": [mutedRow(DM, false, "dm")],
+  };
+  const relayRead = (path: string) => {
+    const since = /since=([^&]+)/.exec(path)?.[1] ?? "";
+    return Response.json({
+      rows: changes[since] ?? [],
+      totals: null,
+      marker: "44",
+    });
+  };
+  let releaseRead!: () => void;
+  let releaseWrite!: () => void;
+  const readHeld = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  const writeHeld = new Promise<void>((resolve) => {
+    releaseWrite = resolve;
+  });
+  let reads = 0;
+  h.relay.host.request = async (path, body) => {
+    if (body !== undefined) {
+      await writeHeld;
+      return Response.json(applied(2));
+    }
+    reads++;
+    if (reads === 1)
+      return Response.json({
+        rows: [mutedRow(CHANNEL, false), mutedRow(DM, true, "dm")],
+        totals: null,
+        marker: "43",
+      });
+    if (reads === 2) {
+      await readHeld;
+      return relayRead(path);
+    }
+    // The follow-up read fails, so what the second read saved stands.
+    return new Response("{}", { status: 503 });
+  };
+  const mute = h.store.carry([
+    { type: "set_state", target: { channelId: CHANNEL }, state: "muted" },
+    { type: "set_state", target: { channelId: DM }, state: "muted" },
+  ]);
+  await h.store.sync();
+  const second = h.store.sync();
+  releaseWrite();
+  await mute;
+  releaseRead();
+  await second;
+  await vi.waitFor(() => expect(reads).toBe(3));
+
+  const relay = scriptedRelay();
+  relay.host.request = async (path) => relayRead(path);
+  const store = createActivityStore({
+    host: relay.host,
+    storage,
+    nipRsSettled: true,
+  });
+  stores.push(store);
+  await store.sync();
+  const { rows } = store.snapshot();
+  expect(rows.get(`channel:${CHANNEL}`)?.muted).toBe(false);
+  expect(rows.get(`dm:${DM}`)?.muted).toBe(false);
+});
+
+it("answers an unknown mute at once and keeps retrying it", async () => {
+  vi.useFakeTimers();
+  const h = await setup([mutedRow(CHANNEL, false)], [CHANNEL]);
+  h.relay.write({ outcomes: ["unknown"], rows: [] });
+  h.relay.read({ rows: [], totals: null, marker: "100.6" });
+  await expect(h.mutes.request(CHANNEL, "muted")).resolves.toBe("unknown");
+  h.relay.write(applied(1));
+  h.relay.read({ rows: [], totals: null, marker: "100.7" });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.relay.writes()).toHaveLength(2);
+  h.mutes.dispose();
+});
+
+it("keeps a reversal made while the mute is in flight waiting for its own outcome", async () => {
+  const h = await setup([mutedRow(CHANNEL, false)], [CHANNEL]);
+  h.relay.write(applied(1));
+  h.relay.write({ outcomes: ["blocked"], rows: [] });
+  h.relay.read({ rows: [], totals: null, marker: "100.6" });
+  h.relay.read({ rows: [], totals: null, marker: "100.7" });
+  const mute = h.mutes.request(CHANNEL, "muted");
+  // Unmuted here before the relay answers the mute.
+  h.setMuted([]);
+  const unmute = h.mutes.request(CHANNEL, "default");
+  await expect(mute).resolves.toBe("superseded");
+  await expect(unmute).resolves.toBe("blocked");
+  h.mutes.dispose();
+});
+
+it("ends a mute click that waits too long as saved here, and keeps retrying", async () => {
+  vi.useFakeTimers();
+  const h = await setup([mutedRow(CHANNEL, false)], [CHANNEL]);
+  // The list goes stale, so nothing can be sent.
+  h.relay.read({}, { status: 503 });
+  await h.store.sync();
+  const click = h.mutes.request(CHANNEL, "muted");
+  await vi.advanceTimersByTimeAsync(MUTE_CLICK_WAIT_MS);
+  await expect(click).resolves.toBe("unknown");
+  expect(h.store.pendingMutes.get(CHANNEL)?.state).toBe("muted");
+  h.mutes.dispose();
+});
+
+it("answers a waiting mute click that a change from another device replaced", async () => {
+  vi.useFakeTimers();
+  const h = await setup([mutedRow(CHANNEL, false)], [CHANNEL]);
+  h.relay.write({}, { status: 429, headers: { "retry-after": "60" } });
+  h.relay.read({ rows: [], totals: null, marker: "100.6" });
+  const first = h.mutes.request(CHANNEL, "muted");
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
+  await expect(first).resolves.toBe("unknown");
+  // Mute again while the retry waits; another device unmutes before it sends.
+  const click = h.mutes.request(CHANNEL, "muted");
+  h.setMuted([]);
+  await expect(click).resolves.toBe("superseded");
   h.mutes.dispose();
 });
 
@@ -254,6 +482,70 @@ it("keeps an unmute made while its mute is still in flight, so a restart sends d
   next.mutes.dispose();
 });
 
+it("sends only the mutes changed while the app was closed that the relay does not have", async () => {
+  const told = "55555555-5555-4555-8555-555555555555";
+  const elsewhere = "66666666-6666-4666-8666-666666666666";
+  const storage = movedStorage();
+  const rows = (toldMuted: boolean) => [
+    mutedRow(CHANNEL, false),
+    mutedRow(DM, true, "dm"),
+    mutedRow(told, toldMuted),
+    // The relay already disagreed before the app closed.
+    mutedRow(elsewhere, false),
+  ];
+  const h = await setup(rows(false), [DM, elsewhere], storage);
+  h.mutes.follow();
+  await vi.waitFor(() =>
+    expect(storage.flagValue).toHaveProperty("preferredMutes", [DM, elsewhere]),
+  );
+  expect(h.relay.writes()).toHaveLength(0);
+  h.mutes.dispose();
+  h.store.dispose();
+
+  // A phone muted two and unmuted the DM, and told the relay about one.
+  const now = [CHANNEL, told, elsewhere];
+  const next = await restart(storage, rows(true), now);
+  next.relay.write(applied(2));
+  next.relay.read({ rows: [], totals: null, marker: "100.6" });
+  next.mutes.follow();
+  await vi.waitFor(() => expect(next.store.pendingMutes.size).toBe(0));
+  expect(next.relay.writes().map((w) => w.body)).toEqual([
+    { intents: [setState(CHANNEL, "muted"), setState(DM, "default")] },
+  ]);
+  next.mutes.dispose();
+  next.store.dispose();
+
+  // Once sent, a later unmute the relay has stays.
+  const last = await restart(storage, [mutedRow(CHANNEL, false)], now);
+  last.mutes.follow();
+  expect(last.relay.writes()).toHaveLength(0);
+  expect(last.store.pendingMutes.size).toBe(0);
+  last.mutes.dispose();
+});
+
+it("keeps the mutes another window saved when this one writes other flags", async () => {
+  const storage = movedStorage();
+  const rows = [mutedRow(CHANNEL, true)];
+  const a = await setup(rows, [CHANNEL], storage);
+  const b = await setup(rows, [CHANNEL], storage);
+  await vi.waitFor(() =>
+    expect(storage.flagValue).toHaveProperty("preferredMutes", [CHANNEL]),
+  );
+  a.relay.write(applied(1));
+  a.relay.read({ rows: [], totals: null, marker: "100.6" });
+  a.setMuted([]);
+  await vi.waitFor(() =>
+    expect(storage.flagValue).toHaveProperty("preferredMutes", []),
+  );
+  b.store.setPendingMute(DM, "muted");
+  await vi.waitFor(() =>
+    expect(storage.flagValue).toHaveProperty("pendingMutes"),
+  );
+  expect(storage.flagValue).toHaveProperty("preferredMutes", []);
+  a.mutes.dispose();
+  b.mutes.dispose();
+});
+
 it("drops a restored pending mute the relay already matches, so a later mute from another device stays", async () => {
   const h = await restart(
     movedStorage({ [CHANNEL]: "muted" }),
@@ -308,8 +600,15 @@ it("bindRelayActivity sends a confirmed mute after a failed preferences refresh"
     muted: () => (preferencesReady ? new Set(mutedIds) : undefined),
   };
   const binding = bindRelayActivity({
+    sentHere: () => false,
     store,
     source,
+    follows: {
+      entries: () => new Map(),
+      own: () => new Map(),
+      setRelay: () => {},
+      subscribe: () => () => {},
+    },
     followerMuted: () => new Set(mutedIds),
     subscribeRoster: () => () => {},
     subscribeMuted: (listener) => {
@@ -332,4 +631,16 @@ it("bindRelayActivity sends a confirmed mute after a failed preferences refresh"
     intents: [setState(CHANNEL, "muted")],
   });
   binding.dispose();
+});
+
+it("records a mute click with set_state even when the row already shows it muted", async () => {
+  // The row may only show an import, which a later import could undo.
+  const h = await setup([mutedRow(CHANNEL, true)], [CHANNEL]);
+  h.relay.write(applied(1));
+  h.relay.read({ rows: [], totals: null, marker: "100.6" });
+  await expect(h.mutes.request(CHANNEL, "muted")).resolves.toBe("applied");
+  expect(h.relay.writes().map((w) => w.body)).toEqual([
+    { intents: [setState(CHANNEL, "muted")] },
+  ]);
+  h.mutes.dispose();
 });

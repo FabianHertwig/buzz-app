@@ -451,6 +451,9 @@ export type AgentSessions = Readonly<{
  * zero. `input` excludes the cache counts; together they are the prompt. */
 export type TokenCounts = Readonly<{
   input?: number;
+  /** Total prompt tokens, including cached, when uncached `input` could not
+   * be separated because a cache count was not recorded. */
+  prompt?: number;
   output?: number;
   cacheRead?: number;
   cacheWrite?: number;
@@ -789,6 +792,11 @@ export type AgentAttention = Readonly<{
    * which counts as used. Returns the wake as it was; throws an
    * AttentionError when refused. */
   cancelWake(id: string, interest?: string): WakeSummary;
+  /** As `cancelWake`, but a skipped timer occurrence that is saved is
+   * returned only once the skip is saved, or another copy moved the timer
+   * on; when that can't be established soon, it throws an AttentionError to
+   * be tried again. */
+  cancelWakeSaved?(id: string, interest?: string): Promise<WakeSummary>;
   /** Replaces, or with `null` removes, one object; returns it as shown after
    * the write, and whether an object was at `slug` in the record the write
    * was applied to. Throws an AttentionError when refused. */
@@ -981,7 +989,8 @@ export type Delivery<Config = unknown> = Readonly<{
    * resolving `{ ok: false, error }` fails the request (with `errorCode`
    * carrying a path-free `TurnFolderErrorCode`, and `signedOut: true` saying
    * it failed because the harness was signed out,
-   * `AgentType.credentialsRenewed`); `{ ok: true, stopped: true }` says the
+   * `AgentType.credentialsRenewed`, or `connectionLost: true` saying the
+   * harness lost its own connection); `{ ok: true, stopped: true }` says the
    * owner's Stop ended its turn. */
   workingUntil(done: PromiseLike<unknown>): void;
   /** Optional presentation evidence supplied by the harness, not inferred by the UI. */
@@ -1134,6 +1143,10 @@ export type AgentVoicePipe = Omit<
 >;
 export type HostedAgentType = Omit<AgentType, "voice"> & {
   voice?(seat: AgentVoicePipe): Promise<AgentVoiceConnection>;
+  /** Derived by the host from an approved `host.processes[].agentEnv` grant. */
+  readonly agentEnv?: true;
+  /** Derived by the host when an external plugin registers this agent type. */
+  readonly external?: true;
 };
 export type AgentVoiceConnection = Readonly<{
   /** Owner-only 48 kHz mono frames of up to 5760 samples (native plays out 10 ms frames). Borrowed for this call. */
@@ -1297,10 +1310,16 @@ export type AgentType<Config = unknown> = {
    * device with activity since `since` (milliseconds). `since` only bounds
    * activity time; it is no checkpoint, and a session last active before it
    * that the harness later corrected is not read again. Reading never starts,
-   * stops or changes a session; rejects when `signal` aborts. */
+   * stops or changes a session; rejects when `signal` aborts. A type whose
+   * reads can be long may call `partial` meanwhile with every snapshot it has
+   * so far, some of which the result may replace. */
   usage?(
     agent: Agent<Config>,
-    options: Readonly<{ since: number; signal: AbortSignal }>,
+    options: Readonly<{
+      since: number;
+      signal: AbortSignal;
+      partial?: (sessions: readonly SessionUsage[]) => void;
+    }>,
   ): Promise<readonly SessionUsage[]>;
   /** How many days back, today included, `usage` can still read: the
    * harness deletes older sessions. Absent, it keeps them all. */
@@ -2109,6 +2128,9 @@ export type Agents = {
   /** Whether some of an `interrupted` agent's turns failed because its
    * harness was signed out. */
   interruptedBySignIn?(agent: Agent): boolean;
+  /** Whether some of an `interrupted` agent's turns failed because the
+   * connection was lost while the app stayed open. */
+  interruptedByConnection?(agent: Agent): boolean;
   /** Reads an `interrupted` agent's mentions from the relay, as Resume reads
    * them. Resume reads them again, so what it finds can differ. */
   readInterrupted(agent: Agent, signal: AbortSignal): Promise<RelayEvent[]>;

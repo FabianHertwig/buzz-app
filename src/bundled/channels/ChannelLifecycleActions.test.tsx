@@ -9,6 +9,7 @@ import {
   ChannelLifecycleActions,
   ChannelUnarchiveButton,
 } from "./ChannelLifecycleActions";
+import { idleJoin } from "../../features/relay/channel-join";
 
 afterEach(cleanup);
 const viewer = "a".repeat(64),
@@ -30,6 +31,9 @@ function session(available = true) {
     snapshot: () => ({ status: "ready", hidden: [] }),
     subscribe: () => () => {},
     observeRemoval: () => () => {},
+    joinState: () => idleJoin,
+    join() {},
+    watchJoin: () => () => {},
     refreshVisibility: async () => {},
   } satisfies ChannelLifecycleCapability;
   return {

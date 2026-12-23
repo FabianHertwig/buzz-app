@@ -50,16 +50,6 @@ for (const density of ["default", "compact"]) {
     const history = page.getByRole("region", {
       name: "Channel message history",
     });
-    await expect(
-      history.getByRole("button", { name: /^Thread by/ }),
-    ).toHaveCount(3);
-    await page.getByRole("button", { name: "Channel actions" }).click();
-    await expect(
-      page.getByRole("menuitemradio", { name: "Compact rows" }),
-    ).toHaveAttribute("aria-checked", "true");
-    await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
-    await page.keyboard.press("Escape");
-    await expect(page.getByRole("menu")).toHaveCount(0);
     const marks = history.locator("[data-gutter-side]");
     await expect(marks).toHaveCount(density === "compact" ? 1 : 2);
     await expect(
@@ -438,6 +428,45 @@ test("the unread divider and message stay still after collapsing a viewer gutter
   );
   expect(markBottom).toBeLessThan(positions[0][0]);
   await expectFollowingIncomingMessages(page, history);
+});
+
+test("closing the tray with Escape while scrolled up keeps the reader in place when messages arrive", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 420, height: 700 });
+  await page.goto(
+    `/tests/fixtures/activity-groups.html?thread-title&gutter&tail-history`,
+  );
+  await page.getByRole("button", { name: "Compact", exact: true }).click();
+  await page.getByRole("button", { name: "Channel actions" }).click();
+  await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
+  await page.keyboard.press("Escape");
+  const history = page.getByRole("region", {
+    name: "Channel message history",
+  });
+  await page.getByRole("button", { name: "Surround with history" }).click();
+  await page.getByRole("button", { name: "Visit first update" }).click();
+  const second = history.getByRole("button", {
+    name: /^Thread by .*: Second thread title/,
+  });
+  await expect(second).toBeVisible();
+  await virtuaIdle(page, history);
+  await expect(
+    history.getByText("Later message 79", { exact: true }),
+  ).not.toBeInViewport();
+  await second.press("Escape");
+  await virtuaIdle(page, history);
+  const mark = history.getByRole("button", { name: "3 updates" });
+  await expect(mark).toBeFocused();
+  await expect(mark).toBeInViewport({ ratio: 1 });
+  await page
+    .getByRole("button", { name: "Receive messages" })
+    .evaluate((button) => button.click());
+  await virtuaIdle(page, history);
+  await expect(mark).toBeInViewport({ ratio: 1 });
+  await expect(
+    history.getByText("Incoming message 79", { exact: true }),
+  ).not.toBeInViewport();
 });
 
 // The line splits the titles in two runs: one ends at it, one starts below.

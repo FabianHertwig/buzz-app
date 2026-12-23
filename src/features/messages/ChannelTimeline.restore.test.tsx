@@ -3078,7 +3078,7 @@ it.each([
   },
 );
 
-it.each(["huddle", "gutter"])(
+it.each(["huddle", "gutter", "collapsed agents-only"])(
   "reads through the newest represented message with a %s tail",
   async (tail) => {
     if (tail === "gutter")
@@ -3152,7 +3152,9 @@ it.each(["huddle", "gutter"])(
                 createdAt: 2,
                 ...(tail === "gutter"
                   ? { threadTitle: true as const }
-                  : { huddle: { room: "room", state: "started" as const } }),
+                  : tail === "huddle"
+                    ? { huddle: { room: "room", state: "started" as const } }
+                    : { audience: "agents" as const }),
               },
             ],
           }}
@@ -3173,7 +3175,7 @@ it.each(["huddle", "gutter"])(
         vi.advanceTimersByTime(300);
       });
       expect(catchUp).toHaveBeenCalledWith(
-        tail === "gutter" ? "card" : "message",
+        tail === "huddle" ? "message" : "card",
         undefined,
       );
       expect(observe).toHaveBeenCalledWith(["message"]);
@@ -3181,7 +3183,7 @@ it.each(["huddle", "gutter"])(
         history
           .querySelector('[data-message-id="card"]')
           ?.hasAttribute("data-huddle-row"),
-      ).toBe(tail !== "gutter" ? true : undefined);
+      ).toBe(tail === "huddle" ? true : undefined);
     } finally {
       vi.useRealTimers();
     }

@@ -50,6 +50,9 @@ export type SpaceMentionScope = {
   elsewhere?: readonly Pick<Agent, "pubkey" | "name" | "relay">[] | undefined;
   /** The page's `FixedDirectMessage`, where a tag adds no one. */
   fixed?: string | undefined;
+  /** Typed `@.name`: a name that notifies no one, so it adds no one and no
+   * team shares it, as the `@.` chooser offers. */
+  quiet?: boolean | undefined;
 };
 
 /**
@@ -113,6 +116,7 @@ async function resolve(
     elsewhere,
     teamNames,
     fixed,
+    quiet,
   }: SpaceMentionScope,
   name: string,
   signal: AbortSignal,
@@ -171,8 +175,10 @@ async function resolve(
     }
   }
   const kit = fullSession(session)?.channelKit;
-  if (teamBlocksSpace(kit?.snapshot() ?? { entries: [] }, name, teamNames?.()))
-    return null;
+  const teamBlocks = (query: string) =>
+    !quiet &&
+    teamBlocksSpace(kit?.snapshot() ?? { entries: [] }, query, teamNames?.());
+  if (teamBlocks(name)) return null;
   const profiles = session.profiles.snapshot();
   const unnamed = session.profiles.unnamed?.();
   const missingNames = channel?.members?.some(
@@ -196,10 +202,7 @@ async function resolve(
     complete: boolean,
     query: string,
   ): SpaceMentionResolution => {
-    if (
-      teamBlocksSpace(kit?.snapshot() ?? { entries: [] }, query, teamNames?.())
-    )
-      return null;
+    if (teamBlocks(query)) return null;
     // Someone not yet named may be a namesake, as when a read failed or the
     // authority changed since it.
     if (namesPending(session, people)) return null;
@@ -238,6 +241,7 @@ async function resolve(
       // the chooser row that says "Will not be notified" was never shown: a
       // chip must not promise a notification.
       if (
+        !quiet &&
         !members.includes(choice.recipient.pubkey) &&
         !(choice.agent && directMessageAddsAgents(session, channel, fixed)) &&
         outsideMentionReferences(

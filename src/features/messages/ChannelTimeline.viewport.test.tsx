@@ -75,6 +75,7 @@ function LiveBubble({
 }
 
 const viewport = vi.hoisted(() => ({
+  scrollHeight: 0,
   wrapItems: false,
   size: 0,
   start: 0,
@@ -106,10 +107,15 @@ vi.mock("virtua", async () => {
       useImperativeHandle(
         ref,
         () => ({
+          get scrollSize() {
+            return viewport.scrollHeight;
+          },
           get viewportSize() {
             return viewport.size;
           },
-          cache: [[], 40],
+          get cache() {
+            return [viewport.scrollHeight ? [viewport.scrollHeight] : [], 40];
+          },
           findItemIndex: () => viewport.start,
           getItemOffset: () => 0,
           scrollTo: vi.fn(),
@@ -1572,6 +1578,10 @@ it("keeps positioning idle when an unrelated activity update leaves the shown ro
 // A head of folded agent activity can leave nothing to scroll. Real React
 // schedules the fill's layout effect and frames; Virtua is the mocked boundary.
 function fillFixture({
+  latencyMs = undefined as number | undefined,
+  catchingUp = false,
+  loadingAt = undefined as number | undefined,
+  measure = true,
   window: patch = {} as Partial<ChannelWindow>,
   cachedOnly = false,
   recovering = false,
@@ -1580,9 +1590,9 @@ function fillFixture({
 } = {}) {
   vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(800);
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
-  const geometry = { scrollHeight: 600 };
+  viewport.scrollHeight = 600;
   vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(
-    () => geometry.scrollHeight,
+    () => viewport.scrollHeight,
   );
   vi.stubGlobal(
     "ResizeObserver",
@@ -1648,15 +1658,27 @@ function fillFixture({
   const recovery = { recovering, attempt: 0, shown: false, reauthorized: 0 };
   // The store marks the window loading as it accepts a read.
   const loadOlder = vi.fn(() => {
-    if (!window.loadingOlder) window = { ...window, loadingOlder: true };
+    if (window.refreshing || catchingUp) return;
+    if (!window.loadingOlder) {
+      window = { ...window, loadingOlder: true };
+      view.rerender(content());
+    }
   });
   const cancelOlder = vi.fn();
   const queries = {
     ...owner.session,
+    live: {
+      ...owner.session.live,
+      snapshot: () => ({
+        ...owner.session.live.snapshot(),
+        heads: catchingUp ? [{ channelId: "alpha", state: "pending" }] : [],
+      }),
+    },
     channels: {
       ...owner.session.channels,
       loadOlder,
       cancelOlder,
+      windowLatencyMs: () => latencyMs,
       window: () => window,
     },
     recovery: {
@@ -1668,6 +1690,7 @@ function fillFixture({
     <ChannelTimeline
       channelId="alpha"
       scope="fill"
+      loadingAt={loadingAt}
       queries={queries}
       window={window}
       intro={intro}
@@ -1675,13 +1698,27 @@ function fillFixture({
     />
   );
   const view = render(content());
-  flush();
+  if (measure) flush();
   return {
-    geometry,
+    flush,
     loadOlder,
     cancelOlder,
+    reopen() {
+      view.rerender(null);
+      view.rerender(content());
+    },
+    verifyHead() {
+      catchingUp = false;
+      window = { ...window, refreshing: undefined, freshness: "verified" };
+      view.rerender(content());
+      flush();
+    },
+    deliverRequestedPage() {
+      flush();
+      if (window.loadingOlder) this.land();
+    },
     /** An older page lands, or a read ends with the given patch. */
-    land(next: Partial<ChannelWindow> = {}) {
+    land(next: Partial<ChannelWindow> = {}, measurePage = true) {
       events = [
         older ??
           message(
@@ -1700,7 +1737,7 @@ function fillFixture({
         ...next,
       };
       view.rerender(content());
-      flush();
+      if (measurePage) flush();
     },
     /** A live message arrives below. */
     live() {
@@ -1713,22 +1750,169 @@ function fillFixture({
       view.unmount();
       owner.dispose();
       viewport.size = 0;
+      viewport.scrollHeight = 0;
     },
   };
 }
 
-it("a settled reader at the bottom fills a screen with nothing to scroll", () => {
-  const h = fillFixture();
+it.each([
+  { freshness: "cached" as const },
+  { freshness: "verified" as const },
+  { freshness: "verified" as const, rows: [] },
+])("keeps a short head %j busy until enough history has landed", (head) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const h = fillFixture({ window: head, latencyMs: 119 });
   try {
-    expect(h.loadOlder).toHaveBeenCalledExactlyOnceWith(
-      "alpha",
-      expect.any(Number),
-      true,
-    );
+    const history = screen.getByRole("region", {
+      name: "Channel message history",
+    });
+    expect(history).toHaveAttribute("aria-busy", "true");
+    act(() => vi.advanceTimersByTime(149));
+    expect(screen.queryByText(/Loading messages/)).toBeNull();
+    viewport.scrollHeight = 950;
+    h.deliverRequestedPage();
+    expect(history).toHaveAttribute("aria-busy", "false");
+    expect(screen.getByText("Older 1")).toBeVisible();
+    act(() => vi.advanceTimersByTime(151));
+    expect(screen.queryByText(/Loading messages/)).toBeNull();
+  } finally {
+    h.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it.each([undefined, 120, 300])(
+  "keeps measurement quiet and announces a requested page immediately at %s ms",
+  (latencyMs) => {
+    const h = fillFixture({ latencyMs, measure: false });
+    try {
+      expect(screen.queryByText(/Loading messages/)).toBeNull();
+      h.flush();
+      expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+      viewport.scrollHeight = 950;
+      h.deliverRequestedPage();
+      expect(screen.queryByText(/Loading messages/)).toBeNull();
+    } finally {
+      h.dispose();
+    }
+  },
+);
+
+it("shows a short head immediately when the relay is slower than the fill budget", () => {
+  const h = fillFixture({ latencyMs: 301 });
+  try {
+    expect(screen.getByText("Latest public message")).toBeVisible();
+    expect(
+      screen.getByRole("region", { name: "Channel message history" }),
+    ).toHaveAttribute("aria-busy", "false");
+    expect(screen.queryByText(/Loading messages/)).toBeNull();
+    h.deliverRequestedPage();
+    expect(screen.getByText("Older 1")).toBeVisible();
   } finally {
     h.dispose();
   }
 });
+
+it("keeps a full opening quiet on a slow relay", () => {
+  const h = fillFixture({
+    latencyMs: 200,
+    loadingAt: performance.now(),
+    measure: false,
+  });
+  try {
+    // A little over one screen already covers the 600 px viewport.
+    viewport.scrollHeight = 756;
+    expect(screen.queryByText(/Loading messages/)).toBeNull();
+    h.flush();
+    expect(screen.queryByText(/Loading messages/)).toBeNull();
+    expect(
+      screen.getByRole("region", { name: "Channel message history" }),
+    ).toHaveAttribute("aria-busy", "false");
+  } finally {
+    h.dispose();
+  }
+});
+
+it("reopens a full measured timeline without another busy frame", () => {
+  const h = fillFixture();
+  try {
+    viewport.scrollHeight = 4500;
+    h.deliverRequestedPage();
+    h.reopen();
+    expect(
+      screen.getByRole("region", { name: "Channel message history" }),
+    ).toHaveAttribute("aria-busy", "false");
+    expect(screen.getByText("Latest public message")).toBeVisible();
+  } finally {
+    h.dispose();
+  }
+});
+
+it.each(["refresh", "live catch-up"])(
+  "shares loading feedback across a short head's %s and the older page",
+  (read) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const h = fillFixture({
+      window: { freshness: "cached", refreshing: read === "refresh" },
+      catchingUp: read === "live catch-up",
+      latencyMs: 40,
+    });
+    try {
+      const history = screen.getByRole("region", {
+        name: "Channel message history",
+      });
+      expect(history).toHaveAttribute("aria-busy", "true");
+      act(() => vi.advanceTimersByTime(149));
+      expect(screen.queryByText(/Loading messages/)).toBeNull();
+      act(() => vi.advanceTimersByTime(1));
+      expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+      h.verifyHead();
+      expect(history).toHaveAttribute("aria-busy", "true");
+      expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+      viewport.scrollHeight = 1000;
+      h.deliverRequestedPage();
+      expect(history).toHaveAttribute("aria-busy", "false");
+      expect(screen.queryByText(/Loading messages/)).toBeNull();
+      expect(screen.getByText("Older 1")).toBeVisible();
+    } finally {
+      h.dispose();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it.each([150, 50])(
+  "shares the fast relay quiet period with the head and releases a stalled fill (%i ms left)",
+  (remaining) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const h = fillFixture({
+      latencyMs: 40,
+      loadingAt: remaining === 150 ? undefined : performance.now() + remaining,
+    });
+    try {
+      const history = screen.getByRole("region", {
+        name: "Channel message history",
+      });
+      act(() => vi.advanceTimersByTime(remaining - 1));
+      expect(screen.queryByText(/Loading messages/)).toBeNull();
+      act(() => vi.advanceTimersByTime(1));
+      const status = screen.getByText(/Loading messages/);
+      expect(status).toHaveRole("status");
+      expect(status.closest('[aria-busy="true"]')).not.toBeNull();
+      act(() => vi.advanceTimersByTime(299 - remaining));
+      expect(history).toHaveAttribute("aria-busy", "true");
+      act(() => vi.advanceTimersByTime(1));
+      expect(history).toHaveAttribute("aria-busy", "false");
+      expect(status).not.toBeInTheDocument();
+      expect(screen.getByText("Latest public message")).toBeVisible();
+      h.land({ hasMore: false });
+      expect(screen.getByText("Older 1")).toBeVisible();
+    } finally {
+      h.dispose();
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("fills past a pending intro and shows it only when verified history reaches its start", () => {
   const h = fillFixture({
@@ -1755,14 +1939,40 @@ it("fills past a pending intro and shows it only when verified history reaches i
   }
 });
 
+it("does not start feedback when a fast read ends before the deadline and measurement runs past it", () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+  const h = fillFixture({ latencyMs: 40 });
+  try {
+    act(() => vi.advanceTimersByTime(140));
+    h.land({}, false);
+    act(() => vi.advanceTimersByTime(20));
+    expect(screen.queryByText(/Loading messages/)).toBeNull();
+    h.flush();
+    expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+  } finally {
+    h.dispose();
+    vi.useRealTimers();
+  }
+});
+
 it("filling reads at most five pages a visit", () => {
   const h = fillFixture();
   try {
-    for (let page = 0; page < 6; page++) h.land();
-    expect(h.loadOlder).toHaveBeenCalledTimes(5);
-    // Pages after the first are full.
-    for (const call of h.loadOlder.mock.calls.slice(1))
-      expect(call).toEqual(["alpha", 200, true]);
+    const history = screen.getByRole("region", {
+      name: "Channel message history",
+    });
+    expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+    h.land({}, false);
+    expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+    h.flush();
+    expect(history).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByText(/Loading messages/)).toHaveRole("status");
+    h.deliverRequestedPage();
+    expect(history).toHaveAttribute("aria-busy", "false");
+    expect(screen.queryByText(/Loading messages/)).toBeNull();
+    for (let page = 2; page < 6; page++) h.deliverRequestedPage();
+    expect(screen.getByText("Older 5")).toBeVisible();
+    expect(screen.queryByText("Older 6")).toBeNull();
   } finally {
     h.dispose();
   }
@@ -1786,7 +1996,7 @@ it("filling stops once the reader has the prefetch distance above", () => {
   const h = fillFixture();
   try {
     // 6 screens above a reader at the bottom of a 600px viewport.
-    h.geometry.scrollHeight = 4200;
+    viewport.scrollHeight = 4200;
     screen.getByRole("region", {
       name: "Channel message history",
     }).scrollTop = 3600;
@@ -1812,7 +2022,13 @@ it.each([
   ["a read in flight", { window: { loadingOlder: true } }],
   ["limited history", { window: { historyLimited: true } }],
   ["a failed read", { window: { error: "Relay requests paused" } }],
-  ["an unverified cached head", { window: { freshness: "cached" as const } }],
+  [
+    "an unverified saved reading position",
+    {
+      window: { freshness: "cached" as const },
+      restore: "older" as const,
+    },
+  ],
   ["a cached-only session", { cachedOnly: true }],
   ["a recovering connection", { recovering: true }],
 ])("does not fill with %s", (_, options) => {
@@ -1832,7 +2048,7 @@ it("reads ahead past a pending saved row without returning the reader to it", ()
       expect.any(Number),
       true,
     );
-    h.geometry.scrollHeight = 2000;
+    viewport.scrollHeight = 2000;
     viewport.scrollToIndex.mockClear();
     h.land();
     // The saved row landed; the reader still follows the latest message.
@@ -1878,7 +2094,7 @@ it("reads ahead for a revisit restored at the bottom, keeping its place", () => 
 it("a filled page keeps the follower at the bottom; a later page is anchored", () => {
   const h = fillFixture();
   try {
-    h.geometry.scrollHeight = 2000;
+    viewport.scrollHeight = 2000;
     viewport.scrollToIndex.mockClear();
     h.land();
     expect(viewport.scrollToIndex).toHaveBeenCalledWith(1, { align: "end" });
@@ -1891,6 +2107,7 @@ it("a filled page keeps the follower at the bottom; a later page is anchored", (
 });
 
 it("opens a relayed run around a linked message that joins it after the reveal", () => {
+  setThreadTitlePresentation("activity-folding", "alpha", "rows");
   const { owner, updates, content } = activityFixture();
   try {
     const rows = updates(3).map(({ audience: _audience, ...row }) => ({
@@ -1952,7 +2169,57 @@ it("opens a relayed run around a linked message that joins it after the reveal",
   }
 });
 
+it("keeps a focused linked relay visible in gutter mode when verification arrives after focus", () => {
+  const { owner, updates, content } = activityFixture();
+  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+  try {
+    const [first] = updates(1).map(({ audience: _audience, ...row }) => ({
+      ...row,
+      authorId: "owner",
+      content: "Notice\n\nRelayed activity-0",
+    }));
+    if (!first) throw new Error("Missing relay fixture");
+    const visit = {
+      messageId: first.id,
+      signal: new AbortController().signal,
+    };
+    // The link lands while verification is still pending and the row takes focus.
+    const view = render(
+      content(
+        [{ ...first, relayedFrom: { agent: "zerk", verified: false } }],
+        visit,
+      ),
+    );
+    const linkedButton = screen.getByRole("button", {
+      name: "Retain activity-0",
+    });
+    expect(linkedButton).toBeVisible();
+    linkedButton.focus();
+    expect(linkedButton).toHaveFocus();
+
+    // Verification arrives while focused: the gutter disclosure expands so the row stays visible.
+    view.rerender(
+      content(
+        [{ ...first, relayedFrom: { agent: "zerk", verified: true } }],
+        visit,
+      ),
+    );
+    expect(
+      screen.getByRole("button", { name: "zerk: Notice Relayed activity-0" }),
+    ).toHaveAttribute("aria-expanded", "true");
+    expect(
+      within(screen.getByRole("region", { name: "1 update" })).getByRole(
+        "button",
+        { name: "Retain activity-0" },
+      ),
+    ).toBeVisible();
+  } finally {
+    owner.dispose();
+  }
+});
+
 it("keeps the day divider above a relayed run that starts a day, open or closed", () => {
+  setThreadTitlePresentation("activity-folding", "alpha", "rows");
   const { owner, updates, content } = activityFixture();
   const later = 100 + 2 * 86_400;
   try {
@@ -1988,6 +2255,7 @@ it("keeps the day divider above a relayed run that starts a day, open or closed"
 });
 
 it("folds a run of relayed messages into one line that opens to each message", () => {
+  setThreadTitlePresentation("activity-folding", "alpha", "rows");
   const { owner, updates, content } = activityFixture();
   try {
     const relayed = updates(3).map(({ audience: _audience, ...row }) => ({
@@ -2019,7 +2287,7 @@ it("folds a run of relayed messages into one line that opens to each message", (
   }
 });
 
-it("keeps verified relayed titles in their own disclosure next to a gutter mark", () => {
+it("shares one gutter mark across contiguous titles and replyless verified relays while keeping reply-bearing relays inline", () => {
   const { owner, updates, content } = activityFixture();
   setThreadTitlePresentation("activity-folding", "alpha", "gutter");
   const rows = updates(4).map(({ audience: _audience, ...row }, index) => ({
@@ -2030,20 +2298,79 @@ it("keeps verified relayed titles in their own disclosure next to a gutter mark"
   }));
   try {
     render(content(rows, undefined, false, owner.session, true));
+    // Reply-bearing verified relay stays inline (never becomes a thread title mark).
     expect(
-      screen.getByRole("button", { name: /thread: Update 3/ }),
+      screen.getByRole("button", { name: "Retain activity-3" }),
     ).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: /thread: Update 0/ }));
-    expect(screen.getByRole("region", { name: "1 update" })).toBeVisible();
+    // No separate RelayedRunPreview duplicates the folded relays.
+    expect(
+      screen.queryByRole("button", { name: /^Show \d+ messages by zerk/ }),
+    ).toBeNull();
+    // Contiguous title (activity-0) + 2 replyless verified relays (activity-1, activity-2) share ONE mark.
+    const mark = screen.getByRole("button", { name: "3 updates" });
+    expect(mark).toBeVisible();
     expect(
       screen.queryByRole("button", { name: "Retain activity-1" }),
     ).toBeNull();
-    fireEvent.click(
-      screen.getByRole("button", { name: /^Show 2 messages by zerk/ }),
-    );
+    fireEvent.click(mark);
+    expect(screen.getByRole("region", { name: "3 updates" })).toBeVisible();
+    for (const id of ["activity-0", "activity-1", "activity-2"])
+      expect(
+        screen.getByRole("button", { name: `Retain ${id}` }),
+      ).toBeVisible();
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("folds a single verified relay into a gutter mark without onOpenThread, while keeping agents activity and unverified claims out", () => {
+  const { owner, updates, content } = activityFixture();
+  setThreadTitlePresentation("activity-folding", "alpha", "gutter");
+  const [first, second, third] = updates(3);
+  if (!first || !second || !third) throw new Error("Missing fixture rows");
+  const { audience: _firstAudience, ...firstBase } = first;
+  const { audience: _thirdAudience, ...thirdBase } = third;
+  const rows: ChannelMessage[] = [
+    {
+      ...firstBase,
+      authorId: "owner",
+      content: "Relayed update",
+      relayedFrom: { agent: "zerk", verified: true },
+    },
+    {
+      ...second,
+      audience: "agents",
+      authorId: "owner",
+      content: "Relayed for zerk\n\nInternal agent progress",
+      relayedFrom: {
+        agent: "zerk",
+        verified: true,
+        notice: "Relayed for zerk",
+      },
+    },
+    {
+      ...thirdBase,
+      authorId: "owner",
+      content: "Unverified claim",
+      relayedFrom: { agent: "zerk", verified: false },
+    },
+  ];
+  try {
+    // onOpenThread omitted (openThread = false) — single verified relay still gets a gutter mark.
+    render(content(rows, undefined, false, owner.session, false));
     expect(
-      screen.getByRole("button", { name: "Retain activity-1" }),
+      screen.getByRole("button", { name: "zerk: Relayed update" }),
     ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: "Retain activity-0" }),
+    ).toBeNull();
+    // Direct audience === "agents" stays in ActivityGroupPreview.
+    expect(
+      screen.getByRole("button", {
+        name: /Show activity history: zerk: Internal agent progress/,
+      }),
+    ).toBeVisible();
+    // Unverified relay claim stays visible as an ordinary message.
     expect(
       screen.getByRole("button", { name: "Retain activity-2" }),
     ).toBeVisible();

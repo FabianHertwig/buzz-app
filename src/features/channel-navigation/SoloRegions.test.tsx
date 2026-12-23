@@ -3147,6 +3147,147 @@ it("adds region entries to the existing workspace and channel heading menus", as
   );
 });
 
+it("keeps withdrawn plugin actions in place, unavailable, until their menu opens again", async () => {
+  const h = fixture();
+  const viewer = h.session.viewer;
+  assert(viewer);
+  h.session.channelWrites = { ...h.session.channelWrites, available: true };
+  h.roster([
+    ...h.session.channels.list().channels,
+    { id: "source", name: "Source", channelType: "stream", members: [viewer] },
+  ]);
+  const preferences = {
+    status: "ready" as const,
+    data: {
+      sections: [{ id: "work", name: "Work", order: 0 }],
+      assignments: {},
+      starred: [],
+      muted: [],
+    },
+  };
+  h.session.sidebarPreferences = {
+    ...h.session.sidebarPreferences,
+    snapshot: () => preferences,
+  };
+  const ran = vi.fn();
+  type Offer = { version: number; without?: string; relabel?: string };
+  const source = await h.register({
+    component: ({ snapshot, ui }) => {
+      const { Workspace, ChannelGroup } = ui;
+      assert(Workspace && ChannelGroup);
+      const { version, without, relabel } = (snapshot.model ?? {
+        version: 1,
+      }) as Offer;
+      const offers = (id: string) => without !== id && without !== "all";
+      const run = (id: string) => () => ran(id, version);
+      const label = (id: string) => (id === relabel ? `${id} all` : id);
+      const actions = ["remind", "review", "discard"]
+        .filter((id) => offers(id))
+        .map((id) => ({
+          id,
+          label: label(id),
+          icon: <FlagIcon />,
+          onSelect: run(id),
+        }));
+      const header = {
+        headerLeading: !offers("summary")
+          ? undefined
+          : {
+              icon: null,
+              label: label("summary"),
+              onActivate: run("summary"),
+            },
+        headerCreateAction: !offers("create")
+          ? undefined
+          : { label: label("create"), onActivate: run("create") },
+        headerMenuActions: actions,
+      };
+      return (
+        <>
+          <Row ui={ui} channelId="owned" menuActions={actions} />
+          <Workspace id="work" {...header} />
+          <ChannelGroup
+            channelId="source"
+            onSelect={() => {}}
+            expanded={false}
+            controls="source-items"
+            disclosureLabel="Show items"
+            onToggle={() => {}}
+            {...header}
+          />
+        </>
+      );
+    },
+  });
+  let revision = 1;
+  const offer = (model: Offer) =>
+    act(() =>
+      source.update({
+        status: "ready",
+        binding: source.binding(),
+        revision: ++revision,
+        model,
+      }),
+    );
+  mount(h);
+  const user = userEvent.setup();
+  for (const [name, without, relabel] of [
+    ["Owned", "remind", "discard"],
+    ["Work", "remind", "create"],
+    ["Work", "summary", "discard"],
+    ["Work", "create", "summary"],
+    ["Source", "remind", "create"],
+    ["Source", "summary", "discard"],
+    ["Source", "create", "summary"],
+  ] as const) {
+    ran.mockClear();
+    await offer({ version: 1 });
+    const open = async () => {
+      await user.click(
+        screen.getByRole("button", { name: `Actions for ${name}` }),
+      );
+      return within(await screen.findByRole("menu"));
+    };
+    const menu = await open();
+    const labels = () =>
+      menu.getAllByRole("menuitem").map((item) => item.textContent);
+    const before = labels();
+
+    await offer({ version: 2, without, relabel });
+    expect(labels()).toEqual(before);
+    // A new label is a different action from the one the menu shows.
+    for (const unavailable of [without, relabel]) {
+      const item = menu.getByRole("menuitem", { name: unavailable });
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      await user.click(item);
+      expect(item).toBeVisible();
+    }
+    expect(ran).not.toHaveBeenCalled();
+
+    // An action that's still offered runs its latest callback.
+    await user.click(menu.getByRole("menuitem", { name: "review" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(ran).toHaveBeenCalledExactlyOnceWith("review", 2);
+
+    const reopened = await open();
+    expect(reopened.queryByRole("menuitem", { name: without })).toBeNull();
+    expect(
+      reopened.getByRole("menuitem", { name: `${relabel} all` }),
+    ).not.toHaveAttribute("aria-disabled", "true");
+
+    // Withdrawing every action leaves them all in place too.
+    const all = reopened.getAllByRole("menuitem");
+    await offer({ version: 3, without: "all" });
+    expect(reopened.getAllByRole("menuitem")).toEqual(all);
+    expect(reopened.getByRole("menuitem", { name: "review" })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  }
+});
+
 it.each([
   {
     name: "a removed viewer with retained peers",

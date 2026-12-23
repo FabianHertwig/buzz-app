@@ -1,5 +1,4 @@
 import {
-  AtIcon,
   ChatCircleIcon,
   CircleNotchIcon,
   LinkIcon,
@@ -19,7 +18,7 @@ import { Avatar } from "./Avatar";
 import { PreviewCard } from "./PreviewCard";
 
 /**
- * A reference to a person, agent, channel, message, or link, shown inline in a
+ * A reference to a person, agent, group, channel, message, or link, shown inline in a
  * sentence. A resolved chip composes PreviewCard; `onActivate` is reserved for
  * a surface that owns an explicit persistent view.
  */
@@ -52,7 +51,7 @@ export function InlineChip({
   face?: ChipFace;
   /** Optional host-owned distinction; never part of the address or authored name. */
   qualifier?:
-    | { text: string; accessibleLabel: string; reveal?: boolean }
+    | { text?: string; accessibleLabel: string; reveal?: boolean }
     | undefined;
   /**
    * An inert rendering for places where even a preview would compete with the
@@ -68,8 +67,8 @@ export function InlineChip({
   /** An explicit owner-provided action; previews never imply a deep-open. */
   onActivate?: (address: ChipAddress) => void;
   /**
-   * An editable surface's remove action for a resolved, inert person or agent
-   * chip. Pointing at the chip swaps its leading artwork for an X; the X is
+   * An editable surface's remove action for a resolved, inert person, agent
+   * or group chip. Pointing at the chip swaps its leading artwork for an X; the X is
    * pointer-only, since the surface's own keys (Backspace) already remove it.
    */
   onRemove?: ((address: ChipAddress) => void) | undefined;
@@ -91,7 +90,8 @@ export function InlineChip({
     <>
       {Icon ? <Icon className="inline-chip-icon" aria-hidden="true" /> : null}
       <span className="inline-chip-label">
-        {avatar ? (
+        {avatar ||
+        (address.kind === "person" && face.resolved && !face.loading) ? (
           <>
             {/* The sigil stays in the chip's text, as without an avatar. */}
             <span className="sr-only">{trigger}</span>
@@ -100,12 +100,11 @@ export function InlineChip({
                 src={avatar}
                 alt=""
                 fallback={face.label}
+                decorativeInitial
                 fallbackContent={
                   address.kind === "agent" ? (
                     <RobotIcon aria-hidden="true" />
-                  ) : (
-                    <AtIcon aria-hidden="true" />
-                  )
+                  ) : undefined
                 }
                 size="fill"
                 shape={address.kind === "agent" ? "squircle" : "circle"}
@@ -131,7 +130,7 @@ export function InlineChip({
         ) : null}
         {face.label}
       </span>
-      {qualifier ? (
+      {qualifier?.text ? (
         <span
           className="inline-chip-qualifier"
           data-reveal={qualifier.reveal || undefined}
@@ -175,7 +174,9 @@ export function InlineChip({
       !!onRemove &&
       face.resolved &&
       !face.loading &&
-      (address.kind === "person" || address.kind === "agent");
+      (address.kind === "person" ||
+        address.kind === "agent" ||
+        address.kind === "group");
     if (!removable) return chip;
     // The chip itself stays exactly as above: WebKit's native word motion
     // stops at a chip with any other role. The X is its sibling, laid over
@@ -188,7 +189,7 @@ export function InlineChip({
           className="inline-chip-remove"
           data-lead={avatar ? "avatar" : "sigil"}
           // The avatar's own shape, so the fill reads as the avatar it replaces.
-          data-avatar-shape={address.kind === "agent" ? "squircle" : "circle"}
+          data-avatar-shape={address.kind === "person" ? "circle" : "squircle"}
           tabIndex={-1}
           aria-label={`Remove mention ${face.label}`}
           // The editor keeps its focus, caret and selection.
@@ -236,5 +237,6 @@ function accessibleKind(kind: ChipKind): string {
   if (kind === "agent") return "Agent";
   if (kind === "message") return "Message";
   if (kind === "link") return "Link";
+  if (kind === "group") return "Team";
   return "Person";
 }

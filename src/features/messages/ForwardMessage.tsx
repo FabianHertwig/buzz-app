@@ -1,3 +1,4 @@
+import { MAX_QUIET, QUIET_LIMIT, quietRefusal } from "./quiet-mentions";
 import { isPrivateForwardSource } from "./is-private-forward-source";
 import { snapshotAttachments } from "../relay/forwarded-message";
 import { copyAsForward } from "./forward-clipboard";
@@ -57,10 +58,12 @@ import type { RelaySession } from "../relay/session";
 import styles from "./ForwardMessage.module.css";
 import { MessageComposer } from "./MessageComposer";
 import { composerMarkdown } from "./composer-markdown";
+import { signMessageTokens } from "./message-tokens";
 import { ComposerScopeProvider } from "./composer-overlay";
 import { DraftMentionRoster } from "./draft-mention-roster";
 import { reserveDirectMessageMentions } from "./mention-admission";
 import {
+  draftTeams,
   hostComposerProvenance,
   mentionDraft,
   type MentionDraft,
@@ -77,7 +80,6 @@ const ForwardMessageContext = createContext<
 const ForwardOwnerContext = createContext(false);
 export const useForwardMessage = () => useContext(ForwardMessageContext);
 const noSubscribe = () => () => {};
-const noSnapshot = () => undefined;
 const emptyOperations: readonly OutgoingEvent[] = [];
 const noOperations = () => emptyOperations;
 
@@ -199,19 +201,7 @@ export function ForwardMessageProvider({
     noOperations,
   );
   const pending = pendingForward(operations, session.viewer);
-  const snapshot = useSyncExternalStore(
-    navigation?.subscribe ?? noSubscribe,
-    navigation?.snapshot ?? noSnapshot,
-  );
-  const target = snapshot?.entry.target;
   const parts = splitPartition(scope);
-  const navigated =
-    target?.kind === "conversation" &&
-    target.forward &&
-    target.scope.viewer === session.viewer &&
-    target.scope.communityOrigin === parts?.communityOrigin
-      ? (target as Source)
-      : undefined;
   // Non-conversation pages (such as Activity) cannot carry `?forward=` on their
   // route target, so a dialog owner mounted on one keeps the dialog local to
   // that visit instead of navigating the user away to Channels.
@@ -219,14 +209,26 @@ export function ForwardMessageProvider({
     source: Source;
     entryId: string | undefined;
   }>();
-  const requested =
-    navigated ??
-    (local &&
-    local.entryId === snapshot?.entry.id &&
-    local.source.scope.viewer === session.viewer &&
-    local.source.scope.communityOrigin === parts?.communityOrigin
-      ? local.source
-      : undefined);
+  const requested = useSyncExternalStore(
+    navigation?.subscribe ?? noSubscribe,
+    () => {
+      const snapshot = navigation?.snapshot?.();
+      const target = snapshot?.entry.target;
+      if (
+        target?.kind === "conversation" &&
+        target.forward &&
+        target.scope.viewer === session.viewer &&
+        target.scope.communityOrigin === parts?.communityOrigin
+      )
+        return target as Source;
+      return local &&
+        local.entryId === snapshot?.entry.id &&
+        local.source.scope.viewer === session.viewer &&
+        local.source.scope.communityOrigin === parts?.communityOrigin
+        ? local.source
+        : undefined;
+    },
+  );
   const locked = useRef(false);
   const [source, setSource] = useState(requested);
   if (
@@ -420,9 +422,15 @@ function ForwardMessageDialog({
     };
   }, [scope, noteChannel, noteKey]);
   // A channel destination completes from its members; people from the picks.
+  // Forwarding to one person opens a one-to-one DM with them.
+  const partner =
+    !channel && people.length === 1 ? people[0]?.pubkey : undefined;
   const roster = useMemo(
-    () => (channel ? undefined : { recipients: people }),
-    [channel, people],
+    () =>
+      channel
+        ? undefined
+        : { recipients: people, ...(partner ? { partner } : {}) },
+    [channel, people, partner],
   );
   // Completions and their chips only: the forward carries no note attachments.
   const noteExtensions = useMemo(
@@ -579,6 +587,43 @@ function ForwardMessageDialog({
         | Pick<PendingForward, "id" | "channelId" | "people" | "channel">
         | undefined = recovered;
       if (!sent) {
+        // Whoever gets every message in the DM it goes to can't be named
+        // without notifying them, as in the composer.
+        const dmMembers = channel
+          ? session.channels
+              .list()
+              .channels.find(
+                (item) => item.id === channel.id && item.channelType === "dm",
+              )?.members
+          : undefined;
+        const refused = quietRefusal(current.quiet ?? [], {
+          partner:
+            dmMembers?.length === 2
+              ? dmMembers.find((key) => key !== session.viewer)
+              : partner,
+        });
+        if (refused) throw new Error(refused);
+        // Anyone named outside the destination is a reference, not a mention.
+        const tagged = current.recipients.map((person) => person.pubkey);
+        const members = new Set(
+          channel
+            ? (session.channels
+                .list()
+                .channels.find((item) => item.id === channel.id)?.members ?? [])
+            : [session.viewer, ...people.map((person) => person.pubkey)],
+        );
+        const mentions = tagged.filter((key) => members.has(key));
+        // Names typed with `@.` are references too, unless also tagged.
+        const references = [
+          ...new Set([
+            ...tagged.filter((key) => !members.has(key)),
+            ...(current.quiet ?? [])
+              .map((person) => person.pubkey)
+              .filter((key) => !mentions.includes(key)),
+          ]),
+        ];
+        // Before a DM is opened, so a refused forward leaves nothing behind.
+        if (references.length > MAX_QUIET) throw new Error(QUIET_LIMIT);
         const validateRecipient = () => {
           if (
             channel &&
@@ -625,43 +670,40 @@ function ForwardMessageDialog({
         validateRecipient();
         if (!forwardRow)
           throw new Error("Couldn’t load this message. Try again.");
-        // Anyone named outside the destination is a reference, not a mention.
-        const tagged = current.recipients.map((person) => person.pubkey);
-        const members = new Set(
-          channel
-            ? (session.channels
-                .list()
-                .channels.find((item) => item.id === channel.id)?.members ?? [])
-            : [session.viewer, ...people.map((person) => person.pubkey)],
-        );
-        const mentions = tagged.filter((key) => members.has(key));
-        const references = tagged.filter((key) => !members.has(key));
         sent = saved ?? {
-          id: session.messages.forward(
-            channelId,
-            forwardRow,
-            authorName,
-            note,
-            {
-              key: recoveryKey,
-              value: JSON.stringify({
-                source: {
-                  channelId: source.channelId,
-                  forward: source.forward,
-                },
-                people: people.map(recipientView),
-                // The picker's summary carries the roster, which can exceed
-                // the outbox's recovery budget in large channels.
-                channel: channel && {
-                  id: channel.id,
-                  name: channel.name,
-                  private: channel.private,
-                  ...(channel.kind ? { kind: channel.kind } : {}),
-                },
+          // A team chip in the note tags its team, as the composer's do.
+          id: signMessageTokens(
+            [],
+            () =>
+              session.messages.forward(
+                channelId,
+                forwardRow,
+                authorName,
                 note,
-              }),
-            },
-            tagged.length ? { mentions, references } : undefined,
+                {
+                  key: recoveryKey,
+                  value: JSON.stringify({
+                    source: {
+                      channelId: source.channelId,
+                      forward: source.forward,
+                    },
+                    people: people.map(recipientView),
+                    // The picker's summary carries the roster, which can exceed
+                    // the outbox's recovery budget in large channels.
+                    channel: channel && {
+                      id: channel.id,
+                      name: channel.name,
+                      private: channel.private,
+                      ...(channel.kind ? { kind: channel.kind } : {}),
+                    },
+                    note,
+                  }),
+                },
+                tagged.length || references.length
+                  ? { mentions, references }
+                  : undefined,
+              ),
+            draftTeams(current),
           ),
           channelId,
           people,

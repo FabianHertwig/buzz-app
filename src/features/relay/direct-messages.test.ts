@@ -692,6 +692,37 @@ describe("verified names for a search page", () => {
     }
   });
 
+  it.each([undefined, "foreground"] as const)(
+    "reads at the caller's priority: %s",
+    async (priority) => {
+      const relay = keypair();
+      const read = vi.fn(async (..._args: unknown[]) => []);
+      const directMessages = createDirectMessages(
+        null,
+        { read } as unknown as RelayReader,
+        undefined as never,
+        undefined,
+        undefined,
+        new AbortController().signal,
+        { read } as unknown as RelayReader,
+        {
+          verifiedHeads: () => new Map(),
+          take() {},
+          answeredAt: () => undefined,
+        } as never,
+        () => ({ pubkey: relay.pubkey, multipleIssuers: false }),
+      );
+      await directMessages.verified(
+        [keypair().pubkey],
+        new AbortController().signal,
+        priority,
+      );
+      expect(read.mock.calls[0]?.[1]).toMatchObject({
+        priority: priority ?? "background",
+      });
+    },
+  );
+
   it("cancels with the caller", async () => {
     const t = verifiedSetup(true);
     const controller = new AbortController();

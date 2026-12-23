@@ -537,4 +537,29 @@ describe("GooseHistory", () => {
       ),
     ).toBeUndefined();
   });
+
+  it("populates structured diffs for edit and write tool calls", () => {
+    const turns = gooseTurns(
+      [
+        user([text(ask())]),
+        assistant([
+          call("e1", "edit", {
+            path: "src/a.ts",
+            before: "old",
+            after: "new",
+          }),
+          call("w1", "write", { path: "src/b.ts", content: "body\n" }),
+        ]),
+        user([answer("e1", "ok"), answer("w1", "Wrote src/b.ts")]),
+      ],
+      { sessionId: "s-diff", channelId: CHANNEL, root: root.id },
+      false,
+      name,
+    );
+    const tools = turns[0]?.items.filter((item) => item.type === "tool") ?? [];
+    expect(tools.map((t) => t.diffs)).toEqual([
+      [{ path: "src/a.ts", oldText: "old", newText: "new" }],
+      [{ path: "src/b.ts", newText: "body\n" }],
+    ]);
+  });
 });

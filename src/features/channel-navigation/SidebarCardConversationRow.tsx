@@ -980,7 +980,20 @@ export function SidebarCardConversationRow({
         }
         badge={
           <>
-            <span className={styles.indicatorStack} data-channel-indicators="">
+            <span className={styles.indicatorRow} data-channel-indicators="">
+              {!isThreadRow && (
+                <WorkingAgentsBadge
+                  agents={agents}
+                  profiles={agentProfiles}
+                  channelName={channel.name}
+                  waiting={waiting}
+                />
+              )}
+              {channel.ttlSeconds !== undefined &&
+                agents.length === 0 &&
+                !trimmedTrailing && (
+                  <TemporaryMarker ttlSeconds={channel.ttlSeconds} />
+                )}
               <span className={styles.indicatorLayer}>
                 {solo ? (
                   <UnreadBadge
@@ -998,14 +1011,6 @@ export function SidebarCardConversationRow({
                   />
                 )}
               </span>
-              {!isThreadRow && (
-                <WorkingAgentsBadge
-                  agents={agents}
-                  profiles={agentProfiles}
-                  channelName={channel.name}
-                  waiting={waiting}
-                />
-              )}
             </span>
             {trimmedTrailing && (
               <span
@@ -1015,11 +1020,6 @@ export function SidebarCardConversationRow({
                 {trimmedTrailing}
               </span>
             )}
-            {channel.ttlSeconds !== undefined &&
-              agents.length === 0 &&
-              !trimmedTrailing && (
-                <TemporaryMarker ttlSeconds={channel.ttlSeconds} />
-              )}
           </>
         }
         wrapSelect={(trigger) => {

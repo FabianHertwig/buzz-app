@@ -1667,8 +1667,14 @@ fn git_headers(auth: &[u8], evidence: Option<&str>) -> String {
 }
 
 /// The largest image an agent is shown. Claude takes 5 MiB of base64 on its
-/// strictest hosts, and base64 is 4 characters per 3 bytes.
+/// strictest hosts, and base64 is 4 characters per 3 bytes. Larger images are
+/// resized to fit.
 const MEDIA_LIMIT: u64 = 5 * 1024 * 1024 / 4 * 3;
+/// The largest image file decoded for inline resizing.
+const MEDIA_RESIZE_SOURCE_LIMIT: u64 = 50 * 1024 * 1024;
+/// Maximum pixel buffer allocated while decoding an image for inline resizing
+/// (covers 4K–6K Retina screenshots while blocking decompression bombs).
+const MEDIA_RESIZE_MAX_ALLOC: usize = 128 * 1024 * 1024;
 /// The largest file an agent saves: the community's largest upload, a video.
 const MEDIA_FILE_LIMIT: u64 = 500 * 1024 * 1024;
 /// Images an agent can be shown.
@@ -1684,6 +1690,10 @@ pub(crate) struct AgentMedia {
     /// Base64, only for an image within [`MEDIA_LIMIT`].
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<String>,
+    /// Base64 of a larger image resized to fit [`MEDIA_LIMIT`]. It may be
+    /// another type than `mime` and holds only an animation's first frame.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview: Option<String>,
 }
 
 /// Downloads one of its community's media blobs (its URL or `sha256[.ext]`)
@@ -1802,13 +1812,170 @@ async fn save_media_admitted(
     } else {
         persist()?;
     }
+    let preview = if shown && size > MEDIA_LIMIT && size <= MEDIA_RESIZE_SOURCE_LIMIT {
+        let source = path.clone();
+        tokio::task::spawn_blocking(move || fit_inline_image(&source))
+            .await
+            .ok()
+            .flatten()
+            .map(|resized| base64::engine::general_purpose::STANDARD.encode(resized))
+    } else {
+        None
+    };
     Ok(AgentMedia {
         path: path.to_string_lossy().into_owned(),
         data: (shown && size <= MEDIA_LIMIT)
             .then(|| base64::engine::general_purpose::STANDARD.encode(&image)),
+        preview,
         mime,
         size,
     })
+}
+
+/// Resizes and re-encodes an oversized image on disk so its inline preview fits
+/// within [`MEDIA_LIMIT`]. The saved file on disk is untouched; any decode or
+/// limit failure returns `None` so the caller still gets the saved path.
+fn fit_inline_image(path: &Path) -> Option<Vec<u8>> {
+    use image::codecs::jpeg::JpegEncoder;
+    use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
+    use image::imageops::FilterType;
+    use image::{DynamicImage, ImageEncoder as _, ImageFormat, ImageReader, Limits};
+
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.len() as u64 > MEDIA_RESIZE_SOURCE_LIMIT {
+        return None;
+    }
+    let format = image::guess_format(&bytes).ok()?;
+    if !matches!(
+        format,
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
+    ) {
+        return None;
+    }
+    if format == ImageFormat::WebP
+        && crate::relay::check_webp_vp8_frames(&bytes, MEDIA_RESIZE_MAX_ALLOC).is_err()
+    {
+        return None;
+    }
+    let limits = || {
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(MEDIA_RESIZE_MAX_ALLOC as u64);
+        limits
+    };
+    let mut probe = ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    probe.limits(limits());
+    let (width, height) = probe.into_dimensions().ok()?;
+    let rgba_bytes = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if width == 0 || height == 0 || rgba_bytes > MEDIA_RESIZE_MAX_ALLOC {
+        return None;
+    }
+    let mut reader = ImageReader::with_format(std::io::Cursor::new(&bytes), format);
+    reader.limits(limits());
+    let decoded = reader.decode().ok()?;
+
+    let limit = MEDIA_LIMIT as usize;
+    let long_edge = decoded.width().max(decoded.height());
+    let mut edges = Vec::with_capacity(5);
+    let first = long_edge.min(2048);
+    edges.push(first);
+    for edge in [1568u32, 1280, 1024, 768] {
+        if edge < *edges.last().unwrap() {
+            edges.push(edge);
+        }
+    }
+
+    fn scale(img: &DynamicImage, max_edge: u32) -> std::borrow::Cow<'_, DynamicImage> {
+        if img.width().max(img.height()) > max_edge {
+            std::borrow::Cow::Owned(img.resize(max_edge, max_edge, FilterType::CatmullRom))
+        } else {
+            std::borrow::Cow::Borrowed(img)
+        }
+    }
+
+    // Preserve lossless PNG for UI screenshots and transparency when a single
+    // downscale to <=2048px already fits under the inline budget.
+    if format != ImageFormat::Jpeg {
+        let candidate = scale(&decoded, first);
+        let mut png = Vec::new();
+        let encoder =
+            PngEncoder::new_with_quality(&mut png, CompressionType::Fast, PngFilter::Adaptive);
+        let encoded = if candidate.color().has_alpha() {
+            let rgba = candidate.to_rgba8();
+            encoder.write_image(
+                rgba.as_raw(),
+                rgba.width(),
+                rgba.height(),
+                image::ExtendedColorType::Rgba8,
+            )
+        } else {
+            let rgb = candidate.to_rgb8();
+            encoder.write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+        };
+        if encoded.is_ok() && png.len() <= limit {
+            return Some(png);
+        }
+    }
+
+    // Fall back to JPEG across the dimension ladder, compositing any alpha onto
+    // white so transparent PNGs stay readable instead of getting black halos.
+    let encode_jpeg = |img: &DynamicImage, quality: u8| -> Option<Vec<u8>> {
+        let rgb = flatten_to_rgb8(img);
+        let mut jpeg = Vec::new();
+        JpegEncoder::new_with_quality(&mut jpeg, quality)
+            .write_image(
+                rgb.as_raw(),
+                rgb.width(),
+                rgb.height(),
+                image::ExtendedColorType::Rgb8,
+            )
+            .ok()?;
+        (jpeg.len() <= limit).then_some(jpeg)
+    };
+
+    for &edge in &edges {
+        let candidate = scale(&decoded, edge);
+        if let Some(jpeg) = encode_jpeg(&candidate, 85) {
+            return Some(jpeg);
+        }
+    }
+    let smallest = scale(&decoded, *edges.last().unwrap());
+    for quality in [75u8, 60] {
+        if let Some(jpeg) = encode_jpeg(&smallest, quality) {
+            return Some(jpeg);
+        }
+    }
+    None
+}
+
+fn flatten_to_rgb8(image: &image::DynamicImage) -> image::RgbImage {
+    if !image.color().has_alpha() {
+        return image.to_rgb8();
+    }
+    let rgba = image.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let mut rgb = image::RgbImage::new(width, height);
+    for (src, dst) in rgba.pixels().zip(rgb.pixels_mut()) {
+        let [r, g, b, a] = src.0;
+        if a == 255 {
+            dst.0 = [r, g, b];
+        } else {
+            let alpha = u16::from(a);
+            let inv = 255 - alpha;
+            dst.0 = [
+                ((u16::from(r) * alpha + 255 * inv + 127) / 255) as u8,
+                ((u16::from(g) * alpha + 255 * inv + 127) / 255) as u8,
+                ((u16::from(b) * alpha + 255 * inv + 127) / 255) as u8,
+            ];
+        }
+    }
+    rgb
 }
 
 /// Writes one memory entry, encrypted to the agent's owner; a null body
@@ -2478,7 +2645,9 @@ mod tests {
         let agents = host.agents().unwrap();
         let (envs, stores) = crate::agent_env::tests::envs();
         let rows = vec![crate::agent_env::tests::set("FOO", "bar")];
-        envs.set(&home.pubkey, rows, || Ok(true)).await.unwrap();
+        envs.set(&home.pubkey, rows, || Ok(Some("buzz.goose".into())))
+            .await
+            .unwrap();
         let saved = || {
             stores.lock().unwrap()[&home.pubkey]
                 .text
@@ -2837,10 +3006,11 @@ mod tests {
     /// Serves `body` as `mime` once, and returns the response to a GET of `path`.
     async fn media_response(
         mime: &'static str,
-        body: &'static [u8],
+        body: impl Into<Vec<u8>>,
         path: &str,
     ) -> (String, reqwest::Response) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let body = body.into();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -2852,7 +3022,7 @@ mod tests {
                 body.len()
             );
             socket.write_all(head.as_bytes()).await.unwrap();
-            socket.write_all(body).await.unwrap();
+            socket.write_all(&body).await.unwrap();
         });
         let response = reqwest::get(format!("{origin}{path}")).await.unwrap();
         (origin, response)
@@ -2880,6 +3050,7 @@ mod tests {
                 mime: "video/mp4".into(),
                 size: video.len() as u64,
                 data: None,
+                preview: None,
             }
         );
         assert_eq!(std::fs::read(&file).unwrap(), video);
@@ -2902,6 +3073,67 @@ mod tests {
             Some(base64::engine::general_purpose::STANDARD.encode(image))
         );
         assert!(saved.path.ends_with(&format!("{sha}.png")));
+
+        // An image above MEDIA_LIMIT is saved verbatim on disk and resized
+        // into a preview that fits MEDIA_LIMIT; `data` never holds the resized copy.
+        let mut big_png = Vec::new();
+        {
+            use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+            use image::ImageEncoder as _;
+            let (w, h) = (2200u32, 700u32);
+            let mut pixels = vec![0u8; (w * h * 3) as usize];
+            let mut state = 0x1234_5678_9abc_def0u64;
+            for byte in &mut pixels {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                *byte = (state >> 56) as u8;
+            }
+            PngEncoder::new_with_quality(&mut big_png, CompressionType::Fast, FilterType::NoFilter)
+                .write_image(&pixels, w, h, image::ExtendedColorType::Rgb8)
+                .unwrap();
+        }
+        assert!(big_png.len() as u64 > MEDIA_LIMIT);
+        let big_sha = hex::encode(Sha256::digest(&big_png));
+        let big_path = format!("/media/{big_sha}.png");
+        let (origin, response) = media_response("image/png", big_png.clone(), &big_path).await;
+        let saved = save_media(
+            &agent_at(origin.clone(), &key),
+            &format!("{origin}{big_path}"),
+            response,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.size, big_png.len() as u64);
+        assert_eq!(std::fs::read(&saved.path).unwrap(), big_png);
+        assert_eq!(saved.data, None);
+        let inline_b64 = saved
+            .preview
+            .expect("oversized PNG should return resized preview");
+        let inline_bytes = base64::engine::general_purpose::STANDARD
+            .decode(&inline_b64)
+            .unwrap();
+        assert!(inline_bytes.len() as u64 <= MEDIA_LIMIT);
+        let preview = image::load_from_memory(&inline_bytes).unwrap();
+        assert!(preview.width().max(preview.height()) <= 2048);
+
+        // An oversized undecodable image is still saved verbatim without failing.
+        let corrupt = vec![0x89u8; (MEDIA_LIMIT + 1024) as usize];
+        let corrupt_sha = hex::encode(Sha256::digest(&corrupt));
+        let corrupt_path = format!("/media/{corrupt_sha}.png");
+        let (origin, response) = media_response("image/png", corrupt.clone(), &corrupt_path).await;
+        let saved = save_media(
+            &agent_at(origin.clone(), &key),
+            &format!("{origin}{corrupt_path}"),
+            response,
+            dir.path(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.size, corrupt.len() as u64);
+        assert_eq!((saved.data, saved.preview), (None, None));
+        assert_eq!(std::fs::read(&saved.path).unwrap(), corrupt);
     }
 
     #[tokio::test]

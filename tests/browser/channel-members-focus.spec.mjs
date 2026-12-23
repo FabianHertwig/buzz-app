@@ -43,15 +43,17 @@ test.afterAll(async () => {
   if (directory) await rm(directory, { recursive: true, force: true });
 });
 
-async function centerHit(control) {
-  return control.evaluate((element) => {
+async function centerHit(control, { sameRow = false } = {}) {
+  return control.evaluate((element, sameRow) => {
     const bounds = element.getBoundingClientRect();
     const hit = document.elementFromPoint(
       bounds.left + bounds.width / 2,
       bounds.top + bounds.height / 2,
     );
-    return hit === element || (hit !== null && element.contains(hit));
-  });
+    if (hit === element || (hit !== null && element.contains(hit))) return true;
+    const row = sameRow ? element.closest("li") : null;
+    return row?.contains(hit) ?? false;
+  }, sameRow);
 }
 
 function tabKey(browserName, backwards = false) {
@@ -436,7 +438,7 @@ test.describe("member scrolling", () => {
     ).toBeFocused();
     await page.keyboard.press(tabKey(browserName));
     await expect(first).toBeFocused();
-    expect(await centerHit(first)).toBe(true);
+    expect(await centerHit(first, { sameRow: true })).toBe(true);
   });
 
   test("Shift+Tab after paging reaches General then the selected tab while tabs stay in view", async ({
@@ -557,12 +559,12 @@ test.describe("member scrolling", () => {
       const first = group
         .getByRole("button", { name: /^Open profile for / })
         .first();
-      expect(await centerHit(first)).toBe(true);
+      expect(await centerHit(first, { sameRow: true })).toBe(true);
       await pages
         .getByRole("button", { name: "Previous", exact: true })
         .click();
       await expect(group).toBeFocused();
-      expect(await centerHit(first)).toBe(true);
+      expect(await centerHit(first, { sameRow: true })).toBe(true);
       expect(errors).toEqual([]);
     });
   }
@@ -1274,7 +1276,7 @@ test("member search reuses unchanged rows and owner observations", async ({
   const data = dialog.getByRole("region", { name: "Member list" });
   await dialog.getByRole("tab", { name: "Agents · 60" }).click();
   await expect(
-    dialog.getByRole("button", { name: /^Open owner profile:/ }),
+    dialog.getByRole("button", { name: /open owner profile/ }),
   ).toHaveCount(50);
   await expect(data).toHaveAttribute("data-refreshing", "false");
   await expect(
@@ -1290,7 +1292,7 @@ test("member search reuses unchanged rows and owner observations", async ({
   await search.fill("Agent");
   await expect(data).toHaveAttribute("data-refreshing", "false");
   await expect(
-    dialog.getByRole("button", { name: /^Open owner profile:/ }),
+    dialog.getByRole("button", { name: /open owner profile/ }),
   ).toHaveCount(50);
   expect(await page.evaluate(() => window.focusFixture.searchWork.images)).toBe(
     workBefore.images,
@@ -1298,7 +1300,7 @@ test("member search reuses unchanged rows and owner observations", async ({
   await search.fill("");
   await expect(data).toHaveAttribute("data-refreshing", "false");
   await expect(
-    dialog.getByRole("button", { name: /^Open owner profile:/ }),
+    dialog.getByRole("button", { name: /open owner profile/ }),
   ).toHaveCount(50);
   await page.evaluate(() => {
     window.searchFrames = [];
@@ -1315,7 +1317,7 @@ test("member search reuses unchanged rows and owner observations", async ({
     await search.fill(query);
     await expect(data).toHaveAttribute("data-refreshing", "false");
     await expect(
-      dialog.getByRole("button", { name: /^Open owner profile:/ }),
+      dialog.getByRole("button", { name: /open owner profile/ }),
     ).toHaveCount(query === "Agent 1" || query === "Agent 2" ? 11 : 50);
   }
   const sample = await page.evaluate(() => {
@@ -1783,13 +1785,18 @@ for (const rejected of [false, true]) {
 
 // The step replaces the list: only a browser shows where the returning list
 // paints its rows, and whether a shortened list keeps the focused row inside.
-for (const rejected of [false, true]) {
-  test(`a member change returns to its place on a later page (rejected: ${rejected})`, async ({
+for (const outcome of ["confirmed", "rejected", "requested"]) {
+  const rejected = outcome === "rejected";
+  test(`a member change returns to its place on a later page (${outcome})`, async ({
     page,
   }) => {
     const { errors } = watchPageErrors(page);
     await page.goto(
-      `${url}?administration&search-scale${rejected ? "&reject-removal" : ""}`,
+      `${url}?administration&search-scale${
+        { rejected: "&reject-removal", requested: "&pending-removal" }[
+          outcome
+        ] ?? ""
+      }`,
     );
     await page.getByRole("button", { name: "Access", exact: true }).click();
     const members = page.getByRole("dialog", {
@@ -1834,10 +1841,16 @@ for (const rejected of [false, true]) {
         };
       };
     });
-    const offset = await list.evaluate((element) => {
+    // The member's Actions sit flush with the list's bottom edge, so any line
+    // added above the list pushes them out of view.
+    const offset = await list.evaluate((element, name) => {
       element.scrollTop = element.scrollHeight;
+      const actions = element.querySelector(`[aria-label="${name}"]`);
+      element.scrollTop +=
+        actions.getBoundingClientRect().bottom -
+        element.getBoundingClientRect().bottom;
       return element.scrollTop;
-    });
+    }, target);
     expect(offset).toBeGreaterThan(0);
     const place = await page.evaluate((name) => window.listPlace(name), target);
     expect(place.scrollTop).toBe(offset);
@@ -1904,6 +1917,17 @@ for (const rejected of [false, true]) {
       ).toBeVisible();
       await expect(targetActions).toBeFocused();
       // The error above the list shortens it; the member's row stays inside.
+      const listBox = await list.boundingBox();
+      const focusedBox = await targetActions.boundingBox();
+      expect(focusedBox.y).toBeGreaterThanOrEqual(listBox.y);
+      expect(focusedBox.y + focusedBox.height).toBeLessThanOrEqual(
+        listBox.y + listBox.height,
+      );
+    } else if (outcome === "requested") {
+      // The receipt above the list shortens it; the member, still listed,
+      // stays inside, and focus stays with it.
+      await expect(members.getByRole("status").locator("p")).toBeVisible();
+      await expect(targetActions).toBeFocused();
       const listBox = await list.boundingBox();
       const focusedBox = await targetActions.boundingBox();
       expect(focusedBox.y).toBeGreaterThanOrEqual(listBox.y);

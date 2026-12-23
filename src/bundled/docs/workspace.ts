@@ -441,7 +441,15 @@ export function createDocsWorkspace(session: RelaySession) {
         "This storage already contains another doc. Use a new doc ID.",
       );
     const template = docTemplate(address, input);
-    if (agent) await session.memberAdditions.add(channel, agent.key);
+    // NIP-MA: a stored request adds nobody yet, so the agent cannot publish as
+    // a member. Say so rather than fail on its write.
+    if (
+      agent &&
+      (await session.memberAdditions.add(channel, agent.key)) === "requested"
+    )
+      throw new Error(
+        "The agent's addition to this doc's channel was requested; the channel's membership manager decides. Try again once it is a member.",
+      );
     const active = signal(caller);
     active.throwIfAborted();
     let deliveryStarted = !!agent;

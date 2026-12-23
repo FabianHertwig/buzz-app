@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { stubAvatarBrowserApis } from "../agents/avatar-testing";
+stubAvatarBrowserApis();
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createRef, useLayoutEffect, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -44,7 +46,7 @@ vi.mock("../relay/message-content", async (importOriginal) => {
 composerDOMFixture();
 afterEach(cleanup);
 
-function mount(initial?: MentionDraft) {
+function mount(initial?: MentionDraft, muted?: readonly string[]) {
   const ref = createRef<ComposerInputElement>();
   let draft = initial ?? mentionDraft("");
   let commits = 0;
@@ -107,6 +109,7 @@ function mount(initial?: MentionDraft) {
         channelId="channel"
         extensions={undefined}
         emoji={emoji}
+        muted={muted}
         onDraftChange={(next) => {
           draft = next;
           setValue(next);
@@ -395,7 +398,7 @@ it.each(["bold", "italic"])(
   },
 );
 
-it("shows a mentioned profile's safe avatar in its composer chip and keeps the sigil otherwise", () => {
+it("shows a mentioned profile's safe avatar in its composer chip and shows the initial otherwise", () => {
   const people = placeholderPeople(2);
   const h = mount(longMentionDraft(people));
   const [first, second] = people;
@@ -417,3 +420,42 @@ it("shows a mentioned profile's safe avatar in its composer chip and keeps the s
   expect(bo?.querySelector("img")).toBeNull();
   expect(bo).toHaveTextContent("@Bo");
 });
+
+it.each([
+  { muted: 0, chip: false },
+  { muted: 1, chip: false },
+  { muted: 2, chip: true },
+])(
+  "a team with $muted of 2 members who won't be notified says so in its chip or its peek",
+  async ({ muted, chip }) => {
+    HTMLElement.prototype.showPopover ??= () => {};
+    const members = placeholderPeople(2);
+    const h = mount(
+      mentionDraft({
+        text: "@Crew hi",
+        recipients: members.map(({ pubkey, name }) => ({
+          pubkey,
+          name,
+          team: "Crew",
+          start: 0,
+          end: 5,
+        })),
+      }),
+      members.slice(0, muted).map(({ pubkey }) => pubkey),
+    );
+    const team = h.input.querySelector<HTMLElement>('[data-kind="group"]');
+    if (!team) throw new Error("No team chip");
+    expect(team.hasAttribute("data-muted")).toBe(chip);
+    const user = userEvent.setup();
+    // The peek waits for the pointer to move after the chip appears.
+    await user.pointer({ target: document.body, coords: { x: muted, y: 1 } });
+    await user.pointer({ target: team, coords: { x: muted, y: 2 } });
+    const preview = await screen.findByRole("dialog", { hidden: true });
+    expect(
+      within(preview).queryAllByRole("button", {
+        name: /, not notified$/,
+        hidden: true,
+      }),
+    ).toHaveLength(muted);
+  },
+);

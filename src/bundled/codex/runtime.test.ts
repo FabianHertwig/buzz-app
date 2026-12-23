@@ -456,8 +456,8 @@ function fixture(
     options = value;
     return process;
   });
-  const emit = (value: Wire) =>
-    options?.onStdout?.(`${JSON.stringify(value)}\n`);
+  const raw = (data: string) => options?.onStdout?.(data);
+  const emit = (value: Wire) => raw(`${JSON.stringify(value)}\n`);
   const emitBatch = (values: Wire[]) =>
     options?.onStdout?.(
       values.map((value) => `${JSON.stringify(value)}\n`).join(""),
@@ -883,6 +883,7 @@ function fixture(
     subagents,
     shells,
     activeSubagents,
+    raw,
     emit,
     emitBatch,
     publish,
@@ -1535,9 +1536,91 @@ it("warms the server before a mention, which then reuses it", async () => {
   f.runtime.warm();
   f.runtime.warm();
   expect(servers(f)).toHaveLength(1);
+  // Started ahead of need, so it stops no other process for room.
+  expect(servers(f)[0]?.[1]?.makeRoom).toBeUndefined();
   await f.runtime.run(f.delivery("@Codex first"));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
   expect(servers(f)).toHaveLength(1);
+});
+/** Refuses the warm-up's app-server start at the process limit once
+ * `refuse` resolves. `retried` gives the next start's options; with `hold`,
+ * that start never finishes, as one still waiting for room. */
+const refuseWarmUp = (f: ReturnType<typeof fixture>, hold = false) => {
+  const spawn = f.spawn.getMockImplementation();
+  const refuse = deferred<void>();
+  let retry: ((options?: HostProcessOptions) => void) | undefined;
+  const retried = new Promise<HostProcessOptions | undefined>((done) => {
+    retry = done;
+  });
+  let starts = 0;
+  f.spawn.mockImplementation(async (id, options) => {
+    if (id !== "app-server") return spawn?.(id, options) as never;
+    if (starts++ === 0) {
+      await refuse.promise;
+      throw "Too many processes are running";
+    }
+    retry?.(options);
+    if (hold) return new Promise<never>(() => {});
+    return spawn?.(id, options) as never;
+  });
+  // Lets a delivered mention reach the warm-up's server before the host
+  // answers its start.
+  const joined = () => new Promise((done) => setTimeout(done, 0));
+  return { refuse, retried, joined };
+};
+it("lets a mention that joined a warm-up refused at the process limit make room", async () => {
+  const f = fixture();
+  const warmUp = refuseWarmUp(f);
+  try {
+    f.runtime.warm();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await warmUp.joined();
+    warmUp.refuse.resolve();
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    // The warm-up asked for no room; the mention's retry does.
+    const [warm, retry] = servers(f).map(([, options]) => options?.makeRoom);
+    expect(warm).toBeUndefined();
+    expect(retry?.signal.aborted).toBe(false);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("doesn't make room for a warm-up whose agents all stopped before the host refused it", async () => {
+  const f = fixture();
+  const warmUp = refuseWarmUp(f);
+  try {
+    f.runtime.warm();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await warmUp.joined();
+    f.runtime.sync([]);
+    warmUp.refuse.resolve();
+    await new Promise((done) => setTimeout(done, 0));
+    expect(servers(f)).toHaveLength(1);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("stops waiting for room once the last agent stops after a mention joined the warm-up", async () => {
+  const f = fixture();
+  const warmUp = refuseWarmUp(f, true);
+  try {
+    f.runtime.warm();
+    await f.runtime.run(f.delivery("@Codex first"));
+    await warmUp.joined();
+    warmUp.refuse.resolve();
+    const retry = await warmUp.retried;
+    expect(retry?.makeRoom?.signal.aborted).toBe(false);
+    f.runtime.sync([]);
+    expect(retry?.makeRoom?.signal.aborted).toBe(true);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+it("lets the server a mention starts make room", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("@Codex first"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  expect(servers(f)[0]?.[1]?.makeRoom?.signal.aborted).toBe(false);
 });
 it("stops a removed agent's turn without ending the server the others share", async () => {
   const f = fixture();
@@ -3016,6 +3099,85 @@ it.each([
   );
 });
 
+it.each([
+  [
+    "its stream dropped",
+    { responseStreamDisconnected: { httpStatusCode: null } },
+    true,
+  ],
+  [
+    "the provider answered 503",
+    { httpConnectionFailed: { httpStatusCode: 503 } },
+    false,
+  ],
+])("says whether the connection was lost when %s", async (_, info, lost) => {
+  const f = fixture();
+  const workingUntil = vi.fn();
+  await f.runtime.run({ ...f.delivery("first"), workingUntil });
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  failTurn(f, "stream disconnected", info);
+  const result = await workingUntil.mock.calls[0]?.[0];
+  expect(result).toMatchObject({ ok: false });
+  expect("connectionLost" in result).toBe(lost);
+});
+
+it("keeps a remote Codex session open across a provider update until its turn ends", async () => {
+  const lifetime = new AbortController();
+  let f!: ReturnType<typeof fixture>;
+  // As the host does on a provider update, the draining execution closes
+  // once the work handed to its `workingUntil` has ended.
+  let working = 0;
+  let draining = false;
+  const closeIfIdle = () => {
+    if (draining && !working && !lifetime.signal.aborted) void target.dispose();
+  };
+  const target: AgentExecution = {
+    workspace: "/guest/project",
+    signal: lifetime.signal,
+    spawn: vi.fn(async (_program, options) => {
+      options?.onStdout?.(
+        `${JSON.stringify({ buzzCodexHook: "ready", url: "http://127.0.0.1:1234" })}\n`,
+      );
+      return f.spawn("app-server", options);
+    }),
+    resolveDirectory: vi.fn(async (path) => path),
+    readFile: vi.fn(async () => new Uint8Array()),
+    workingUntil: (done) => {
+      if (lifetime.signal.aborted) return;
+      working++;
+      const settled = () => {
+        working--;
+        closeIfIdle();
+      };
+      Promise.resolve(done).then(settled, settled);
+    },
+    dispose: vi.fn(async () => lifetime.abort(new Error("unloaded"))),
+  };
+  f = fixture(
+    [],
+    undefined,
+    false,
+    {},
+    undefined,
+    undefined,
+    async () => target,
+  );
+  try {
+    await f.runtime.run(f.delivery("first"));
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    draining = true;
+    closeIfIdle();
+    // The reply settles the delivery's work, but Codex's turn goes on.
+    await f.tool("send", { audience: "everyone", text: "answer", final: true });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(target.dispose).not.toHaveBeenCalled();
+    failFirstTurn(f, "stopped");
+    await vi.waitFor(() => expect(target.dispose).toHaveBeenCalledOnce());
+  } finally {
+    await target.dispose();
+  }
+});
+
 it("starts a remote Codex thread fresh after the provider's invalid request, without asking for a new session", async () => {
   const lifetime = new AbortController();
   let f!: ReturnType<typeof fixture>;
@@ -3030,6 +3192,7 @@ it("starts a remote Codex thread fresh after the provider's invalid request, wit
     }),
     resolveDirectory: vi.fn(async (path) => path),
     readFile: vi.fn(async () => new Uint8Array()),
+    workingUntil: () => {},
     dispose: vi.fn(async () => lifetime.abort(new Error("unloaded"))),
   };
   f = fixture(
@@ -3251,8 +3414,8 @@ it("keeps a protected server whose connection failed tracked until its process e
     await closing.promise;
     await end?.();
   });
-  // An oversized frame fails the connection without the process exiting.
-  f.worker.emit({ method: "x", params: "x".repeat(4 * 1024 * 1024) });
+  // Malformed output fails the connection without the process exiting.
+  f.worker.raw("invalid json\n");
   await vi.waitFor(() => expect(f.worker.process.end).toHaveBeenCalledOnce());
   let retired = false;
   const retiring = f.runtime.retire(pubkey).then(() => {
@@ -3275,7 +3438,7 @@ it("repeats a failed close of a failed protected connection on retirement", asyn
   await f.runtime.preview(f.agent);
   f.worker.process.end.mockRejectedValueOnce(new Error("stuck"));
   f.worker.process.kill.mockRejectedValueOnce(new Error("stuck"));
-  f.worker.emit({ method: "x", params: "x".repeat(4 * 1024 * 1024) });
+  f.worker.raw("invalid json\n");
   await vi.waitFor(() => expect(f.worker.process.kill).toHaveBeenCalledOnce());
   await f.runtime.retire(pubkey);
   expect(f.worker.process.end).toHaveBeenCalledTimes(2);
@@ -9653,6 +9816,7 @@ it("rejects an execution open that completes after the agent retires", async () 
     spawn: f.spawn,
     resolveDirectory: async (path) => path,
     readFile: async () => new Uint8Array(),
+    workingUntil: () => {},
     dispose: vi.fn(async () => {
       lifetime.abort();
       cleaning.resolve();
@@ -9695,6 +9859,7 @@ it("runs bound Codex tools in the guest workspace, resumes, and stops on provide
       }),
       resolveDirectory: vi.fn(async (path) => path),
       readFile: vi.fn(async () => new TextEncoder().encode("GUEST FILE")),
+      workingUntil: () => {},
       dispose: vi.fn(async () => {
         lifetime.abort(new Error("Provider unloaded"));
       }),
@@ -9815,6 +9980,7 @@ function guestTarget(guest: ReturnType<typeof fixture>): AgentExecution {
     },
     readFile: async () => new Uint8Array(),
     resolveDirectory: async (path) => path,
+    workingUntil: () => {},
     dispose: async () => {
       lifetime.abort();
     },
@@ -14400,7 +14566,7 @@ it("retains a deferred remote community handoff until admission finishes", async
   });
   const order: string[] = [];
   const remote = {
-    target: { signal: new AbortController().signal },
+    target: { signal: new AbortController().signal, workingUntil: () => {} },
     run: vi.fn(async () => {
       order.push("addressed");
     }),
@@ -15362,6 +15528,7 @@ describe("gateway turns", () => {
       }),
       resolveDirectory: vi.fn(async (path) => path),
       readFile: vi.fn(async () => new TextEncoder().encode("")),
+      workingUntil: () => {},
       dispose: vi.fn(async () => lifetime.abort(new Error("unloaded"))),
     };
     const routing = routed(undefined, async () => target);

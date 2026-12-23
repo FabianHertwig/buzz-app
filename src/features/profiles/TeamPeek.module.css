@@ -1,0 +1,45 @@
+/* The card, its inset and its actions row are ProfilePeek's. */
+.card {
+  display: flex;
+  /* A long team scrolls inside the card; the name and actions stay put. */
+  max-height: min(24rem, calc(100dvh - var(--space-8)));
+}
+.content {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.name {
+  flex: none;
+  /* Start on the rows' own leading edge, where their faces sit. */
+  padding: var(--space-3) var(--space-control-inset) var(--space-1);
+  overflow-wrap: anywhere;
+}
+.members {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.members > li {
+  display: flex;
+  flex: none;
+  min-width: 0;
+}
+.unnotified {
+  display: flex;
+}
+/* With no actions below, the last row keeps the name's distance from the edge. */
+.members:last-child {
+  padding-bottom: var(--space-2);
+}
+/* One action has no neighbour to make room for, so its label always shows. */
+.actionText {
+  margin-inline-start: var(--space-2);
+  white-space: nowrap;
+}

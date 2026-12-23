@@ -87,12 +87,18 @@ type Props = {
   actionHeaderRef?: RefObject<HTMLElement | null> | undefined;
   messageId?: string;
   menuTriggerRef?: RefObject<HTMLButtonElement | null>;
-  onSendToChannel?: (() => void) | undefined;
+  onSendToChannel?: (() => unknown) | undefined;
+  /** The reply already shows in its channel. Read whenever the menu renders,
+   * so a copy sent since the row rendered hides Send to channel. */
+  inChannel?: (() => boolean) | undefined;
   onReply?: (() => void) | undefined;
   onForward?: (() => void) | undefined;
   replyDisabled?: boolean | undefined;
   link?: string | undefined;
   copyText(): string;
+  /** This app's clipboard HTML for Copy message, when its plain text alone
+   * would paste differently. */
+  copyHtml?: (() => string | undefined) | undefined;
   quickControls?: ReactNode;
   toolbarItems?: ReactNode;
   /** Menu items by group. `share` sits between the group's built-in reply
@@ -199,11 +205,13 @@ function MessageActionBarControls({
   children,
   withToolbar,
   onSendToChannel,
+  inChannel,
   onReply,
   onForward,
   replyDisabled,
   link,
   copyText,
+  copyHtml,
   quickControls,
   toolbarItems,
   menuItems,
@@ -436,13 +444,10 @@ function MessageActionBarControls({
               Forward message
             </MenuItem>
           )}
-          {onSendToChannel && (
+          {onSendToChannel && !inChannel?.() && (
             <MenuItem
               onClick={() => {
-                try {
-                  onSendToChannel();
-                  setNotice({ text: "Sending to channel", error: false });
-                } catch (error) {
+                const failed = (error: unknown) =>
                   setNotice({
                     text:
                       error instanceof Error
@@ -450,6 +455,11 @@ function MessageActionBarControls({
                         : "Couldn’t send to channel",
                     error: true,
                   });
+                try {
+                  void Promise.resolve(onSendToChannel()).catch(failed);
+                  setNotice({ text: "Sending to channel", error: false });
+                } catch (error) {
+                  failed(error);
                 }
               }}
             >
@@ -462,7 +472,7 @@ function MessageActionBarControls({
           {menuItems?.share}
           <MenuItem
             disabled={copying}
-            onClick={() => void copy(copyText, "Message")}
+            onClick={() => void copy(copyText, "Message", copyHtml?.())}
           >
             <MenuIcon>
               <CopyIcon />

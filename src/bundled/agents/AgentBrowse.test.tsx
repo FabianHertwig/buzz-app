@@ -21,6 +21,7 @@ import type {
   AgentsSnapshot,
   RegisteredAgentType,
 } from "../../features/agents/service";
+import { agentAvatars } from "../../features/agents/avatar-packs";
 import type { Profile } from "../../features/relay/contracts";
 import { useState } from "react";
 import {
@@ -151,6 +152,50 @@ it("browses shared agents and opens read-only details", async () => {
   // Unknown to the profile directory, the sharer shows as their short key.
   expect(screen.getByText("Shared by")).toBeVisible();
   expect(screen.getByText(/^npub…/)).toBeVisible();
+});
+
+it("plays a shared agent's animated picture when its card is pointed at, and when its details open", async () => {
+  const load = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  const pause = vi
+    .spyOn(HTMLMediaElement.prototype, "pause")
+    .mockImplementation(() => {});
+  try {
+    const animated = {
+      ...shared,
+      content: JSON.stringify({
+        ...JSON.parse(shared.content),
+        avatar_url: agentAvatars[0]?.url,
+      }),
+    };
+    render(
+      <AgentBrowse
+        relay={community(vi.fn().mockResolvedValue([animated]))}
+        {...importing()}
+      />,
+    );
+    const card = await screen.findByRole("button", { name: "Shared helper" });
+    expect(card.querySelector("video")).toBeNull();
+    fireEvent.pointerEnter(card);
+    expect(card.querySelectorAll("video")).toHaveLength(1);
+    fireEvent.pointerLeave(card);
+    expect(card.querySelector("video")).toBeNull();
+    fireEvent.click(card);
+    const details = await screen.findByRole("region", {
+      name: "Shared helper identity",
+    });
+    // The portrait and the backdrop behind it, which start together.
+    const [backdrop, portrait, ...rest] = details.querySelectorAll("video");
+    if (!backdrop || !portrait) throw new Error("Missing opening play");
+    expect(rest).toEqual([]);
+    fireEvent.playing(backdrop);
+    expect(backdrop).toHaveAttribute("data-phase", "loading");
+    fireEvent.playing(portrait);
+    expect(backdrop).toHaveAttribute("data-phase", "playing");
+    expect(portrait).toHaveAttribute("data-phase", "playing");
+  } finally {
+    load.mockRestore();
+    pause.mockRestore();
+  }
 });
 
 it("scrolls to an agent selected from elsewhere, not one chosen here", async () => {

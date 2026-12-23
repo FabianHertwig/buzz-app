@@ -4,13 +4,15 @@ import { Avatar as BaseAvatar } from "@base-ui/react/avatar";
 import {
   createContext,
   useContext,
-  useEffect,
-  useState,
   type ReactNode,
   type ComponentProps,
 } from "react";
 import { useReadyImage } from "../useReadyImage";
 import { oneOf, pluginProps, str } from "../plugin-props";
+import { StillFrame, useFallbackDue, useStillFrame } from "./StillFrame";
+
+import { badgeCutoutPath } from "./agent-thinking/badge-cutout-geometry";
+import { Tooltip } from "./Tooltip";
 
 /** The host may supply artwork for recognized sources; unknown images keep normal loading. */
 export const AvatarArtworkContext = createContext<
@@ -36,12 +38,7 @@ function AvatarArtwork({
   loading: "eager" | "lazy" | undefined;
 }) {
   const { status, failing, image } = useReadyImage(src, loading);
-  const [late, setLate] = useState(false);
-  useEffect(() => {
-    if (status !== "loading") return;
-    const timer = window.setTimeout(() => setLate(true), 150);
-    return () => window.clearTimeout(timer);
-  }, [status]);
+  const fallbackDue = useFallbackDue(status, failing);
   // data-avatar-fallback: see `.buzz-avatar:has(> [data-avatar-fallback])`.
   const initial = (
     <span aria-hidden="true" data-avatar-fallback="">
@@ -57,7 +54,7 @@ function AvatarArtwork({
         alt=""
         referrerPolicy="no-referrer"
       />
-      {status === "loading" && (failing || late) ? initial : null}
+      {fallbackDue && initial}
     </>
   );
 }
@@ -67,18 +64,23 @@ export function Avatar({
   alt,
   fallback,
   fallbackContent,
+  decorativeInitial = false,
   fallbackSurface = "subtle",
   artworkSurface = "subtle",
   size = "default",
   shape = "circle",
   statusBadge,
+  statusTooltip,
   statusBadgeSize = "default",
   loading,
+  animation,
 }: {
   src?: string | null | undefined;
   alt: string;
   fallback: string;
   fallbackContent?: ReactNode;
+  /** Keep the decorative letter out of selectable chip text. */
+  decorativeInitial?: boolean;
   /** Neutral monograms, a stable categorical fill for a channel's identity,
    * or a quiet accent fill for an identity drawn as an icon. */
   fallbackSurface?:
@@ -94,15 +96,23 @@ export function Avatar({
   size?: AvatarSize;
   shape?: "circle" | "squircle";
   statusBadge?: "online" | "away" | "offline" | undefined;
-  /** `small` keeps presence quiet where another mark, such as an unread count, leads. */
-  statusBadgeSize?: "default" | "small";
+  /** Optional hint anchored to the presence dot. */
+  statusTooltip?: string;
+  /** Smaller presence badge and matching joins for large hover portraits. */
+  statusBadgeSize?: "default" | "compact" | "small";
   /** Immediate visible editors may bypass lazy scheduling, never image readiness. */
   loading?: "eager" | "lazy";
+  /** One decoded play of an animated picture, shown in place of `src`, which
+   * stays mounted and returns if it fails; `ending` crossfades back to `src`. */
+  animation?: { src: string; ending: boolean } | undefined;
 }) {
   const renderArtwork = useContext(AvatarArtworkContext);
   const artwork = src ? renderArtwork?.(src) : undefined;
+  const stillFrame = useStillFrame(src);
   const initial = Array.from(fallback.trim())[0]?.toUpperCase() || "?";
-  const content = fallbackContent ?? initial;
+  const content =
+    fallbackContent ??
+    (decorativeInitial ? <span data-avatar-initial={initial} /> : initial);
   return (
     <span
       className="buzz-avatar-status"
@@ -116,6 +126,13 @@ export function Avatar({
       }
     >
       <BaseAvatar.Root
+        style={
+          statusBadge && statusBadgeSize === "compact"
+            ? {
+                maskImage: `url("data:image/svg+xml,${encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 88 88"><path fill="white" d="${badgeCutoutPath(74.8, 74.8, 16, 16, 4.8, shape === "circle" ? 1 : 0, 1, shape)}"/></svg>`)}")`,
+              }
+            : undefined
+        }
         data-buzz-ui=""
         className="buzz-avatar"
         data-size={size}
@@ -129,7 +146,18 @@ export function Avatar({
         aria-hidden={!alt || undefined}
       >
         {artwork ??
-          (src ? (
+          (src && stillFrame ? (
+            <StillFrame
+              key={src}
+              src={src}
+              loading={loading}
+              fallback={
+                <span aria-hidden="true" data-avatar-fallback="">
+                  {content}
+                </span>
+              }
+            />
+          ) : src ? (
             <AvatarArtwork
               key={src}
               src={src}
@@ -142,10 +170,28 @@ export function Avatar({
               {content}
             </span>
           ))}
+        {animation && (
+          <img
+            key={animation.src}
+            src={animation.src}
+            data-avatar-animation=""
+            data-ending={animation.ending || undefined}
+            alt=""
+          />
+        )}
       </BaseAvatar.Root>
-      {statusBadge && (
-        <span className="buzz-avatar-status-dot" aria-hidden="true" />
-      )}
+      {statusBadge &&
+        (statusTooltip ? (
+          <Tooltip content={statusTooltip}>
+            <span
+              className="buzz-avatar-status-dot"
+              data-status-tooltip=""
+              aria-hidden="true"
+            />
+          </Tooltip>
+        ) : (
+          <span className="buzz-avatar-status-dot" aria-hidden="true" />
+        ))}
     </span>
   );
 }

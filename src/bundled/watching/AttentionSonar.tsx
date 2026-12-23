@@ -9,6 +9,11 @@ import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { RobotIcon } from "../../shared/design-system/icons";
 import { agentAvatars } from "../../features/agents/avatar-packs";
 import { PackedAgentAvatar } from "../../features/agents/PackedAgentAvatar";
+import {
+  useAvatarAnimation,
+  useAvatarPreview,
+} from "../../features/profiles/use-avatar-preview";
+import { usePlayOnOpen } from "../../features/profiles/use-pointed-play";
 import "./sonar.css";
 
 export const sonarDefaults = {
@@ -61,11 +66,14 @@ const messages = [
 
 export function AttentionSonar({
   picture,
+  community,
   name,
   size = "small",
   hints = false,
 }: {
   picture?: string | undefined;
+  /** The agent's community, whose media access serves an uploaded picture. */
+  community?: string | undefined;
   name: string;
   size?: "small" | "large";
   hints?: boolean;
@@ -118,6 +126,20 @@ export function AttentionSonar({
         (item) => item.url === picture || item.preview === picture,
       )
     : undefined;
+  const poster = useAvatarPreview(
+    avatar ? "" : (picture ?? ""),
+    community,
+    "small",
+  );
+  // Plays once when it first shows, not under a covering pane, and again when
+  // pointed at.
+  const [portrait, play, point] = usePlayOnOpen<HTMLSpanElement>(picture);
+  const animation = useAvatarAnimation(
+    avatar ? undefined : picture,
+    community,
+    undefined,
+    play,
+  );
   return (
     <div
       className="attention-sonar"
@@ -171,13 +193,15 @@ export function AttentionSonar({
         ),
       )}
       <div className="attention-sonar-agent">
-        <span className="attention-sonar-portrait">
+        <span ref={portrait} {...point} className="attention-sonar-portrait">
           {avatar ? (
-            <PackedAgentAvatar avatar={avatar} />
+            <PackedAgentAvatar avatar={avatar} play={play} />
           ) : (
             <Avatar
-              src={picture}
+              src={poster}
+              animation={animation}
               alt=""
+              artworkSurface="transparent"
               fallback={name}
               fallbackContent={
                 <RobotIcon

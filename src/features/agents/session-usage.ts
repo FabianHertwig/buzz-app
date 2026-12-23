@@ -1,7 +1,8 @@
 import { relayOrigin } from "../communities/destination";
 import { createCacheDatabase } from "../relay/cache-idb";
 import { relayPartition } from "../relay/partition";
-import type { Agent, SessionUsage } from "./service";
+import type { AgentKey } from "./membership";
+import type { Agent, SessionUsage, UsageObservation } from "./service";
 
 /** `session` with its revision: a digest of all it reports, so two reads that
  * saw the same usage get the same one. */
@@ -17,6 +18,67 @@ export async function withRevision(
   ).join("");
   return { ...session, revision };
 }
+
+type UsageListener = (agent: AgentKey, request: UsageObservation) => void;
+const usageListeners = new Set<UsageListener>();
+/** Tells of a model request as an agent's running harness reports it, before
+ * its type's `usage` can read it. That read is the record: this is only what
+ * to show until then, so a harness may report less here, never more. */
+export function reportUsage(agent: AgentKey, request: UsageObservation) {
+  for (const listener of usageListeners) listener(agent, request);
+}
+export function onUsageReport(listener: UsageListener) {
+  usageListeners.add(listener);
+  return () => {
+    usageListeners.delete(listener);
+  };
+}
+
+type Kept<T> = Readonly<{ inputs: readonly unknown[]; value: Promise<T> }>;
+/** A store of what `make` gave for an object, by slot, while its inputs are
+ * the same objects: a read that finds a session unchanged hands it on as it
+ * is, rather than taking a revision of all its usage again. */
+export function revisions<T>() {
+  const kept = new WeakMap<object, Map<string, Kept<T>>>();
+  return (
+    owner: object,
+    slot: string,
+    inputs: readonly unknown[],
+    make: () => Promise<T>,
+  ): Promise<T> => {
+    const slots = kept.get(owner) ?? new Map<string, Kept<T>>();
+    kept.set(owner, slots);
+    const found = slots.get(slot);
+    if (
+      found?.inputs.length === inputs.length &&
+      found.inputs.every((input, index) => input === inputs[index])
+    )
+      return found.value;
+    const value = make();
+    const entry = { inputs, value };
+    slots.set(slot, entry);
+    // A failed one is made again next time.
+    value.catch(() => {
+      if (slots.get(slot) === entry) slots.delete(slot);
+    });
+    return value;
+  };
+}
+
+const withField = revisions<SessionUsage>();
+/** `session` with `field` set to `value` and its revision taken again. */
+const revisedWith = (
+  session: SessionUsage,
+  field: "wake" | "launcherSessionId",
+  value: string,
+) =>
+  withField(session, field, [value], () => {
+    const { revision: _revision, ...usage } = session;
+    return withRevision({
+      ...usage,
+      ...(field === "wake" ? { wake: value } : { launcherSessionId: value }),
+    });
+  });
 
 /** Runs each `work` once one of `places` is free. */
 export function limited(places: number) {
@@ -49,9 +111,7 @@ export function withWakes(
   return Promise.all(
     sessions.map((session) => {
       const wake = wakes.get(session.id);
-      if (!wake) return session;
-      const { revision: _revision, ...usage } = session;
-      return withRevision({ ...usage, wake });
+      return wake ? revisedWith(session, "wake", wake) : session;
     }),
   );
 }
@@ -67,9 +127,9 @@ export function withLauncherSessionIds(
   return Promise.all(
     sessions.map((session) => {
       const launcherSessionId = ids.get(session.id);
-      if (!launcherSessionId) return session;
-      const { revision: _revision, ...usage } = session;
-      return withRevision({ ...usage, launcherSessionId });
+      return launcherSessionId
+        ? revisedWith(session, "launcherSessionId", launcherSessionId)
+        : session;
     }),
   );
 }

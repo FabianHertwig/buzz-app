@@ -161,12 +161,19 @@ export function detailsSettings(
   id: string,
   viewer: string,
   relayAuthor: string,
+  rosterAuthor = relayAuthor,
 ) {
   const metadata = lifecycleRecord(events, 39000, id, relayAuthor);
   if (!metadata)
     throw new Error("Current channel details could not be verified.");
   // Reuse exact roster/admin validation, not cached roster roles or local key custody.
-  const authority = lifecycleSettings(events, id, viewer, relayAuthor);
+  const authority = lifecycleSettings(
+    events,
+    id,
+    viewer,
+    relayAuthor,
+    rosterAuthor,
+  );
   const admins = lifecycleRecord(events, 39001, id, relayAuthor);
   const role = admins?.tags.find(
     ([key, value]) => key === "p" && value === viewer,
@@ -256,6 +263,19 @@ function detailsLabels(tags: readonly (readonly string[])[]): string[] {
 export function channelTtl(event: RelayEvent): number | undefined {
   try {
     return parseDetailsTtl(exactLifecycleTag(event, "ttl"));
+  } catch {
+    return undefined;
+  }
+}
+
+/** When the relay last set the channel to archive, in Unix seconds: on
+ * creation, a lifetime change or unarchive. Later activity moves the relay's
+ * deadline without republishing it, so this is a floor, not the deadline. */
+export function channelTtlDeadline(event: RelayEvent): number | undefined {
+  try {
+    const value = exactLifecycleTag(event, "ttl_deadline");
+    const ms = value === undefined ? Number.NaN : Date.parse(value);
+    return Number.isFinite(ms) ? Math.floor(ms / 1000) : undefined;
   } catch {
     return undefined;
   }

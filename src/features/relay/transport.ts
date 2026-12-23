@@ -328,6 +328,8 @@ export interface ReadTransport {
     signal: AbortSignal,
     priority: "foreground" | "background",
   ): Promise<RelayEvent[]>;
+  /** Identical media lookups have identical results for this connection's lifetime. */
+  readonly stableMedia?: true;
   /** Display URL for a media URL, or undefined when this transport cannot
    * fetch it. A size asks a relay image for a variant. A channel scopes the
    * native cache, and null bypasses it. */
@@ -749,6 +751,9 @@ export async function connectBrokerTransport(
     readState?: boolean;
     readStateCommunity?: string;
     activityApi?: boolean;
+    activityCarryState?: boolean;
+    activityFollowSync?: boolean;
+    activityReadStateSignal?: boolean;
     liveLag?: unknown;
     scheduledSends?: unknown;
   };
@@ -1218,6 +1223,15 @@ export async function connectBrokerTransport(
     ...(session.activityApi === true
       ? {
           activityApi: {
+            ...(session.activityCarryState === true
+              ? { carryState: true }
+              : {}),
+            ...(session.activityFollowSync === true
+              ? { followSync: true }
+              : {}),
+            ...(session.activityReadStateSignal === true
+              ? { readStateSignal: true }
+              : {}),
             request: async (path: string, body: unknown, signal: AbortSignal) =>
               fetch(brokerActivityPath(endpoint, path), {
                 method: body === undefined ? "GET" : "POST",
@@ -1701,6 +1715,7 @@ export async function connectBrokerTransport(
           signal,
         );
       }),
+    stableMedia: true,
     media: (url, size, channel) =>
       mediaUrl(
         url,
@@ -1735,13 +1750,13 @@ export async function connectBrokerTransport(
 
 const signedAdmissions = createHostAdmission();
 
-/** The broker's single-segment routes for `/buzz/v1`: the list read keeps
- * its query; the write has none. */
+/** The broker's single-segment routes for `/buzz/v1`: the reads keep their
+ * query; the write has none. */
 function brokerActivityPath(endpoint: string, path: string) {
   if (path === "/me/read-state") return `${endpoint}/read-state-intents`;
-  const query = path.startsWith("/me/activity?") ? path.slice(12) : undefined;
-  if (query === undefined) throw new Error("Invalid relay read state path");
-  return `${endpoint}/activity${query}`;
+  const read = /^\/me\/(activity|follows)\?/.exec(path)?.[1];
+  if (!read) throw new Error("Invalid relay read state path");
+  return `${endpoint}/${read}${path.slice(`/me/${read}`.length)}`;
 }
 /** A native signed request shares the principal's signing bound and cooldowns. */
 export function admitSignedRequest(

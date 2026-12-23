@@ -4,7 +4,7 @@
 // plugins are not sandboxed.
 import { gitScope } from "./git-scope";
 import { installOnly } from "./managed";
-import { samePluginRelease } from "./same-release";
+import { grantsMoreProcessAgentEnv, samePluginRelease } from "./same-release";
 import type {
   Catalog,
   ManagedPlugins,
@@ -271,7 +271,11 @@ export function createPluginRequests({
     if (recorded && "root" in recorded) {
       if (input.reference || input.commit || input.pin !== undefined)
         throw new Error(GIT_ONLY);
-      if (samePluginRelease(await gitImports().checkFolder(id), plugin))
+      const checked = await gitImports().checkFolder(id);
+      if (
+        samePluginRelease(checked, plugin) &&
+        !("manifest" in checked && grantsMoreProcessAgentEnv(checked, plugin))
+      )
         throw new Error(`${id} is already at its folder's version`);
       return {
         pluginId: id,
@@ -300,7 +304,8 @@ export function createPluginRequests({
     if (
       reference === recorded.reference &&
       pin === !!recorded.commit &&
-      samePluginRelease(candidate, plugin)
+      samePluginRelease(candidate, plugin) &&
+      !grantsMoreProcessAgentEnv(candidate, plugin)
     )
       throw new Error(`${id} is already at ${where}'s version`);
     return {

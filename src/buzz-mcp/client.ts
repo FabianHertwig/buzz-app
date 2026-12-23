@@ -67,12 +67,14 @@ export type Upload = Readonly<{
   duration?: number;
 }>;
 /** A community media blob saved to a local file; `data` (base64) is the
- * image itself when the agent can be shown it. */
+ * image itself when the agent can be shown it, and `preview` a resized copy
+ * when it is too large. */
 export type Media = Readonly<{
   path: string;
   type: string;
   size: number;
   data?: string;
+  preview?: string;
 }>;
 /** One of the owner's channel templates, as a channel made from it starts:
  * its Canvas and the owner's agents it adds. */
@@ -116,6 +118,9 @@ export interface BuzzClient {
   /** Cancellation for this call, or its owning turn or connection when the
    * host only supplies a lifetime signal. Keep it across waits. */
   readonly signal?: AbortSignal;
+  /** When present, normal completion aborts `signal` with a plain Error whose
+   * message is this value. Other reasons cancel. Ended clients remain unusable. */
+  readonly normalCompletionReason?: string;
   protect?(action: ProtectionAction): Promise<void>;
   /** Waits while the agent's community reloads in place; a call built from a
    * client builder is built again after it. */

@@ -1,6 +1,7 @@
 import { useChannelIdentityNames } from "../identity-names/react";
 import {
   createContext,
+  Fragment,
   isValidElement,
   memo,
   useContext,
@@ -11,7 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import type { RelaySession } from "../relay/session";
-import type { ComposerSession } from "./composer-session";
+import { fullSession, type ComposerSession } from "./composer-session";
 import { MessageLink } from "../conversation/MessageLink";
 import { LinkMessageIdContext } from "../conversation/LinkLabelContext";
 import { remarkLinkForms } from "./link-forms";
@@ -26,8 +27,10 @@ import {
   channelLinkLabel,
   emptyReferenceDirectory,
   ProfileMention,
+  TeamMentionChip,
 } from "./ReferenceText";
 import { profileKey } from "../profiles/target";
+import { TeamPeek } from "../profiles/TeamPeek";
 import Markdown, { type Components, type ExtraProps } from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import { remarkSpoilers } from "./remark-spoilers";
@@ -73,6 +76,7 @@ import {
 import styles from "./Messages.module.css";
 import {
   checkedHandle,
+  namedWithoutNotifying,
   profileMentionNames,
   renderedProfileMentionParts,
 } from "./profile-mentions";
@@ -84,6 +88,7 @@ import {
   recentResults,
   type PreparedMarkdown,
 } from "./markdown-preparation";
+import { collapseTeams, copiedTeam, type TeamPart } from "./team-chips";
 import type { MediaSize } from "../relay/transport";
 
 type MarkdownNode = {
@@ -102,11 +107,7 @@ type MarkdownNode = {
   };
 };
 
-type InlinePart = {
-  text: string;
-  target?: string | undefined;
-  literal?: boolean;
-};
+type InlinePart = TeamPart & { literal?: boolean };
 export type ProtectedContent = {
   content: string;
   prefix: string;
@@ -125,7 +126,8 @@ export function protectInlineContent(
     | "mentionReferences"
     | "mentionLabels"
     | "emoji"
-  >,
+  > &
+    Partial<Pick<ChannelMessage, "teamMentions">>,
   profiles: ReadonlyMap<string, Profile> | undefined,
   prepared: Extract<ReturnType<typeof preparedMarkdown>, { kind: "markdown" }>,
   agents: typeof emptyReferenceDirectory.agents,
@@ -173,21 +175,25 @@ export function protectInlineContent(
     // clients could read.
     // U+FFFC is a Unicode symbol, not Markdown syntax. Keep it inside the
     // nonce-protected token so restoration removes only generated characters.
-    const start = part.target
+    const chip = part.target || part.team;
+    const start = chip
       ? `${placeholder.mention}${nonce}${placeholder.separator}`
       : prefix;
     const end =
-      part.target && /[\p{P}\p{S}]$/u.test(part.text)
+      chip && /[\p{P}\p{S}]$/u.test(part.text)
         ? placeholder.mention
         : placeholder.end;
     return `${start}${parts.length - 1}${end}`;
   };
   let offset = 0;
-  const content = renderedProfileMentionParts(row, profiles, agents, prepared)
+  const content = collapseTeams(
+    renderedProfileMentionParts(row, profiles, agents, prepared),
+    row,
+  )
     .map((segment) => {
       const start = offset;
       offset += segment.text.length;
-      if (segment.target) return token(segment);
+      if (segment.target || segment.team) return token(segment);
       let partOffset = start;
       return messageParts(segment.text)
         .map((part) => {
@@ -291,6 +297,7 @@ function inlineProtectionKey(
   return JSON.stringify([
     row.edited === true,
     row.mentionLabels,
+    row.teamMentions,
     row.attachmentSeams,
     mentions,
     agentNames,
@@ -481,7 +488,7 @@ function remarkInlineContent(protectedContent: ProtectedContent) {
         )) {
           plain += child.value.slice(end, match.index);
           const part = protectedContent.parts[Number(match[1])];
-          if (part?.target || part?.literal) {
+          if (part?.target || part?.team || part?.literal) {
             if (plain) parts.push({ text: plain });
             parts.push(part);
             plain = "";
@@ -500,6 +507,18 @@ function remarkInlineContent(protectedContent: ProtectedContent) {
               "data-inline-text": part.text,
               ...(part.literal ? { "data-literal-text": "true" } : {}),
               ...(part.target ? { "data-profile-target": part.target } : {}),
+              ...(part.team
+                ? {
+                    "data-team-mention": part.team.name,
+                    "data-buzz-team": copiedTeam(
+                      part.team.members.map((pubkey) => ({
+                        pubkey,
+                        name: part.names?.[pubkey] ?? "",
+                      })),
+                      part.team.name,
+                    ),
+                  }
+                : {}),
             },
           },
         }));
@@ -518,6 +537,7 @@ const MESSAGE_CODE_CLASSES = {
   frame: styles.codeBlock,
   actions: styles.codeActions,
 };
+const emptyMentions: readonly string[] = Object.freeze([]);
 const MessageComponentsContext = createContext<MessageComponents | null>(null);
 function useMessageComponents() {
   const components = useContext(MessageComponentsContext);
@@ -556,6 +576,7 @@ export function MessageMarkdown({
   participantProfiles,
   largeEmoji = false,
   interactive = true,
+  previewLink,
   edited = false,
 }: {
   row: ChannelMessage;
@@ -570,12 +591,15 @@ export function MessageMarkdown({
   participantProfiles?: ReadonlyMap<string, Profile> | undefined;
   largeEmoji?: boolean | undefined;
   interactive?: boolean;
+  /** In a plugin preview only this host anchor can be interactive. */
+  previewLink?: ((url: string, label: ReactNode) => ReactNode) | undefined;
   /** Mark the body as replaced by an edit, after its last line. */
   edited?: boolean | undefined;
 }) {
   const resolveName = useChannelIdentityNames(session, row.channelId);
   const prepared = useMemo(() => preparedMarkdown(row.content), [row.content]);
-  if (prepared.kind === "plain")
+  if (prepared.kind === "plain") {
+    if (previewLink) return <div className={styles.plainText}>Message</div>;
     return (
       <div key={prepared.content} className={styles.plainText}>
         {renderPlainFallback(
@@ -586,6 +610,7 @@ export function MessageMarkdown({
         {edited && <EditedMarker />}
       </div>
     );
+  }
   return (
     <LinkMessageIdContext value={interactive ? row.id : undefined}>
       <PreparedMessageMarkdown
@@ -603,6 +628,7 @@ export function MessageMarkdown({
         resolveName={resolveName}
         largeEmoji={largeEmoji}
         interactive={interactive}
+        previewLink={previewLink}
         edited={edited}
       />
     </LinkMessageIdContext>
@@ -629,6 +655,7 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
   resolveName,
   largeEmoji = false,
   interactive = true,
+  previewLink,
   edited = false,
 }: Parameters<typeof MessageMarkdown>[0] & {
   prepared: Extract<PreparedMarkdown, { kind: "markdown" }>;
@@ -689,6 +716,10 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
         source?: { url: string; occurrence: number } | undefined;
       },
     ) => {
+      const directoryLabel = () =>
+        channelLinkLabel(url, directory.channels, resolvedCommunityOrigin);
+      if (previewLink)
+        return previewLink(url, children ?? label ?? directoryLabel() ?? url);
       const channel = channelForLink(
         url,
         directory.channels,
@@ -698,11 +729,7 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
         <MessageLink
           url={url}
           label={label}
-          directoryLabel={channelLinkLabel(
-            url,
-            directory.channels,
-            resolvedCommunityOrigin,
-          )}
+          directoryLabel={directoryLabel()}
           registry={extensions?.links}
           panels={extensions?.linkPanels}
           onOpenLink={onOpenLink}
@@ -740,12 +767,12 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
           offset += part.text.length;
           return part.url ? (
             <span key={key}>{renderLink(part.url, part.label)}</span>
-          ) : (
+          ) : part.text.includes("#") ? (
             <ReferenceText
               channelId={row.channelId}
               key={key}
               text={part.text}
-              mentions={[]}
+              mentions={emptyMentions}
               directory={directory}
               renderText={renderInline}
               onOpenLink={onOpenLink}
@@ -753,7 +780,10 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
               session={session}
               scope={scope}
               interactive={interactive}
+              previewLink={previewLink}
             />
+          ) : (
+            <Fragment key={key}>{renderInline(part.text)}</Fragment>
           );
         });
     };
@@ -768,17 +798,7 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
         <ProfileMention
           text={text}
           target={target}
-          reference={
-            // A forwarded copy's names are all display labels: not this case.
-            // Nor is a thread reply's channel copy, which keeps every name as
-            // a reference so it notifies nobody twice.
-            signed &&
-            !row.mentionLabels &&
-            !row.sentFromThread &&
-            !!key &&
-            !row.mentions.includes(key) &&
-            !!row.mentionReferences?.includes(key)
-          }
+          reference={namedWithoutNotifying(row, key)}
           profiles={profiles}
           agents={directory.agents}
           viewer={session?.viewer}
@@ -786,6 +806,7 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
           onOpen={clickable ? onOpenLink : undefined}
           signed={signed}
           handles={frozenHandles}
+          hideAvatar={!!previewLink}
           media={media}
         />
       );
@@ -825,6 +846,8 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
             href,
           );
         }
+        // Folding a linked thumbnail can leave an empty link in the prose.
+        if (previewLink && !labelText(children, true).trim()) return null;
         const plain = labelText(children) === href;
         return href ? (
           renderLink(
@@ -854,18 +877,63 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
         if ((props as Record<string, unknown>)["data-spoiler"] === "true")
           return (
             <MessageSpoiler key={row.content} interactive={interactive}>
-              {children}
+              {previewLink ? "[Spoiler]" : children}
             </MessageSpoiler>
           );
         const {
           "data-inline-text": text,
           "data-profile-target": target,
+          "data-team-mention": teamName,
+          "data-buzz-team": copied,
           "data-literal-text": literalText,
         } = props as typeof props & {
           "data-inline-text"?: unknown;
           "data-profile-target"?: unknown;
+          "data-team-mention"?: unknown;
+          "data-buzz-team"?: unknown;
           "data-literal-text"?: unknown;
         };
+        const team =
+          typeof teamName === "string"
+            ? row.teamMentions?.find((item) => item.name === teamName)
+            : undefined;
+        if (team && typeof copied === "string") {
+          const unnotified = team.members.filter((key) =>
+            namedWithoutNotifying(row, key),
+          );
+          const reference = unnotified.length === team.members.length;
+          return interactive && !previewLink ? (
+            <TeamPeek
+              key={`${scope}:${session?.viewer}`}
+              trigger={
+                <TeamMentionChip
+                  name={team.name}
+                  copied={copied}
+                  unnotified={unnotified}
+                  reference={reference}
+                />
+              }
+              name={team.name}
+              members={team.members}
+              unnotified={unnotified}
+              session={session && fullSession(session)}
+              channelId={row.channelId}
+              resolveName={(pubkey, fallback) => {
+                const name = profiles?.get(pubkey)?.name ?? fallback;
+                return resolveName?.(pubkey, name) ?? name;
+              }}
+              onOpen={onOpenLink}
+            />
+          ) : (
+            <TeamMentionChip
+              name={team.name}
+              copied={copied}
+              unnotified={unnotified}
+              reference={reference}
+              interactive={false}
+            />
+          );
+        }
         const profile = renderProfile(text, target, true);
         if (profile) return profile;
         return typeof text === "string" ? (
@@ -905,6 +973,7 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
     verbatim,
     largeEmoji,
     interactive,
+    previewLink,
     edited,
   ]);
 
@@ -919,7 +988,8 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
         : [],
     [body, prepared.content, prepared.spoilerDelimiters],
   );
-  if (body === null)
+  if (body === null) {
+    if (previewLink) return <div className={styles.plainText}>Message</div>;
     return (
       <div key={prepared.content} className={styles.plainText}>
         {renderPlainFallback(
@@ -930,6 +1000,7 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
         {edited && <EditedMarker />}
       </div>
     );
+  }
   const markdown = (
     <MessageComponentsContext value={components}>
       {body}

@@ -1100,6 +1100,10 @@ test("a new channel visit shows the conversation unless it keeps the current sel
   expect(h.result.current.mainSelected).toBe("thread:alpha:root");
   act(() => h.result.current.enterVisit("two:channel"));
   expect(h.result.current.mainSelected).toBeUndefined();
+  // The first visit left the panes unchanged. It still has a selection
+  // to restore after navigating away and back.
+  act(() => h.result.current.enterVisit("one:channel"));
+  expect(h.result.current.mainSelected).toBe("thread:alpha:root");
 });
 
 test("Back restores an empty side pane as hidden while retaining the later thread", () => {

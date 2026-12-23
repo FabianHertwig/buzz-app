@@ -5,6 +5,10 @@ import {
   otherVerifiedName,
   verifiedLabel,
 } from "../../features/profiles/name-preference";
+import {
+  agentOwnerLabel,
+  knownOwnerName,
+} from "../../features/profiles/owner-label";
 import { knownAgentPubkeys } from "../../features/agents/known";
 import type { Agent } from "../../features/agents/service";
 import { communityHost } from "../../features/messages/community-host";
@@ -57,10 +61,10 @@ export function outsideMentionDetail(
 }
 
 /**
- * "Managed by" for an agent whose owner is attested (NIP-OA,
- * `profiles.owner`), once that owner has a real name. Never the viewer.
+ * `Your agent` or `<Owner>’s agent` for an agent whose owner is attested
+ * (NIP-OA, `profiles.owner`); another owner needs a real name first.
  */
-export function managedByDetail(
+export function agentOwnerDetail(
   owner: string | undefined,
   viewer: string | undefined,
   profiles: ReadonlyMap<
@@ -68,9 +72,11 @@ export function managedByDetail(
     { name?: string | undefined; nameIsFallback?: true | undefined }
   >,
 ) {
-  const profile = owner && owner !== viewer ? profiles.get(owner) : undefined;
-  const name = profile && !profile.nameIsFallback && profile.name?.trim();
-  return name ? `Managed by ${name}` : undefined;
+  if (!owner) return undefined;
+  const name = knownOwnerName(profiles.get(owner));
+  return owner === viewer || name
+    ? agentOwnerLabel(owner, viewer, name ?? "")
+    : undefined;
 }
 
 type DirectoryPerson = MentionRecipient & {
@@ -377,6 +383,7 @@ function buildCandidates(
       const shared = profile?.verified;
       const searched = verified.get(recipient.pubkey);
       const fullName = shared?.fullName ?? searched?.fullName;
+      const verifiedUsername = shared?.username ?? searched?.username;
       // Without a verified profile, kind:0's own names still find them: an
       // outside person's directory row, which already holds the newer of its
       // kind:0 and the shared one, else the shared profile's.
@@ -387,7 +394,7 @@ function buildCandidates(
         listed.get(recipient.pubkey);
       const username =
         shared || searched
-          ? (shared?.username ?? searched?.username)
+          ? verifiedUsername
           : row
             ? handles.get(recipient.pubkey)
             : profile?.username;
@@ -400,6 +407,8 @@ function buildCandidates(
         ...(execution ? { execution } : {}),
         /** The verified name the label is not, shown beside the row's detail. */
         ...(otherName ? { otherName } : {}),
+        /** A community-verified username: typed exactly, it leads (README section 4 rule 3). */
+        ...(verifiedUsername ? { username: verifiedUsername } : {}),
         member: memberKeys.has(recipient.pubkey),
         /**
          * In a saved chat's roster but not in its member list: listed and

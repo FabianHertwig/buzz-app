@@ -54,8 +54,7 @@ export type OutgoingEvent = Readonly<{
   /** Sent with a caller hold. Once restored, only a retry that passes a new
    * hold can publish it. */
   held?: true;
-  /** Sent with `sendWaiting`: its checks before publication wait for the
-   * relay, on every attempt. */
+  /** The send's checks before publication wait for the relay on each attempt. */
   waits?: true;
   /** Local turn authorization, saved with the send for retry. */
   missingFolderFallback?: MissingFolderFallback;
@@ -138,6 +137,12 @@ export interface Outbox {
     recovery?: OutboxRecovery,
     active?: () => boolean,
   ): Readonly<{ id: string; persisted: Promise<void> }>;
+  /** Local admission and per-attempt hold as in `sendHeldWithReceipt`.
+   * Within the event's validity window, the hold and publication checks
+   * follow `sendWaiting`: no delivery slot or publish deadline until ready,
+   * and dismissal can end the wait. A rejected hold fails the attempt.
+   * After reload, retry still requires a new hold. */
+  sendHeldWaitingWithReceipt?: NonNullable<Outbox["sendHeldWithReceipt"]>;
   /** `send`, but while the relay cannot answer the checks that precede
    * publication, such as the read that confirms the people a message
    * addresses are still members, the event stays `sending` and the checks
@@ -409,7 +414,7 @@ export function createOutbox(
     notifyListener?: (listener: () => void) => void;
     /** Read-only pre-dispatch work under the attempt deadline. The returned
      * synchronous check runs with no await between it and publisher entry.
-     * `waits` is true for a `sendWaiting` event, which repeats this work and
+     * `waits` is true for a waiting send, which repeats this work and
      * the check whenever either throws `PublishDeferred`. */
     preparePublish?: (
       event: RelayEvent,
@@ -494,7 +499,7 @@ export function createOutbox(
     controller?: AbortController;
     /** Waiting on `holdPublish`, or for a slot after it, without using one. */
     held?: true;
-    /** A `sendWaiting` attempt that has not reached the publisher. It has no
+    /** A waiting send that has not reached the publisher. It has no
      * deadline, and a dismissal ends it. */
     waiting?: true;
   };
@@ -1072,8 +1077,7 @@ export function createOutbox(
       if (closed || signal.aborted || !find(id)) return;
       const callerHold = sendHolds.get(id);
       if (callerHold) {
-        // Spends this attempt's deadline, and ends before `holdPublish` can
-        // hand a starting chat's message to local agents.
+        // Finish the caller's hold before a starting chat can hear the send.
         attempt.held = true;
         pumpDeliveries();
         await Promise.race([callerHold(id), aborted]);
@@ -1514,6 +1518,12 @@ export function createOutbox(
     recovery?: OutboxRecovery,
     active?: () => boolean,
   ) => enqueue(input, recovery, active, { hold });
+  const sendHeldWaitingWithReceipt: typeof sendHeldWithReceipt = (
+    input,
+    hold,
+    recovery,
+    active,
+  ) => enqueue(input, recovery, active, { hold, waits: true });
   const unsaved = () =>
     savesPending > 0 || ((saveFailed || !!storageError) && snapshot.length > 0);
   const outbox: Outbox = Object.freeze({
@@ -1758,6 +1768,7 @@ export function createOutbox(
     sendHeld: (...args: Parameters<typeof sendHeldWithReceipt>) =>
       sendHeldWithReceipt(...args).id,
     sendHeldWithReceipt,
+    sendHeldWaitingWithReceipt,
     sendWaiting: (
       input: OutboxInput,
       recovery?: OutboxRecovery,

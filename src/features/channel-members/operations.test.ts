@@ -116,7 +116,10 @@ it("keeps Retry separate from a concurrent explicit Add and clears its flag afte
 
 it("batches additions to a channel requested in the same turn and adds the rest singly", async () => {
   const add = vi.fn(async (_channel: string, _key: string) => {});
-  const addAtOnce = vi.fn(async () => new Set(["one", "two"]));
+  const addAtOnce = vi.fn(async () => ({
+    members: new Set(["one", "two"]),
+    stored: new Set<string>(),
+  }));
   const owner = createMemberAdditions(
     new AbortController().signal,
     add,
@@ -140,9 +143,41 @@ it("batches additions to a channel requested in the same turn and adds the rest 
   expect(owner.snapshot()).toEqual([]);
 });
 
+it("reports an addition requested only for the operation that found it so", async () => {
+  let refuse = true;
+  const add = vi.fn(async (_channel: string, _key: string) => {
+    if (refuse) throw new Error("Invitation denied");
+    return "requested" as const;
+  });
+  // NIP-MA: the relay stored the batch naming both, then refused the single.
+  const addAtOnce = vi.fn(async () => ({
+    members: new Set<string>(),
+    stored: new Set(["one", "two"]),
+  }));
+  const owner = createMemberAdditions(
+    new AbortController().signal,
+    add,
+    undefined,
+    addAtOnce,
+  );
+  await expect(
+    Promise.all(["one", "two"].map((key) => owner.add("channel", key))),
+  ).resolves.toEqual(["requested", "requested"]);
+  // A later refusal for the same person is a failure, not the old request.
+  await expect(owner.add("channel", "one")).rejects.toThrow("denied");
+  // A request later in its own right, then an add that finds them already in.
+  refuse = false;
+  await expect(owner.add("channel", "one")).resolves.toBe("requested");
+  add.mockImplementationOnce(async () => undefined as never);
+  await expect(owner.add("channel", "one")).resolves.toBeUndefined();
+});
+
 it("never batches a Retry, which may only finish its own receipt", async () => {
   const add = vi.fn(async () => {});
-  const addAtOnce = vi.fn(async () => new Set(["one", "two"]));
+  const addAtOnce = vi.fn(async () => ({
+    members: new Set(["one", "two"]),
+    stored: new Set<string>(),
+  }));
   const owner = createMemberAdditions(
     new AbortController().signal,
     add,
@@ -162,9 +197,11 @@ it("adds everyone singly when the batch fails", async () => {
     new AbortController().signal,
     add,
     undefined,
-    async () => {
-      throw new Error("Roster unavailable");
-    },
+    async () => ({
+      members: new Set<string>(),
+      stored: new Set<string>(),
+      error: new Error("Roster unavailable"),
+    }),
   );
   await Promise.all(["one", "two"].map((key) => owner.add("channel", key)));
   expect(add).toHaveBeenCalledTimes(2);

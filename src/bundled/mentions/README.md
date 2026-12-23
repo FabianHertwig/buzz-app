@@ -12,7 +12,7 @@ Find and mention people, agents, and teams while you write.
 
 # Mention rules
 
-`version 6` · `client contract` · `uses existing tags`
+`version 7` · `client contract` · `uses existing tags`
 
 ## Abstract
 
@@ -143,6 +143,36 @@ for a prefix of the query already answers it (section 6). An `@` inside a mentio
 that the user already selected, or that is pending (section 5), including one
 that has extended over the words typed after it, does not open a query.
 
+### Quiet mentions (desktop behavior)
+
+A query that starts with `.` (`@.name`) asks for a name that won't be notified.
+The query is the text after the dot, matched and ordered as in sections 3 and
+4. The chooser leaves out the viewer, teams, a one-to-one DM's other member,
+who gets every message there anyway, and the agents the Solo toolbar sends the
+message to. Each row says it won't be notified. A pick, or Space or closing
+punctuation after an exact, unique name (section 5), inserts a dashed chip.
+Space while names or the directory are still loading holds a pending chip as
+it does for `@name`, which settles into a quiet chip under the same rule and
+cap, or back to text. It settles on whom the chooser would offer: someone
+outside a DM or Solo chat, whatever team shares the name, but never the
+viewer, a one-to-one DM's other member or a toolbar agent. The caret at a chip's end opens no query.
+The message names that key as a reference (section 8), unless it also mentions
+the same key normally; a new conversation's first message and a forward's note
+do too. A draft names at most 32 people this way: a pick or paste past that,
+copied rich text or Markdown links alike, is refused whole. Sending still refuses a quiet name for a DM's other member or a
+toolbar agent, in case the draft predates them. Only a bundled provider may
+mark a pick quiet. A follow-up draft never carries quiet names.
+
+Copies write a quiet name as `@.Name`: Copy message's plain text and a
+selection's Markdown as `[@.Name](nostr:…)`, a selection's or the composer's
+plain text as `@.Name`. A pasted `[@.Name](…)` link names that key quietly,
+member or not; a pasted standalone `@.Name` resolves as a pasted `@Name` does,
+from the members alone, and stays text when that finds no one person or
+someone the chooser leaves out. Both count toward the 32-name limit, not the
+recipients'. Copy message also labels an edited message's explicit profile
+link `@.Name` when the message didn't notify that person. An edit keeps a pasted `[@.Name](…)` as the
+plain profile link `[@Name](…)`.
+
 ## 3. Matching (normative)
 
 Normalize the query and each name the same way. For each code point, apply
@@ -215,14 +245,18 @@ Remove choices that do not match. Sort the rest by the first rule that differs:
 1. Everyone in this community before the viewer's agents from their other
    communities.
 2. Members and the viewer's own agents here before other outside choices.
-3. **Leading** choices before the others. Only a choice whose label matches
-   the query (section 3, any tier) can lead, and only its aliases decide it,
-   never generated label parts such as an owner prefix or key qualifier. A
-   person leads when an alias equals the query. An agent that the viewer owns
+3. **Leading** choices before the others. Except by a community-verified
+   username (below), only a choice whose label matches the query (section 3,
+   any tier) can lead, and only its aliases decide it, never generated label
+   parts such as an owner prefix or key qualifier. A person leads when an alias equals the query. An agent that the viewer owns
    leads when an alias equals the query or is longer and continues it with a
    new word: the next code point after the query is not a letter, mark or
    digit, so `Sol 6` and `Sol-6` continue `sol` but `Solana` does not. Compare
-   with the section 3 normalization. Other agents never lead, and an empty
+   with the section 3 normalization. A person or an agent that the viewer
+   owns also leads, whether or not its label matches, when its
+   community-verified username equals the query: no one can claim a verified
+   username, so `kel` puts `Kim Ellis`, verified as `kel`, first. A
+   self-declared handle is only an alias. Other agents never lead, and an empty
    query leads no one. So `sol` puts the viewer's `Sol 6` above another
    person's agent named `Sol`, in the channel or not, but not above a person
    named `Sol`.
@@ -458,6 +492,18 @@ These rules keep a row from moving under the user's pointer or keyboard.
   last finished search. It MAY cache finished searches for the session. It MUST
   NOT cache failures or searches that find no one. A new opening of the chooser
   searches again for such a query.
+- Directory people whose community-verified names are being read for the first
+  time SHOULD wait for that read when the query can be a username, which can
+  rank them first (section 4). Until it ends the search is still running
+  (section 5), and Enter MUST NOT fall through to Send. A query with a space,
+  that ends in punctuation, or that is an exact public key (Terms) does not
+  wait. A read that fails ends only its own wait: the people show by their
+  profile names, and the next opening waits again.
+- Known limit: people kept from the last finished search show before the
+  people a longer query's own search adds, even one whose verified username
+  equals the query. After a pause at `ke`, which is too short to search
+  verified usernames, typing `l` lists the matches kept from `ke` above
+  `Kim Ellis`, verified as `kel`.
 - A finished search that reports no more pages holds every match for a longer
   query that starts with its query, because the relay matches names by prefix.
   A client MAY answer such a longer query from that page, filtered by section 3,
@@ -582,6 +628,18 @@ A kind 9 channel message (or its reply) carries:
 - one `["p", key]` tag per recipient; and
 - one `["mention", key]` tag per reference.
 
+A message that tags a saved team also carries one
+`["buzz:team", name, key, …]` tag per team, naming the team and each member the
+chip tagged. Its text names those members in that order, one space between, each
+written as a mention of that person alone would be: `@Juni @Carmen @Floop`. The
+tag is display only: the `p` and `mention` tags above still decide who is
+notified. A reader keeps only the keys the same message also names in a `p` or
+`mention` tag, and drops a team left with none. It MAY then show a run of
+mentions as one team chip when the run is exactly the kept members, each once and
+in any order, with only one space between, in a message that has not been edited.
+Any other run, and every reader that does not know the tag, shows the separate
+mentions.
+
 Each list MUST have unique, valid, lowercase keys, at most 32 per list. Every
 recipient MUST be a member when the message is written. A writer MUST reject the
 message instead of dropping or converting a bad key.
@@ -615,7 +673,7 @@ each choice supplies its own label.
 | `tags.read` | Section 8 reader. `expected` is `{mentions, references}`. |
 
 Choice defaults: `label` is `name`, `aliases` is `[name]`, and `agent`, `owned`,
-`attested` (owned only by a verified owner claim), `managed` and `offered` are false. `elsewhere` (the host of another community) is absent. `history` maps a key to recency (higher is newer).
+`attested` (owned only by a verified owner claim), `managed` and `offered` are false. `username` (a community-verified username, section 4 rule 3) is absent. `elsewhere` (the host of another community) is absent. `history` maps a key to recency (higher is newer).
 `presence` maps a key to `online` or `away`; a missing key is unknown.
 
 Section 6 and the decisions in section 7 are interaction rules. Test them with

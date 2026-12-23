@@ -1510,6 +1510,104 @@ it("rejects an addition cancelled during delivery readback", async () => {
   expect(test.outbox.retry).not.toHaveBeenCalled();
 });
 
+/** A viewer's channel whose members may be added, and the writes for it. */
+function additions(requested: (call: number) => boolean) {
+  const relay = keypair(),
+    viewer = keypair();
+  const id = "11111111-1111-4111-8111-111111111111";
+  const agents = ["a".repeat(64), "b".repeat(64)];
+  const events = [
+    event,
+    metadata(relay, id, "Work", 1_700_000_000, [["t", "stream"]]),
+    roster(relay, id, [viewer.pubkey]),
+  ];
+  const test = setup(
+    true,
+    {
+      status: "ready",
+      channels: [
+        {
+          id,
+          name: "Work",
+          channelType: "stream",
+          members: [viewer.pubkey],
+        },
+      ],
+    },
+    { selectable: () => agents, archived: () => false, viewer: viewer.pubkey },
+    relay.pubkey,
+  );
+  test.outbox.snapshot = () => [];
+  test.setItems([]);
+  test.reader.read.mockImplementation(async (filters) =>
+    filters.flatMap((filter) =>
+      events.filter((item) => matchesEvent(item, filter)),
+    ),
+  );
+  let calls = 0;
+  let active = true;
+  const writes = createChannelWrites(
+    test.outbox,
+    test.channels,
+    test.reader,
+    test.controller.signal,
+    undefined,
+    undefined,
+    { selectable: () => agents, archived: () => false, viewer: viewer.pubkey },
+    relay.pubkey,
+    test.reader,
+    true,
+    undefined,
+    false,
+    () => requested(++calls),
+  );
+  return {
+    ...test,
+    id,
+    agents,
+    writes,
+    suspend: () => {
+      active = false;
+    },
+    active: () => active,
+  };
+}
+
+it("returns an addition the relay stored as requested even when the local acknowledge fails", async () => {
+  const test = additions(() => true);
+  test.outbox.acknowledge = vi.fn(async () => {
+    throw new Error("Storage unavailable");
+  });
+  await expect(
+    test.writes.addAgents(test.id, [test.agents[0] ?? ""]),
+  ).resolves.toEqual([test.agents[0]]);
+});
+
+it("returns an addition the relay stored as requested when the view is suspended before the call can finish", async () => {
+  let suspended = () => {};
+  const test = additions(() => {
+    // The relay's answer lands, then the composer goes away.
+    suspended();
+    return true;
+  });
+  suspended = test.suspend;
+  await expect(
+    test.writes.addAgents(test.id, [test.agents[0] ?? ""], test.active),
+  ).resolves.toEqual([test.agents[0]]);
+});
+
+it("keeps a stored request on the error when a later agent's addition fails", async () => {
+  const test = additions((call) => call === 1);
+  vi.mocked(test.outbox.send)
+    .mockReturnValueOnce(event.id)
+    .mockImplementationOnce(() => {
+      throw new PublishRejected("restricted: no");
+    });
+  await expect(
+    test.writes.addAgents(test.id, test.agents),
+  ).rejects.toMatchObject({ requested: [test.agents[0]] });
+});
+
 it("creates a stream with NIP-CL labels after about and ttl, and rejects bad labels before sending", () => {
   const test = setup();
   const id = "11111111-1111-4111-8111-111111111111";

@@ -56,6 +56,17 @@ it("shows the listing for a managed release but leaves updates to policy", () =>
   expect(releases.incomplete).toBe(false);
 });
 
+it("keeps a unique installed listing for setup without choosing an update among sibling releases", () => {
+  const exact = { artifact: { id, ...old } };
+  const releases = installedPackages([plugin], undefined, [listing, exact]);
+  expect(releases.matched.get(id)).toEqual(exact);
+  expect(releases.incomplete).toBe(true);
+  expect(releases.current.size + releases.updates.size).toBe(0);
+  expect(
+    installedPackages([plugin], undefined, [exact, exact]).matched.size,
+  ).toBe(0);
+});
+
 it("reports ambiguous, missing and unrelated packages without offering a replacement", () => {
   for (const releases of [
     installedPackages([plugin], undefined, []),

@@ -18,13 +18,38 @@ function waitingNeedsYou(count: number): NeedsYou {
   return entry;
 }
 
-/** Observe only confirmed preferences; optimistic menu intents do not quiet unread. */
+/** The relay's confirmed mutes while they decide over sidebar preferences. */
+export function useRelayMutes({ relayActivity }: RelaySession) {
+  const get = useCallback(() => relayActivity?.muted(), [relayActivity]);
+  return useSyncExternalStore(
+    relayActivity?.subscribeMuted ?? noSubscribe,
+    get,
+    get,
+  );
+}
+
+/** Observe only confirmed mutes; optimistic menu intents do not quiet unread. */
 export function useConfirmedMute(session: RelaySession, channelId: string) {
+  const { relayActivity } = session;
+  const getRelay = useCallback(
+    () => relayActivity?.muted()?.includes(channelId),
+    [relayActivity, channelId],
+  );
+  const relay = useSyncExternalStore(
+    relayActivity?.subscribeMuted ?? noSubscribe,
+    getRelay,
+    getRelay,
+  );
   const get = useCallback(() => {
     const snapshot = session.sidebarPreferences.snapshot();
     return !snapshot.cached && !!snapshot.data?.muted.includes(channelId);
   }, [session, channelId]);
-  return useSyncExternalStore(session.sidebarPreferences.subscribe, get, get);
+  const preferred = useSyncExternalStore(
+    session.sidebarPreferences.subscribe,
+    get,
+    get,
+  );
+  return relay ?? preferred;
 }
 
 /**

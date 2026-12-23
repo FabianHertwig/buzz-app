@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import { soloDraft } from "../channel-navigation/routes";
+import { QUIET_LIMIT } from "../messages/quiet-mentions";
 import {
   MESSAGE_TOKENS_TAG,
   signedMessageTokenTags,
@@ -65,6 +66,7 @@ import { ChannelCompletion } from "../../bundled/channels/ChannelCompletion";
 import { channelQuery } from "../../bundled/channels/channel-query";
 import type { ComposerCompletion } from "../conversation/contracts";
 import type { Contribution } from "../../plugins/contributions";
+import { bundledContribution } from "../../plugins/provenance";
 import type { SoloRegionSource } from "../channel-navigation/solo-navigation-contract";
 import { MENTION_END_KEYS } from "../messages/mention-draft";
 import { unsavedEditsHeld } from "../messages/unsaved-edits";
@@ -193,6 +195,34 @@ const withPill = {
 } as unknown as ConversationExtensions;
 const sendingTo = (names: string) =>
   screen.getByRole("status", { name: `Sending to ${names}. Change agents` });
+/** The bundled mentions plugin's own completions, `@name` and `@.name`. */
+async function bundledMentionExtensions() {
+  const { apply } = await import("../../bundled/mentions");
+  const completions: Contribution<ComposerCompletion>[] = [];
+  apply({
+    conversation: {
+      registerCompletion: (completion: ComposerCompletion & { id: string }) => {
+        const entry = {
+          ...completion,
+          key: `buzz.mentions/${completion.id}`,
+          pluginId: "buzz.mentions",
+          revision: "1",
+        };
+        bundledContribution(entry);
+        completions.push(entry);
+      },
+      registerTool: () => {},
+    },
+  } as never);
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  return {
+    tools: none,
+    inline: none,
+    completions: { snapshot: () => completions, subscribe: () => () => {} },
+  };
+}
+
 function setup(available = true) {
   const rows = [
     { pubkey: "a".repeat(64), name: "Member agent" },
@@ -208,7 +238,7 @@ function setup(available = true) {
   const emoji = { status: "ready", entries: [] };
   const channelWrites = {
     available,
-    addAgents: vi.fn(async () => {}),
+    addAgents: vi.fn(async () => []),
     create: vi.fn<RelaySession["channelWrites"]["create"]>(() =>
       "c".repeat(64),
     ),
@@ -1528,12 +1558,35 @@ it("cannot send on an unsupported community", async () => {
   expect(test.channelWrites.create).not.toHaveBeenCalled();
 });
 
+it("doesn't offer the agent picked in the toolbar after @., since the send notifies it", async () => {
+  const test = setup(),
+    user = userEvent.setup();
+  const { completions } = await bundledMentionExtensions();
+  render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      extensions={{ ...withPill, completions }}
+      onStarted={vi.fn()}
+    />,
+  );
+  await waitFor(() => expect(sendingTo("Member agent")).toBeInTheDocument());
+  await user.type(screen.getByRole("textbox"), "ask @.");
+  expect(
+    await screen.findByRole("option", {
+      name: /^Outside agent.*won't be notified/,
+    }),
+  ).toBeVisible();
+  expect(screen.queryByRole("option", { name: /^Member agent/ })).toBeNull();
+});
+
 it.each([true, false])(
-  "a first message references a person outside the chat, as later ones do (complete inventory=%s)",
+  "a first message references a person outside the chat, or one named after @., as later ones do (complete inventory=%s)",
   async (complete) => {
     const test = setup(),
       onStarted = vi.fn(),
-      user = userEvent.setup();
+      user = userEvent.setup(),
+      extensions = await bundledMentionExtensions();
     Object.assign(test.session.agentChoices.snapshot(), { complete });
     const person = "e".repeat(64);
     writeView("test", "solo:new-draft", {
@@ -1544,7 +1597,12 @@ it.each([true, false])(
       ],
     });
     render(
-      <SoloDraft session={test.session} scope="test" onStarted={onStarted} />,
+      <SoloDraft
+        session={test.session}
+        scope="test"
+        onStarted={onStarted}
+        extensions={extensions}
+      />,
     );
     await user.click(screen.getByRole("textbox"));
     // Only a complete agent read can call the person a reference.
@@ -1556,6 +1614,12 @@ it.each([true, false])(
         "Pat isn't in this chat and won't be notified.",
       );
     else expect(notice).toBeNull();
+    // A name picked after @. is named, not notified, and not added: also a
+    // reference, never a recipient.
+    await user.keyboard("Cc @.Out");
+    await user.click(
+      await screen.findByRole("option", { name: /Outside.*won't be notified/ }),
+    );
     await user.keyboard("{Enter}");
     if (!complete) {
       // A partial agent read cannot tell that key from one of your agents.
@@ -1579,15 +1643,59 @@ it.each([true, false])(
     );
     expect(test.messages.send).toHaveBeenCalledWith(
       id,
-      "@Member agent ask @Pat",
+      "Cc @Outside agent @Member agent ask @Pat",
       ["a".repeat(64)],
       [],
       undefined,
-      [person],
+      [person, "b".repeat(64)],
       {},
     );
   },
 );
+
+it("refuses a first message naming more than 32 people without notifying them before it creates the chat", async () => {
+  const test = setup(),
+    onStarted = vi.fn(),
+    user = userEvent.setup();
+  Object.assign(test.session.agentChoices.snapshot(), { complete: true });
+  // An agent to send to, 32 quiet names, the most a draft holds, and a
+  // person outside the chat, whom the message names without notifying too.
+  let text = "@Member agent ask";
+  const span = (name: string) => {
+    const start = text.length + 1;
+    text += ` @${name}`;
+    return { start, end: text.length };
+  };
+  const quiet = Array.from({ length: 32 }, (_, index) => ({
+    pubkey: keypair().pubkey,
+    name: `Q${index}`,
+    quiet: true as const,
+    ...span(`Q${index}`),
+  }));
+  const pat = { pubkey: "e".repeat(64), name: "Pat", ...span("Pat") };
+  writeView("test", "solo:new-draft", {
+    text,
+    recipients: [
+      { pubkey: "a".repeat(64), name: "Member agent", start: 0, end: 13 },
+      pat,
+    ],
+    quiet,
+  });
+  render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      onStarted={onStarted}
+      extensions={await bundledMentionExtensions()}
+    />,
+  );
+  await user.click(screen.getByRole("textbox"));
+  await user.keyboard("{Enter}");
+  expect(await screen.findByRole("alert")).toHaveTextContent(QUIET_LIMIT);
+  expect(test.channelWrites.create).not.toHaveBeenCalled();
+  expect(test.channelWrites.start).not.toHaveBeenCalled();
+  expect(test.messages.send).not.toHaveBeenCalled();
+});
 
 it("opens the chat and sends its message before the relay confirms the create", async () => {
   const test = setup(),

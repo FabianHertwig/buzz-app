@@ -17,13 +17,24 @@ const sentence = (text: string) => text.replace(/\.?$/, ".");
 const named = (agents: readonly Agent[]) =>
   agents.map((agent) => agent.name).join(", ");
 
+/** Who is in the channel now, and who the membership authority must still decide. */
+export type Brought = {
+  added: readonly string[];
+  requested: readonly string[];
+};
+
 type Pending = {
   agents: readonly Agent[];
   signal: AbortSignal;
   current(): boolean;
-  finish(added: readonly string[] | null): void;
+  finish(result: Brought | null): void;
   /** What a retry must not repeat, and what the owner is told afterwards. */
-  progress: { joined: Set<string>; added: Set<string>; notes: string[] };
+  progress: {
+    joined: Set<string>;
+    added: Set<string>;
+    requested: Set<string>;
+    notes: string[];
+  };
   /** Everything is done but some details did not carry over; sending is next. */
   reviewed?: true;
   busy: boolean;
@@ -33,13 +44,20 @@ type Pending = {
 /**
  * One consent decision before a send brings the owner's agents from their other
  * communities into this one. Declining or closing sends nothing; the draft and
- * its mention stay. Resolves with the keys added to the channel, or null.
+ * its mention stay. Resolves with the keys added to the channel and the keys
+ * requested of its membership authority, or null.
  */
 export function useBringAgents(
   session: ComposerSession,
   agents: Agents | undefined,
   channelId: string,
   restoreFocus: () => void,
+  /** People whose addition the channel's membership authority has yet to
+   * decide, and keys a retry has since confirmed, which are no longer asked for. */
+  onRequested: (
+    people: readonly { pubkey: string; name: string }[],
+    confirmed?: readonly string[],
+  ) => void,
 ) {
   const [pending, setPending] = useState<Pending>();
   const working = useRef(false);
@@ -61,7 +79,7 @@ export function useBringAgents(
     if (!pending || !agents || working.current) return;
     working.current = true;
     const request = pending;
-    const { joined, added, notes } = request.progress;
+    const { joined, added, requested: asked, notes } = request.progress;
     const check = () => {
       request.signal.throwIfAborted();
       if (!request.current())
@@ -104,19 +122,34 @@ export function useBringAgents(
         for (const key of adding) added.add(key);
       } else {
         // Requested together, so they go to the relay together.
+        const requested: string[] = [];
+        const confirmed: string[] = [];
         const results = await Promise.allSettled(
           adding.map((key) =>
-            session.memberAdditions
-              .add(channelId, key)
-              .then(() => added.add(key)),
+            session.memberAdditions.add(channelId, key).then((outcome) => {
+              // A requested addition waits for the membership authority.
+              if (outcome === "requested") {
+                requested.push(key);
+                asked.add(key);
+              } else {
+                added.add(key);
+                // An earlier try's request that the authority has since
+                // applied is a member now, and notified as one.
+                if (asked.delete(key)) confirmed.push(key);
+              }
+            }),
           ),
         );
+        const named = request.agents
+          .filter((agent) => requested.includes(agent.pubkey))
+          .map((agent) => ({ pubkey: agent.pubkey, name: agent.name }));
+        if (named.length || confirmed.length) onRequested(named, confirmed);
         const failed = results.find((result) => result.status === "rejected");
         if (failed) throw failed.reason;
       }
       check();
       if (notes.length) setPending({ ...request, busy: false, reviewed: true });
-      else request.finish([...added]);
+      else request.finish({ added: [...added], requested: [...asked] });
     } catch (reason) {
       if (!request.signal.aborted)
         setPending({
@@ -142,11 +175,11 @@ export function useBringAgents(
       current: () => boolean,
     ) {
       signal.throwIfAborted();
-      return new Promise<readonly string[] | null>((resolve) => {
-        const finish = (added: readonly string[] | null) => {
+      return new Promise<Brought | null>((resolve) => {
+        const finish = (result: Brought | null) => {
           signal.removeEventListener("abort", abort);
           setPending(undefined);
-          resolve(added);
+          resolve(result);
         };
         const abort = () => finish(null);
         signal.addEventListener("abort", abort, { once: true });
@@ -155,7 +188,12 @@ export function useBringAgents(
           signal,
           current,
           finish,
-          progress: { joined: new Set(), added: new Set(), notes: [] },
+          progress: {
+            joined: new Set(),
+            added: new Set(),
+            requested: new Set(),
+            notes: [],
+          },
           busy: false,
         });
       });
@@ -201,7 +239,10 @@ export function useBringAgents(
               loading={!!pending?.busy}
               onClick={() =>
                 pending?.reviewed
-                  ? pending.finish([...pending.progress.added])
+                  ? pending.finish({
+                      added: [...pending.progress.added],
+                      requested: [...pending.progress.requested],
+                    })
                   : void bring()
               }
             >

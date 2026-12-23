@@ -84,6 +84,7 @@ import type {
 } from "../../features/agents/service";
 import type { EventData } from "../../features/relay/events";
 import { CREDENTIAL_ENV } from "../../features/host/service";
+import { startWithJoinedRoom } from "../../features/host/process-room";
 import { isRetryableRead } from "../../features/relay/read-retry";
 import { threadReference } from "../../features/relay/thread-reference";
 import type { ChannelLabel } from "../../features/channels/channel-icon";
@@ -156,7 +157,7 @@ import {
   type ToolReply,
 } from "./rpc";
 import { findConversation } from "./transcript";
-import { spawned } from "./usage";
+import { reportResponse, spawned } from "./usage";
 import {
   bindSession,
   inferenceBundle,
@@ -253,7 +254,11 @@ type Request = {
   superseded?: () => void;
   /** Takes a title for a new Solo chat; see `Delivery.named`. */
   named?: (title: string) => void;
-  failActivity(reason: string, code?: TurnFolderErrorCode): void;
+  failActivity(
+    reason: string,
+    code?: TurnFolderErrorCode,
+    connectionLost?: boolean,
+  ): void;
   /** Given again after a reload stopped its turn partway. */
   resumed?: true;
   /** Notes plugins left for this turn, taken when its input is first built:
@@ -480,6 +485,10 @@ type Server = {
   routed?: Set<AgentKey>;
   rpc: AppServer;
   opening: Promise<AppServer>;
+  /** Set once a mention needs it: at the host's process limit its start then
+   * asks other plugins to stop an idle process. A start made for anything
+   * else (warming up, a preview, a compaction) fails there as before. */
+  room?: boolean;
   /** Threads this process has loaded, and the agent, by key, each belongs to. */
   threads: Map<string, AgentKey>;
   /** Starts a turn of a thread. What it returns takes why the provider refused
@@ -643,6 +652,28 @@ export function shouldResetCodexThread(turnError: TurnError) {
     info === "other" &&
     (turnError.message ?? "").includes("invalid_request_error")
   );
+}
+/** Whether Codex failed the turn for its connection to the model: it never
+ * reached it, or the reply broke off. With an HTTP status it was answered, so
+ * the connection held. */
+function lostConnection(error: unknown) {
+  if (!(error instanceof TurnFailed)) return false;
+  const info = error.turnError.codexErrorInfo;
+  if (!info || typeof info !== "object") return false;
+  return [
+    "httpConnectionFailed",
+    "responseStreamConnectionFailed",
+    "responseStreamDisconnected",
+  ].some((code) => {
+    if (!(code in info)) return false;
+    const detail = (info as Record<string, unknown>)[code];
+    return (
+      !detail ||
+      typeof detail !== "object" ||
+      !("httpStatusCode" in detail) ||
+      detail.httpStatusCode === null
+    );
+  });
 }
 /** Puts back the notes a request took, for a turn that never took it in. */
 function restoreNotes(request: Request) {
@@ -915,6 +946,12 @@ export class CodexRuntime {
       throw new Error("Invalid saved execution session");
     return value;
   }
+  /** Keeps a remote runtime's session open across an update of its
+   * execution provider until `work` settles. */
+  private holding<T>(runtime: CodexRuntime, work: Promise<T>): Promise<T> {
+    runtime.target?.workingUntil(work);
+    return work;
+  }
   private async connection(
     agent: AgentKey,
     scope: string,
@@ -1156,7 +1193,7 @@ export class CodexRuntime {
         conversation,
         lifetime,
       );
-      return runtime.session(agent, place, action);
+      return this.holding(runtime, runtime.session(agent, place, action));
     }
     if (!reads) throw new Error("Connect to the agent's community first.");
     const key = this.controlKey(agent, place);
@@ -1726,7 +1763,8 @@ export class CodexRuntime {
     this.stopping.clear();
     this.close();
   }
-  /** Starts the shared server ahead of the first mention. */
+  /** Starts the shared server ahead of the first mention; at the host's
+   * process limit it stops nothing to make room, unless a mention joins it. */
   warm() {
     this.open();
   }
@@ -1854,7 +1892,13 @@ export class CodexRuntime {
     if (this.closingSharedServer === server)
       this.closingSharedServer = undefined;
   }
-  private open(agent?: Pick<AgentHandle, "key" | "pubkey" | "protection">) {
+  /** `mention`: the server is for a mention's turn, so an unprotected one's
+   * start makes room at the host's process limit, including a start it joins
+   * that is still waiting for the host. */
+  private open(
+    agent?: Pick<AgentHandle, "key" | "pubkey" | "protection">,
+    mention = false,
+  ) {
     if (agent?.protection) {
       const protection = agent.protection;
       this.assertRetired(agent.key, true);
@@ -1937,13 +1981,16 @@ export class CodexRuntime {
       return server;
     }
     const own = agent && this.ownServers.get(agent.key);
-    if (own) return own;
+    if (own) {
+      if (mention) own.room = true;
+      return own;
+    }
     if (agent && !this.server?.routed?.has(agent.key)) {
       const hasOwn = this.ownEnv.get(agent.key);
       this.ownEnv.delete(agent.key);
-      if (hasOwn) return this.openOwn(agent.key);
+      if (hasOwn) return this.openOwn(agent.key, mention);
     }
-    const shared = this.shared();
+    const shared = this.shared(mention);
     if (agent) shared.routed?.add(agent.key);
     return shared;
   }
@@ -2041,21 +2088,45 @@ export class CodexRuntime {
         ],
       });
   }
+  /** Starts `server`'s process, making room at the host's process limit once
+   * a mention needs it (`Server.room`), even one that joined while the host
+   * refused it, but not once the server has closed. */
+  private spawnServer(server: Server, spawn: Spawn): Spawn {
+    return async (id, options) => {
+      const closed = new AbortController();
+      const stop = server.rpc.onMessage(({ method }) => {
+        if (method === "connection/closed")
+          closed.abort(new Error("Codex connection closed"));
+      });
+      try {
+        return await startWithJoinedRoom(spawn, () =>
+          server.room ? { signal: closed.signal } : undefined,
+        )(id, options);
+      } finally {
+        stop();
+      }
+    };
+  }
   /** An agent's own unprotected server, closed and tracked like a protected
    * one: its exit, not a disconnect alone, lets the agent start again. */
-  private openOwn(agent: AgentKey) {
+  private openOwn(agent: AgentKey, mention: boolean) {
     this.assertRetired(agent, true);
     const rpc = new AppServer((call) => this.tool(call));
     watchMcpStartup(rpc);
-    const open = () => rpc.open(this.spawnOrdinary(agent), defaults.workspace);
-    // Like a shared replacement, it starts once a disconnected shared
-    // process, which may still run this agent's work, has exited.
-    const previous = this.closingSharedServer;
     const server: Server = {
       rpc,
       threads: new Map(),
-      opening: previous ? this.waitForSharedExit(previous).then(open) : open(),
+      opening: Promise.resolve(rpc),
+      room: mention,
     };
+    const spawn = this.spawnServer(server, this.spawnOrdinary(agent));
+    const open = () => rpc.open(spawn, defaults.workspace);
+    // Like a shared replacement, it starts once a disconnected shared
+    // process, which may still run this agent's work, has exited.
+    const previous = this.closingSharedServer;
+    server.opening = previous
+      ? this.waitForSharedExit(previous).then(open)
+      : open();
     rpc.onMessage((wire) => {
       if (wire.method !== "connection/closed") return;
       if (this.ownServers.get(agent) !== server) return;
@@ -2074,20 +2145,28 @@ export class CodexRuntime {
     });
     return server;
   }
-  private shared() {
+  private shared(mention = false) {
     this.sharedTakes++;
-    if (this.server) return this.server;
+    if (this.server) {
+      if (mention) this.server.room = true;
+      return this.server;
+    }
     const rpc = new AppServer((call, tokens) => this.tool(call, tokens));
     watchMcpStartup(rpc);
-    // Threads set their own cwd; the process just needs a directory that exists.
-    const open = () => rpc.open(this.spawnOrdinary(), defaults.workspace);
-    const previous = this.closingSharedServer;
     const server: Server = {
       rpc,
-      opening: previous ? this.waitForSharedExit(previous).then(open) : open(),
+      opening: Promise.resolve(rpc),
       threads: new Map(),
       routed: new Set(),
+      room: mention,
     };
+    const spawn = this.spawnServer(server, this.spawnOrdinary());
+    // Threads set their own cwd; the process just needs a directory that exists.
+    const open = () => rpc.open(spawn, defaults.workspace);
+    const previous = this.closingSharedServer;
+    server.opening = previous
+      ? this.waitForSharedExit(previous).then(open)
+      : open();
     rpc.onMessage((wire) => {
       if (wire.method !== "connection/closed" || this.server !== server) return;
       this.server = undefined;
@@ -2615,7 +2694,7 @@ export class CodexRuntime {
           this.status(agent.key, key, "Needs attention", reason);
       },
     };
-    const server = this.open(agent);
+    const server = this.open(agent, true);
     let loaded: Loaded | undefined;
     let media: Awaited<ReturnType<typeof openVoice>> | undefined;
     let delegatedThinking = false;
@@ -3099,14 +3178,24 @@ export class CodexRuntime {
           const accepted = handover
             ? AbortSignal.any([lifetime, handover])
             : lifetime;
-          await runtime.run({
-            ...delivery,
-            routeConversation: async () => route,
-            ...(admitted
-              ? { session: admitted.session, sessionContext: admitted.context }
-              : {}),
-            signal: accepted,
-          });
+          await this.holding(
+            runtime,
+            runtime.run({
+              ...delivery,
+              workingUntil: (done) =>
+                delivery.workingUntil(
+                  this.holding(runtime, Promise.resolve(done)),
+                ),
+              routeConversation: async () => route,
+              ...(admitted
+                ? {
+                    session: admitted.session,
+                    sessionContext: admitted.context,
+                  }
+                : {}),
+              signal: accepted,
+            }),
+          );
         },
       );
       if (handoff.deferred && !reserved) {
@@ -3117,14 +3206,24 @@ export class CodexRuntime {
     }
     if (this.disposed) throw new Error("Codex runtime is disposed");
     delivery.signal.throwIfAborted();
-    let finishActivity!: (result: WorkOutcome) => void;
-    const replied = new Promise<WorkOutcome>((resolve) => {
+    type Finished = WorkOutcome & { connectionLost?: true };
+    let finishActivity!: (result: Finished) => void;
+    const replied = new Promise<Finished>((resolve) => {
       finishActivity = resolve;
     });
     const answered = (stopped?: boolean) =>
       finishActivity(stopped ? { ok: true, stopped: true } : { ok: true });
-    const failActivity = (error: string, errorCode?: TurnFolderErrorCode) =>
-      finishActivity({ ok: false, error, ...(errorCode ? { errorCode } : {}) });
+    const failActivity: Request["failActivity"] = (
+      error,
+      errorCode,
+      connectionLost,
+    ) =>
+      finishActivity({
+        ok: false,
+        error,
+        ...(errorCode ? { errorCode } : {}),
+        ...(connectionLost ? { connectionLost: true } : {}),
+      });
     delivery.workingUntil(replied);
     // Codex makes one more model call after a final send before its turn
     // ends; the agent is done working on this request once it has replied.
@@ -3530,9 +3629,12 @@ export class CodexRuntime {
           key,
           turnSignal,
         );
-        return runtime.runOnce(
-          { delivery, key, signal: turnSignal, prompt },
-          published,
+        return this.holding(
+          runtime,
+          runtime.runOnce(
+            { delivery, key, signal: turnSignal, prompt },
+            published,
+          ),
         );
       }
       if (this.disposed) throw new Error("Codex runtime is disposed");
@@ -3607,12 +3709,10 @@ export class CodexRuntime {
           conversation,
           turnSignal,
         );
-        return await runtime.runOnce({
-          delivery,
-          key,
-          signal: turnSignal,
-          prompt,
-        });
+        return await this.holding(
+          runtime,
+          runtime.runOnce({ delivery, key, signal: turnSignal, prompt }),
+        );
       } finally {
         this.remote.delete(storageKey);
         runtime?.dispose();
@@ -3645,7 +3745,7 @@ export class CodexRuntime {
       return { ok: false, error: "Codex was stopped" };
     if (turnSignal.aborted)
       return { ok: false, error: message(turnSignal.reason) };
-    const server = this.open(agent);
+    const server = this.open(agent, true);
     /** Why this turn ran without the Buzz context, for its Activity status. */
     let notice = delivery.gatewayFallback?.notice;
     let release!: () => void;
@@ -4014,6 +4114,9 @@ export class CodexRuntime {
       // Messages that joined a turn that never began queue on their own.
       .finally(() => next.begin());
     lane.tail = job;
+    // The reply settles the delivery's work before Codex's last model call,
+    // so a draining remote session stays open until the turn has ended.
+    this.target?.workingUntil(job);
     this.status(request.agent.key, key, "Starting");
     // Agents can deliver follow-ups and other conversations immediately.
     void job
@@ -4462,7 +4565,7 @@ export class CodexRuntime {
       finished: false,
     };
     let reply = "";
-    const followed = follow(rpc, signal, turn, (method, item) => {
+    const followed = follow(rpc, signal, turn, undefined, (method, item) => {
       if (method === "item/completed" && item.type === "agentMessage")
         reply = item.text ?? "";
     });
@@ -4997,7 +5100,7 @@ export class CodexRuntime {
       }
       return;
     }
-    const server = this.open(request.agent);
+    const server = this.open(request.agent, true);
     const active: Active = {
       rpc: server.rpc,
       ...(adopted !== undefined && lane.voice
@@ -5050,6 +5153,7 @@ export class CodexRuntime {
       server.rpc,
       waitForNative ? undefined : signal,
       active,
+      this.target ? undefined : request.agent.key,
       (method, item, turnId) => {
         if (signal.aborted) return;
         const step = method === "item/started" ? codexStep(item) : undefined;
@@ -5422,6 +5526,7 @@ export class CodexRuntime {
         taken.failActivity(
           message(error),
           error instanceof TurnFolderError ? error.code : undefined,
+          lostConnection(error),
         );
       // Other agents share the server, so even a stopped agent interrupts
       // its turn rather than ending the process.
@@ -5580,7 +5685,15 @@ type Item = {
 function follow(
   rpc: AppServer,
   signal: AbortSignal | undefined,
-  turn: { threadId?: string; turnId?: string; finished: boolean },
+  turn: {
+    threadId?: string;
+    turnId?: string;
+    finished: boolean;
+    model?: string;
+  },
+  /** The agent whose turn it is, for one whose usage counts as it runs: one
+   * on this computer, in a thread Codex saves. */
+  agent?: AgentKey,
   onItem?: (method: string, item: Item, turnId?: string) => void,
 ) {
   let finish!: (status: string) => void;
@@ -5601,6 +5714,7 @@ function follow(
           message?: string;
           turn?: { id: string; status: string; error?: TurnError };
           item?: Item;
+          tokenUsage?: { last?: unknown };
         }
       | undefined;
     if (wire.method === "connection/closed") {
@@ -5615,6 +5729,8 @@ function follow(
     if (terminalTurn) sawCompletion = true;
     if (turn.finished) return;
     if (wire.method === "turn/started" && p.turn) turn.turnId = p.turn.id;
+    if (agent && turn.model && p.tokenUsage)
+      reportResponse(agent, turn.model, p.tokenUsage.last);
     if (p.item && wire.method) onItem?.(wire.method, p.item, p.turnId);
     if (terminalTurn) {
       turn.finished = true;

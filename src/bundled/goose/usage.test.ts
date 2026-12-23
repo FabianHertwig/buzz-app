@@ -5,7 +5,8 @@ import { REQUEST_TIMEOUT_MS } from "./goose";
 import { type FakeSession, fakeSpawn } from "./goose-testing";
 import { standalonePrompt } from "./runtime";
 import { GooseHistory, marked } from "./transcript";
-import { readUsage, sessionUsage } from "./usage";
+import { onUsageReport } from "../../features/agents/session-usage";
+import { readUsage, reportReplies, sessionUsage } from "./usage";
 
 const agent = "c".repeat(64);
 const other = "d".repeat(64);
@@ -68,8 +69,13 @@ it("observes each reply's tokens and goose's price", () => {
     { ...reply(start + 1, tokens(4, 0, 100, 0.06)), id: "r1" },
     // An unpriced reply is left to be priced from its tokens.
     reply(start + 3600, tokens(1, 50, 0)),
-    // Without the cache counts, the uncached input is unknown.
+    // Without both cache counts, uncached input is kept as a prompt total.
     reply(start + 3601, { inputTokens: 9, outputTokens: 3 }),
+    reply(start + 3602, {
+      inputTokens: 100,
+      outputTokens: 10,
+      cacheReadTokens: 80,
+    }),
   ]);
   expect(session).toEqual({
     id: "s",
@@ -77,7 +83,7 @@ it("observes each reply's tokens and goose's price", () => {
     root: mention.id,
     title: "@Grok fix the build",
     startedAt: start * 1000,
-    lastAt: (start + 3601) * 1000,
+    lastAt: (start + 3602) * 1000,
     gaps: [],
     observations: [
       {
@@ -95,13 +101,56 @@ it("observes each reply's tokens and goose's price", () => {
       {
         at: (start + 3601) * 1000,
         model: "databricks-claude-sonnet-5-5",
-        tokens: { output: 3 },
+        tokens: { prompt: 9, output: 3 },
+      },
+      {
+        at: (start + 3602) * 1000,
+        model: "databricks-claude-sonnet-5-5",
+        tokens: { prompt: 100, output: 10, cacheRead: 80 },
       },
     ],
   });
   // Not a Buzz prompt: the person's own goose session.
   expect(sessionUsage("s", [user("hi"), reply(start, tokens(1, 0, 0))])).toBe(
     undefined,
+  );
+});
+
+it("reports a running reply as its saved session will record it", () => {
+  const reported = vi.fn();
+  const stop = onUsageReport(reported);
+  let tell: Parameters<
+    Parameters<typeof reportReplies>[0]["onNotification"]
+  >[0];
+  reportReplies(
+    {
+      onNotification(listener) {
+        tell = listener;
+        return () => {};
+      },
+      replays: (session) => session === "loading",
+    },
+    agent,
+  );
+  const usage = tokens(100, 900, 50, 0.02);
+  const update = { sessionUpdate: "message_usage", messageId: "m1", usage };
+  // biome-ignore lint/style/noNonNullAssertion: set above
+  tell!("_goose/unstable/session/update", { sessionId: "s", update });
+  // A session it loads tells its saved replies again.
+  // biome-ignore lint/style/noNonNullAssertion: set above
+  tell!("_goose/unstable/session/update", { sessionId: "loading", update });
+  stop();
+  const saved = sessionUsage("s", [
+    user(ask()),
+    { ...reply(start, usage), id: "m1" },
+  ])?.observations[0];
+  expect(reported).toHaveBeenCalledExactlyOnceWith(
+    agent,
+    expect.objectContaining({
+      requestId: "m1",
+      tokens: saved?.tokens,
+      cost: saved?.cost,
+    }),
   );
 });
 
@@ -331,7 +380,7 @@ it("reads a workspace's sessions once for every agent, then only what goose upda
   expect(mine?.observations).toHaveLength(2);
 });
 
-it("lists only back to the period, exports four at a time, and keeps settled sessions for the next start", async () => {
+it("lists only back to the period, and keeps settled sessions for the next start", async () => {
   const saved = (sessionId: string, lastMessageAt: string): FakeSession => ({
     sessionId,
     title: `Grok · #general · ${sessionId}`,
@@ -675,6 +724,204 @@ it("restores once for agents read together after a restart, exporting and saving
   expect(theirs.map((session) => session.id)).toEqual(["theirs"]);
 });
 
+it("re-exports a settled cached session once when an older build dropped its prompt total", async () => {
+  const updatedAt = "2026-06-15T08:00:00Z";
+  const stamp = String(Date.parse(updatedAt));
+  const cachedOnly: FakeSession = {
+    sessionId: "present",
+    title: "Grok · #general · present",
+    cwd: "/home/test/.buzz",
+    updatedAt,
+    conversation: [
+      user(ask(agent)),
+      reply(
+        start + 1,
+        { inputTokens: 100, outputTokens: 10, cacheReadTokens: 80 },
+        "system.ai.deepseek-v4-1-flash",
+      ),
+    ],
+  };
+  const vanished: FakeSession = {
+    sessionId: "vanished",
+    title: "Grok · #general · vanished",
+    cwd: "/home/test/.buzz",
+    updatedAt,
+    conversation: [
+      user(ask(agent)),
+      reply(
+        start + 1,
+        { inputTokens: 100, outputTokens: 10, cacheReadTokens: 80 },
+        "system.ai.deepseek-v4-1-flash",
+      ),
+    ],
+  };
+  const outputOnly: FakeSession = {
+    sessionId: "output-only",
+    title: "Grok · #general · output-only",
+    cwd: "/home/test/.buzz",
+    updatedAt,
+    conversation: [
+      user(ask(agent)),
+      reply(start + 1, { outputTokens: 10 }, "system.ai.deepseek-v4-1-flash"),
+    ],
+  };
+  const legacySession = (id: string) => ({
+    id,
+    revision: `legacy-${id}`,
+    channelId: "chan",
+    root: mention.id,
+    title: "@Grok fix the build",
+    startedAt: start * 1000,
+    lastAt: (start + 1) * 1000,
+    gaps: [],
+    observations: [
+      {
+        at: (start + 1) * 1000,
+        model: "system.ai.deepseek-v4-1-flash",
+        tokens: { output: 10, cacheRead: 80 },
+      },
+    ],
+  });
+  const { withRevision } = await import("../../features/agents/session-usage");
+  const outputOnlyUsage = sessionUsage(
+    "output-only",
+    outputOnly.conversation as Parameters<typeof sessionUsage>[1],
+  );
+  if (!outputOnlyUsage) throw new Error("expected output-only session usage");
+  const outputOnlyCached = await withRevision(outputOnlyUsage);
+  const vanishedEntry = { owner: agent, session: legacySession("vanished") };
+  const prefix = `${JSON.stringify("~/.buzz")}/`;
+  const entries = new Map<string, { stamp: string; value: unknown }>([
+    [
+      `${prefix}present`,
+      { stamp, value: { owner: agent, session: legacySession("present") } },
+    ],
+    [
+      `${prefix}deleted`,
+      { stamp, value: { owner: agent, session: legacySession("deleted") } },
+    ],
+    [`${prefix}vanished`, { stamp, value: vanishedEntry }],
+    [
+      `${prefix}output-only`,
+      { stamp, value: { owner: agent, session: outputOnlyCached } },
+    ],
+  ]);
+  const usage = {
+    load: async <T>(_harness: string, keyPrefix: string) =>
+      new Map(
+        [...entries]
+          .filter(([key]) => key.startsWith(keyPrefix))
+          .map(([key, entry]) => [key, entry as { stamp: string; value: T }]),
+      ),
+    save: vi.fn(
+      (_harness: string, key: string, nextStamp: string, value: unknown) => {
+        entries.set(key, { stamp: nextStamp, value });
+      },
+    ),
+  };
+  const since = Date.parse("2026-06-01T00:00:00Z");
+  // Delete `vanished` between `session/list` and `session/export` so export
+  // fails with "Session not found" and `listed()` returns [].
+  const history = [cachedOnly, vanished, outputOnly];
+  const base = fakeSpawn({ home: "/home/test", history });
+  const goose: typeof base = {
+    ...base,
+    spawn: async (id, options) => {
+      const process = await base.spawn(id, options);
+      return {
+        ...process,
+        write: async (data) => {
+          if (
+            id === "goose" &&
+            data.includes('"_goose/unstable/session/export"') &&
+            data.includes('"vanished"')
+          ) {
+            const index = history.findIndex(
+              (item) => item.sessionId === "vanished",
+            );
+            if (index >= 0) history.splice(index, 1);
+          }
+          return process.write(data);
+        },
+      };
+    },
+  };
+  const sessions = await readUsage(
+    new GooseHistory(goose),
+    agent,
+    "~/.buzz",
+    since,
+    new AbortController().signal,
+    [],
+    usage,
+  );
+  // The present session recovers its prompt total under the same stamp; both
+  // sessions deleted before listing or before export stay in the cache instead
+  // of being overwritten by a marker or disappearing.
+  expect(
+    sessions.find((session) => session.id === "present")?.observations[0]
+      ?.tokens,
+  ).toEqual({
+    prompt: 100,
+    output: 10,
+    cacheRead: 80,
+  });
+  expect(
+    sessions.find((session) => session.id === "deleted")?.observations[0]
+      ?.tokens,
+  ).toEqual({
+    output: 10,
+    cacheRead: 80,
+  });
+  expect(
+    sessions.find((session) => session.id === "vanished")?.observations[0]
+      ?.tokens,
+  ).toEqual({
+    output: 10,
+    cacheRead: 80,
+  });
+  expect(entries.get(`${prefix}vanished`)).toEqual({
+    stamp,
+    value: vanishedEntry,
+  });
+  // Only `present` changed and saved; `vanished` kept its settled cache entry
+  // and `output-only` did not rewrite an identical snapshot.
+  expect(usage.save).toHaveBeenCalledTimes(1);
+  expect(usage.save).toHaveBeenCalledWith(
+    "goose",
+    `${prefix}present`,
+    stamp,
+    expect.objectContaining({ owner: agent }),
+  );
+  expect(entries.get(`${prefix}present`)?.stamp).toBe(stamp);
+  // After restart, the upgraded cached session is not exported again and the
+  // vanished session remains preserved in cache.
+  usage.save.mockClear();
+  const restarted = fakeSpawn({ home: "/home/test", history: [cachedOnly] });
+  const afterRestart = await readUsage(
+    new GooseHistory(restarted),
+    agent,
+    "~/.buzz",
+    since,
+    new AbortController().signal,
+    [],
+    usage,
+  );
+  expect(
+    (restarted.geese[0]?.received ?? []).filter(
+      (message) => message.method === "_goose/unstable/session/export",
+    ),
+  ).toHaveLength(0);
+  expect(
+    afterRestart.find((session) => session.id === "vanished")?.observations[0]
+      ?.tokens,
+  ).toEqual({
+    output: 10,
+    cacheRead: 80,
+  });
+  expect(usage.save).not.toHaveBeenCalled();
+});
+
 it("keeps another agent's session as a marker without its usage, read again once its agent joins", async () => {
   const saved = (sessionId: string, pubkey: string): FakeSession => ({
     sessionId,
@@ -800,6 +1047,33 @@ describe("markers of another community's agents", () => {
     expect(await mine).toEqual(["mine"]);
   });
 
+  it("keeps what a read already saved for a community that joins it", async () => {
+    const goose = new GooseHistory(fakeSpawn({ home: "/home/test", history }));
+    const ours = cacheOf();
+    const theirs = cacheOf();
+    const listed = goose.workspace.bind(goose);
+    let release = () => {};
+    goose.workspace = async (...args) => {
+      await listed(...args);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    };
+    const mine = read(goose, agent, ours);
+    await vi.waitFor(() => expect(ours.entries.size).toBe(2));
+    const joined = read(goose, other, theirs);
+    await vi.waitFor(() => expect(theirs.entries.size).toBe(2));
+    release();
+    expect([await mine, await joined]).toEqual([["mine"], ["theirs"]]);
+    // In full for its own agent, as a marker for the other community's.
+    const kept = [...theirs.entries.values()].map(({ value }) => value);
+    expect(kept).toContainEqual({
+      owner: other,
+      session: expect.objectContaining({ id: "theirs" }),
+    });
+    expect(kept).toContainEqual({ owner: agent, marker: true });
+  });
+
   it("saves nothing into a community's cache cleared since it read", async () => {
     const ours = cacheOf();
     const theirs = cacheOf();
@@ -879,6 +1153,159 @@ describe("markers of another community's agents", () => {
   });
 });
 
+it("exports a long history from several goose processes, each session once, and stops them all with the read", async () => {
+  const export_ = "_goose/unstable/session/export";
+  const history = Array.from(
+    { length: 60 },
+    (_, index): FakeSession => ({
+      sessionId: `s${index}`,
+      title: `Grok · #general · s${index}`,
+      cwd: "/home/test/.buzz",
+      updatedAt: "2026-06-15T08:00:00Z",
+      conversation: [user(ask()), reply(start + 1, tokens(1, 2, 3, 0.5))],
+    }),
+  );
+  const read = (goose: ReturnType<typeof fakeSpawn>, signal: AbortSignal) =>
+    readUsage(
+      new GooseHistory(goose),
+      agent,
+      "~/.buzz",
+      Date.parse("2026-06-01T00:00:00Z"),
+      signal,
+    );
+  const exports = (goose: ReturnType<typeof fakeSpawn>) =>
+    goose.geese.map(
+      ({ received }) =>
+        received.filter(({ method }) => method === export_).length,
+    );
+  const goose = fakeSpawn({ home: "/home/test", history, page: 30 });
+  expect(await read(goose, new AbortController().signal)).toHaveLength(60);
+  expect(goose.geese.length).toBeGreaterThan(1);
+  expect(exports(goose).reduce((sum, count) => sum + count)).toBe(60);
+  await vi.waitFor(() =>
+    expect(goose.geese.every(({ killed }) => killed)).toBe(true),
+  );
+
+  const hung = fakeSpawn({
+    home: "/home/test",
+    history,
+    page: 30,
+    silent: [export_],
+  });
+  const left = new AbortController();
+  const stopped = read(hung, left.signal);
+  await vi.waitFor(() =>
+    expect(exports(hung).filter(Boolean).length).toBeGreaterThan(1),
+  );
+  left.abort(new Error("left the page"));
+  await expect(stopped).rejects.toThrow("left the page");
+  await vi.waitFor(() =>
+    expect(hung.geese.every(({ killed }) => killed)).toBe(true),
+  );
+
+  const crashed = fakeSpawn({
+    home: "/home/test",
+    history,
+    page: 30,
+    silent: [export_],
+  });
+  const failed = read(crashed, new AbortController().signal);
+  await vi.waitFor(() =>
+    expect(exports(crashed).filter(Boolean).length).toBeGreaterThan(1),
+  );
+  crashed.geese[0]?.exit(1);
+  await expect(failed).rejects.toThrow();
+  await vi.waitFor(() =>
+    expect(crashed.geese.slice(1).every(({ killed }) => killed)).toBe(true),
+  );
+});
+
+/** `count` sessions in `cwd`, each with one reply. */
+const many = (count: number, cwd: string) =>
+  Array.from(
+    { length: count },
+    (_, index): FakeSession => ({
+      sessionId: `${cwd}/${index}`,
+      title: "Grok · #general",
+      cwd,
+      updatedAt: "2026-06-15T08:00:00Z",
+      conversation: [user(ask()), reply(start + 1, tokens(1, 2, 3, 0.5))],
+    }),
+  );
+
+it("returns every session when no more goose processes can start", async () => {
+  const goose = fakeSpawn({
+    home: "/home/test",
+    history: many(60, "/home/test/.buzz"),
+    page: 30,
+  });
+  let started = 0;
+  const sessions = await readUsage(
+    new GooseHistory({
+      ...goose,
+      spawn: async (...args) => {
+        started += 1;
+        if (started > 1) throw new Error("Too many processes are running");
+        return goose.spawn(...args);
+      },
+    }),
+    agent,
+    "~/.buzz",
+    Date.parse("2026-06-01T00:00:00Z"),
+    new AbortController().signal,
+  );
+  expect(started).toBeGreaterThan(1);
+  expect(sessions).toHaveLength(60);
+});
+
+it("shares three more goose processes between every listing, and gives them back", async () => {
+  const agents = Array.from({ length: 8 }, (_, index) =>
+    String(index).repeat(64),
+  );
+  const folder = (key: string) => `/work/${key[0]}`;
+  const goose = fakeSpawn({
+    home: "/home/test",
+    history: agents.flatMap((key) => many(60, folder(key))),
+    page: 30,
+  });
+  let most = 0;
+  const history = new GooseHistory({
+    ...goose,
+    spawn: async (...args) => {
+      const process = await goose.spawn(...args);
+      const running = goose.geese.filter(({ killed }) => !killed).length;
+      most = Math.max(most, running);
+      return process;
+    },
+  });
+  const read = async (key: string) => {
+    await readUsage(
+      history,
+      key,
+      "~/.buzz",
+      Date.parse("2026-06-01T00:00:00Z"),
+      new AbortController().signal,
+      [folder(key)],
+    );
+  };
+  await Promise.all(agents.map(read));
+  // One lists the workspace, and one each agent's folder.
+  expect(most).toBeGreaterThan(9);
+  expect(most).toBeLessThanOrEqual(12);
+  await vi.waitFor(() =>
+    expect(goose.geese.every(({ killed }) => killed)).toBe(true),
+  );
+  const before = goose.geese.length;
+  await readUsage(
+    history,
+    agent,
+    "/work/0",
+    Date.parse("2026-06-01T00:00:00Z"),
+    new AbortController().signal,
+  );
+  expect(goose.geese.length).toBeGreaterThan(before + 1);
+});
+
 it("stops goose when a read is cancelled while an export is pending", async () => {
   const export_ = "_goose/unstable/session/export";
   const goose = fakeSpawn({
@@ -910,6 +1337,77 @@ it("stops goose when a read is cancelled while an export is pending", async () =
   controller.abort(new Error("left the page"));
   await expect(reading).rejects.toThrow("left the page");
   expect(goose.geese[0]?.killed).toBe(true);
+});
+
+it("keeps the sessions a stopped read exported, shown first by the next while it exports the rest", async () => {
+  vi.useFakeTimers();
+  const export_ = "_goose/unstable/session/export";
+  const history = Array.from(
+    { length: 12 },
+    (_, index): FakeSession => ({
+      sessionId: `s${index}`,
+      title: `Grok · #general · s${index}`,
+      cwd: "/home/test/.buzz",
+      updatedAt: new Date(Date.UTC(2026, 5, 28 - index)).toISOString(),
+      conversation: [user(ask()), reply(start + 1, tokens(1, 2, 3, 0.5))],
+    }),
+  );
+  const entries = new Map<string, { stamp: string; value: unknown }>();
+  const read = (
+    goose: ReturnType<typeof fakeSpawn>,
+    signal: AbortSignal,
+    saved = () => {},
+    partial?: Parameters<typeof readUsage>[7],
+  ) =>
+    readUsage(
+      new GooseHistory(goose),
+      agent,
+      "~/.buzz",
+      Date.parse("2026-06-01T00:00:00Z"),
+      signal,
+      [],
+      {
+        load: async <T>() =>
+          new Map(entries as Map<string, { stamp: string; value: T }>),
+        save: (_harness, key, stamp, value) => {
+          entries.set(key, { stamp, value });
+          saved();
+        },
+      },
+      partial,
+    );
+  const exports = (goose: ReturnType<typeof fakeSpawn>) =>
+    (goose.geese[0]?.received ?? []).filter(({ method }) => method === export_);
+
+  // goose stops answering after the first export, still listing.
+  const first = fakeSpawn({ home: "/home/test", history, page: 2 });
+  const left = new AbortController();
+  const stopped = read(first, left.signal, () => {
+    first.geese[0]?.silent.add(export_).add("session/list");
+  });
+  await vi.waitFor(() => expect(entries.size).toBeGreaterThan(0));
+  left.abort(new Error("left the page"));
+  await expect(stopped).rejects.toThrow("left the page");
+  const kept = entries.size;
+  expect(kept).toBeLessThan(history.length);
+
+  const second = fakeSpawn({
+    home: "/home/test",
+    history,
+    silent: ["session/list"],
+  });
+  const partial = vi.fn();
+  const again = new AbortController();
+  const waiting = read(second, again.signal, undefined, partial);
+  await vi.advanceTimersByTimeAsync(3_000);
+  expect(partial).toHaveBeenCalledOnce();
+  expect(partial.mock.lastCall?.[0]).toHaveLength(kept);
+  again.abort(new Error("left the page"));
+  await expect(waiting).rejects.toThrow("left the page");
+
+  const third = fakeSpawn({ home: "/home/test", history });
+  expect(await read(third, new AbortController().signal)).toHaveLength(12);
+  expect(exports(third)).toHaveLength(history.length - kept);
 });
 
 it("reads anew when a read starts as every earlier one is cancelled", async () => {

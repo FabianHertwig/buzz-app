@@ -12,6 +12,7 @@ import {
 import type { MentionPicks } from "../relay/messages";
 import type { ComposerToken } from "./composer-token";
 import { messageTokenTags } from "./message-tokens";
+import { teamMentionTags, type TeamMention } from "../relay/team-mentions";
 
 export type FollowUpMessage = {
   channelId: string;
@@ -24,6 +25,8 @@ export type FollowUpMessage = {
   picks: MentionPicks;
   /** The message's chips; publication signs them. */
   tokens?: readonly ComposerToken[];
+  /** The saved teams it tags as one chip each; publication tags them. */
+  teams?: readonly TeamMention[];
 };
 export type SavedFollowUp = FollowUpMessage & {
   id: string;
@@ -136,8 +139,16 @@ export function followUpStorage(scope: string) {
         throw new Error("Could not save queued message delivery. Try again.");
     },
     isSending(id: string) {
-      const saved = readView<SavedFollowUp | null>(scope, key(id), null);
-      return saved?.sending === true && saved.held !== true;
+      // An unreadable row may already be in the Outbox; never treat it as idle.
+      const revision = viewRevision(scope, key(id));
+      if (revision === undefined)
+        throw new Error("Queued message storage is unavailable. Try again.");
+      try {
+        const saved = JSON.parse(revision ?? "null");
+        return saved?.sending === true && saved.held !== true;
+      } catch {
+        return false;
+      }
     },
     save(value: SavedFollowUp) {
       const saved =
@@ -223,6 +234,10 @@ function valid(value: unknown): value is SavedFollowUp {
     if (v.tokens !== undefined) {
       if (!Array.isArray(v.tokens)) return false;
       messageTokenTags(v.tokens);
+    }
+    if (v.teams !== undefined) {
+      if (!Array.isArray(v.teams)) return false;
+      teamMentionTags(v.teams);
     }
   } catch {
     return false;

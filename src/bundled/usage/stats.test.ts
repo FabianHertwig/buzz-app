@@ -4,6 +4,9 @@ import type {
   SessionUsage,
   UsageObservation,
 } from "../../features/agents/service";
+import type { EventData } from "../../features/relay/events";
+import { turnPrompt } from "../claude-code/prompt";
+import { sessionUsage as gooseSessionUsage } from "../goose/usage";
 import { estimateCost, loadPrices } from "./pricing";
 import {
   dayCount,
@@ -127,6 +130,280 @@ it("prices OpenAI models, at their long-prompt rates past 272K tokens", () => {
   ).toBeCloseTo(0.4 + 15 + 0.04);
   // Codex's coding snapshot is priced as its base model.
   expect(estimateCost("gpt-5.2-codex", full(1e6))?.usd).toBeCloseTo(1.75);
+  // GPT-6.3 Astra: $8 in, $40 out, $0.40 read per million (≤272K prompt),
+  // 2× input/cache and 1.5× output past 272K, plus dated snapshots.
+  expect(
+    estimateCost("gpt-6.3-astra", {
+      input: 1e5,
+      output: 1e5,
+      cacheRead: 1e5,
+      cacheWrite: 0,
+    }),
+  ).toEqual({ usd: expect.closeTo(0.8 + 4 + 0.04), partial: false });
+  expect(
+    estimateCost("gpt-6.3-astra", {
+      input: 1e5,
+      output: 1e5,
+      cacheRead: 2e5,
+      cacheWrite: 0,
+    }),
+  ).toEqual({ usd: expect.closeTo(1.6 + 6 + 0.16), partial: false });
+  expect(
+    estimateCost("gpt-6.3-astra-2026-12-11", {
+      input: 5e4,
+      output: 1e3,
+      cacheRead: 5e4,
+      cacheWrite: 0,
+    }),
+  ).toEqual({ usd: expect.closeTo(0.4 + 0.04 + 0.02), partial: false });
+});
+
+it("attributes GPT-6.3 Astra spend and model alongside mixed and unknown models", () => {
+  const result = stats(
+    [
+      {
+        agent: agent("astra"),
+        harness: "x/codex",
+        sessions: [
+          session("astra-session", [
+            seen(
+              today + 9 * HOUR,
+              { input: 1e5, output: 1e5, cacheRead: 1e5, cacheWrite: 0 },
+              "gpt-6.3-astra",
+            ),
+            seen(
+              today + 10 * HOUR,
+              { input: 1e5, output: 1e5, cacheRead: 2e5, cacheWrite: 0 },
+              "gpt-6.3-astra",
+            ),
+          ]),
+        ],
+      },
+      {
+        agent: agent("mixed"),
+        harness: "x/codex",
+        sessions: [
+          session("mixed-session", [
+            seen(
+              today + 11 * HOUR,
+              { input: 5e4, output: 1e3, cacheRead: 5e4, cacheWrite: 0 },
+              "gpt-6.3-astra",
+            ),
+            seen(today + 12 * HOUR, full(1e4), "acme-unknown"),
+          ]),
+        ],
+      },
+      {
+        agent: agent("unknown"),
+        harness: "x/codex",
+        sessions: [
+          session("unknown-session", [
+            seen(today + 13 * HOUR, full(1e4), "acme-unknown"),
+          ]),
+        ],
+      },
+    ],
+    lastDays(now, 1),
+  );
+  expect(
+    result.agents.map((entry) => [entry.agent.name, entry.model, entry.cost]),
+  ).toEqual([
+    [
+      "astra",
+      "gpt-6.3-astra",
+      { value: expect.closeTo(4.84 + 7.76), partial: false },
+    ],
+    ["mixed", "gpt-6.3-astra", { value: expect.closeTo(0.46), partial: true }],
+    ["unknown", undefined, { partial: true }],
+  ]);
+  expect(result.cost).toEqual({
+    value: expect.closeTo(4.84 + 7.76 + 0.46),
+    partial: true,
+  });
+  expect(result.days.at(-1)?.costs.get("x/codex")).toEqual({
+    value: expect.closeTo(4.84 + 7.76 + 0.46),
+    partial: true,
+  });
+});
+
+it("prices Goose replies without cacheWriteTokens without dropping uncached input, while preserving harness cost precedence and unknown-model controls", () => {
+  const pubkey = "b".repeat(64);
+  const atSec = Math.floor((today + 9 * HOUR) / 1000);
+  const mention = {
+    id: "2".repeat(64),
+    pubkey: "a".repeat(64),
+    kind: 9,
+    created_at: atSec,
+    content: "@Worker check pricing",
+    tags: [["h", "chan"]],
+    sig: "",
+  } as EventData;
+  const userMessage = {
+    role: "user",
+    created: atSec,
+    content: [
+      {
+        type: "text",
+        text: turnPrompt({
+          agent: pubkey,
+          event: mention,
+          channel: { id: "chan", name: "general" },
+          scope: "thread",
+          context: [],
+          total: 1,
+        }),
+      },
+    ],
+    metadata: { userVisible: true },
+  };
+  const gooseReply = (
+    offsetSec: number,
+    model: string,
+    usage: Record<string, unknown>,
+  ) => ({
+    role: "assistant",
+    created: atSec + offsetSec,
+    content: [{ type: "text", text: "Done." }],
+    metadata: {
+      userVisible: true,
+      inference: { requestedModel: model, resolvedModel: model },
+      usage,
+    },
+  });
+  const toSession = (
+    id: string,
+    replies: ReturnType<typeof gooseReply>[],
+  ): SessionUsage => {
+    const read = gooseSessionUsage(id, [userMessage, ...replies]);
+    if (!read) throw new Error("expected Buzz session usage");
+    return { ...read, revision: id };
+  };
+
+  // Model without cache_write_mtok: 200K uncached ($0.06) + 800K cacheRead
+  // ($0.024) + 1M output ($1.20) = $1.284 complete, not $1.224 partial.
+  const deepseek = toSession("deepseek", [
+    gooseReply(1, "system.ai.deepseek-v4-1-flash", {
+      inputTokens: 1e6,
+      outputTokens: 1e6,
+      cacheReadTokens: 8e5,
+    }),
+  ]);
+  // Harness-recorded cost always takes precedence over estimateCost.
+  const actualCost = toSession("actual", [
+    gooseReply(2, "system.ai.deepseek-v4-1-flash", {
+      inputTokens: 1e6,
+      outputTokens: 1e6,
+      cacheReadTokens: 8e5,
+      cost: 2.5,
+      costSource: "provider_reported",
+    }),
+  ]);
+  // Model with cache_write_mtok keeps cost partial when cacheWrite is absent,
+  // without assuming cacheWrite === 0 or losing total tokens / cacheHit.
+  const claudeMissingWrite = toSession("claude-missing-write", [
+    gooseReply(3, "claude-opus-5-5", {
+      inputTokens: 1e6,
+      outputTokens: 1e5,
+      cacheReadTokens: 8e5,
+    }),
+  ]);
+  // Model with no cache pricing at all prices the whole prompt without either
+  // cache count.
+  const uncachedModel = toSession("gemma", [
+    gooseReply(4, "databricks-gemma-3-12b", {
+      inputTokens: 1e6,
+      outputTokens: 1e6,
+    }),
+  ]);
+  // Unknown-model control stays unpriced (partial with no value) while still
+  // reporting total tokens and cacheHit.
+  const unknown = toSession("unknown", [
+    gooseReply(5, "system.ai.example-unknown-flash", {
+      inputTokens: 1e6,
+      outputTokens: 1e6,
+      cacheReadTokens: 8e5,
+    }),
+  ]);
+
+  const knownStats = stats(
+    [{ agent: agent("flash"), harness: "x/goose", sessions: [deepseek] }],
+    lastDays(now, 1),
+  );
+  expect(knownStats.cost).toEqual({
+    value: expect.closeTo(1.284),
+    partial: false,
+  });
+  expect(knownStats.tokens).toEqual({ value: 2e6, partial: false });
+  expect(knownStats.cacheHit).toEqual({ value: 0.8, partial: false });
+
+  const actualStats = stats(
+    [{ agent: agent("actual"), harness: "x/goose", sessions: [actualCost] }],
+    lastDays(now, 1),
+  );
+  expect(actualStats.cost).toEqual({ value: 2.5, partial: false });
+  expect(actualStats.tokens).toEqual({ value: 2e6, partial: false });
+  expect(actualStats.cacheHit).toEqual({ value: 0.8, partial: false });
+
+  const claudeStats = stats(
+    [
+      {
+        agent: agent("claude"),
+        harness: "x/goose",
+        sessions: [claudeMissingWrite],
+      },
+    ],
+    lastDays(now, 1),
+  );
+  expect(claudeStats.cost).toEqual({
+    value: expect.closeTo(0.8 * 0.2 + 0.1 * 20),
+    partial: true,
+  });
+  expect(claudeStats.tokens).toEqual({ value: 1.1e6, partial: false });
+  expect(claudeStats.cacheHit).toEqual({ value: 0.8, partial: false });
+
+  const gemmaStats = stats(
+    [{ agent: agent("gemma"), harness: "x/goose", sessions: [uncachedModel] }],
+    lastDays(now, 1),
+  );
+  expect(gemmaStats.cost).toEqual({
+    value: expect.closeTo(0.15 + 0.5),
+    partial: false,
+  });
+
+  const unknownStats = stats(
+    [{ agent: agent("unknown"), harness: "x/goose", sessions: [unknown] }],
+    lastDays(now, 1),
+  );
+  expect(unknownStats.cost).toEqual({ partial: true });
+  expect(unknownStats.tokens).toEqual({ value: 2e6, partial: false });
+  expect(unknownStats.cacheHit).toEqual({ value: 0.8, partial: false });
+
+  // Missing cacheRead on a model with cache_read_mtok must not overestimate
+  // prompt tokens as uncached input.
+  expect(
+    estimateCost("system.ai.deepseek-v4-1-flash", {
+      prompt: 1e6,
+      output: 1e6,
+    }),
+  ).toEqual({ usd: expect.closeTo(1.2), partial: true });
+
+  // Without an inclusive prompt total, uncached input excludes unknown cache
+  // buckets, so missing cacheWrite still leaves the estimate partial.
+  expect(
+    estimateCost("system.ai.deepseek-v4-1-flash", {
+      input: 2e5,
+      output: 1e6,
+      cacheRead: 8e5,
+    }),
+  ).toEqual({ usd: expect.closeTo(1.284), partial: true });
+
+  // Cache-only counts on a model without a separate cache-read rate keep
+  // their known input-rate subtotal instead of dropping usd.
+  expect(
+    estimateCost("databricks-gemma-3-12b", {
+      cacheRead: 8e5,
+    }),
+  ).toEqual({ usd: expect.closeTo(0.12), partial: true });
 });
 
 it("totals the period, compares the previous one and ranks agents and sessions", () => {

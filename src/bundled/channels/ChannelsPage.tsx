@@ -140,6 +140,7 @@ import { OpenPinnedMessagesContext } from "../../features/messages/use-pins";
 import { LinkThreadTabContext } from "../../features/conversation/LinkLabelContext";
 import { placeExactOpening } from "../../features/conversation/exact-opening";
 import { confirmedChannel } from "../../features/conversation/ConfirmedChannel";
+import { ConversationHost } from "../../features/conversation/ConversationHost";
 import { ThreadLinkOffer } from "../../features/messages/thread-link-offer";
 import {
   holdsMessageLinkOffer,
@@ -156,6 +157,7 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
+  type ComponentProps,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -242,6 +244,7 @@ export function ChannelsPage({
   archive,
   read,
   membership,
+  communityInvites,
   seen,
   focus,
   claimsMessageLinks,
@@ -254,6 +257,9 @@ export function ChannelsPage({
   communities?: CommunityReader | undefined;
   /** The viewer's community role, for the auto-join switch in Channel settings. */
   membership?: CommunityMembership | undefined;
+  /** The community's Membership settings exist to open, so Share access can
+   * point its owners and admins there. */
+  communityInvites?: boolean | undefined;
   relay: RelayData;
   navigation?: PageNavigation | undefined;
   navigator: Navigation;
@@ -426,6 +432,7 @@ export function ChannelsPage({
           agents={agents}
           communities={communities}
           membership={membership}
+          communityInvites={communityInvites}
           seen={seen}
           claimsMessageLinks={claimsMessageLinks}
           claimsThreadOpens={claimsThreadOpens}
@@ -435,13 +442,36 @@ export function ChannelsPage({
   );
 }
 
-/** Recent ordering reads activity, which the workspace's roster ignores. */
+/** Recent ordering reads activity, which the workspace's roster ignores.
+ * Profiles open over the page, as from an existing DM's preview here, since
+ * a new message has no conversation for a side panel to sit beside. */
 function LiveNewMessage(
-  props: Omit<React.ComponentProps<typeof NewMessage>, "channels">,
+  props: Omit<
+    React.ComponentProps<typeof NewMessage>,
+    "channels" | "onOpenProfile"
+  >,
 ) {
   const { channels } = useChannelList(props.session.channels);
-  return <NewMessage {...props} channels={channels} />;
+  return (
+    <ConversationHost
+      host={props.host}
+      session={props.session}
+      scope={props.scope}
+      channelId=""
+      channelName=""
+    >
+      {({ onOpenLink }) => (
+        <NewMessage
+          {...props}
+          channels={channels}
+          onOpenProfile={(target) => onOpenLink(target)}
+        />
+      )}
+    </ConversationHost>
+  );
 }
+
+const subscribeNever = () => () => {};
 
 function ChannelWorkspace({
   extensions,
@@ -461,6 +491,7 @@ function ChannelWorkspace({
   read,
   focus,
   membership,
+  communityInvites,
   seen,
   claimsMessageLinks,
   claimsThreadOpens,
@@ -469,6 +500,9 @@ function ChannelWorkspace({
   chatMenus?: Conversation["chatMenus"] | undefined;
   agents?: Agents | undefined;
   membership?: CommunityMembership | undefined;
+  /** The community's Membership settings exist to open, so Share access can
+   * point its owners and admins there. */
+  communityInvites?: boolean | undefined;
   companion?: ReactNode;
   communities?: CommunityReader | undefined;
   scope: string;
@@ -865,12 +899,15 @@ function ChannelWorkspace({
       ? joinedVisit
       : undefined;
   if (removed && !removed.shown) setJoinedVisit({ ...removed, shown: true });
-  // Sidebar routing can update the same mounted page. Keep its saved default
-  // aligned with the resolved conversation, not only page-local clicks.
+  // A routed switch also changes the fallback for an unaddressed visit.
+  // Remember it alongside the joined visit so an effect doesn't render the
+  // whole workspace again after the switch.
+  const routedId =
+    navigation?.target.kind === "conversation" ? current?.id : undefined;
+  if (routedId && selected !== routedId) setSelected(routedId);
   useEffect(() => {
-    if (navigation?.target.kind !== "conversation" || !current) return;
-    setSelected(current.id);
-    writeView(scope, "selected-channel", current.id);
+    if (navigation?.target.kind === "conversation" && current)
+      writeView(scope, "selected-channel", current.id);
   }, [navigation?.target, current, scope]);
   useEffect(() => {
     if (!joiningChannel || !current) return;
@@ -961,6 +998,23 @@ function ChannelWorkspace({
   const membersRequested =
     navigation?.target.kind === "conversation" &&
     navigation.target.panel === "members";
+  // This page stays presented beneath Settings and the join dialog. Members
+  // stays its visit's state throughout, so nothing behind it wakes; only its
+  // dialog steps aside while a covering visit is on screen, and returns with
+  // its own.
+  // Only a Members visit reads it, so a channel click that moves the entry
+  // ahead of its page visit does not render the workspace for it.
+  const visitEntryId = navigation?.entryId;
+  const visitCovered = () => {
+    if (!membersRequested) return false;
+    const entry = navigator?.snapshot().entry;
+    return !!entry && (entry.id !== visitEntryId || !!entry.target.join);
+  };
+  const membersCovered = useSyncExternalStore(
+    navigator?.subscribe ?? subscribeNever,
+    visitCovered,
+    visitCovered,
+  );
   const membersOpen =
     (navigator ? membersRequested : membersChannel === current?.id) &&
     !!current &&
@@ -1032,11 +1086,38 @@ function ChannelWorkspace({
     membersTrigger.current = trigger;
     setMembersOpen(true);
   };
+  // Whether the composer below renders.
+  const composing =
+    !!current &&
+    !current.archived &&
+    current.viewerRole !== "guest" &&
+    (!current.readOnly || !!current.cached);
+  // The join receipt held focus when approval removed it: the composer
+  // takes focus, or the history while the channel stays read-only. Read at
+  // removal, when the approved channel's state is already the page's.
+  const writable = useRef(composing);
+  writable.current = composing;
+  // Navigating away removes the receipt in the commit that opens the next
+  // channel, whose opening places focus; only the channel it was for is handed on.
+  const openChannel = useRef(currentId);
+  openChannel.current = currentId;
+  const handOffReceiptFocus = useCallback((channelId: string) => {
+    if (channelId !== openChannel.current) return;
+    if (writable.current) {
+      setComposerFocus((value) => value + 1);
+      return;
+    }
+    const history = historyContainer.current;
+    if (!history?.isConnected || history.closest("[inert]")) return;
+    (
+      history.querySelector<HTMLElement>("[data-message-scroller]") ?? history
+    ).focus({ preventScroll: true });
+  }, []);
   const committedVisit = useRef<{
     currentId: string | undefined;
     queries: RelaySession;
     channelType: string | undefined;
-    archived: boolean;
+    composing: boolean;
   }>(undefined);
   const continuingVisit =
     committedVisit.current?.currentId === currentId &&
@@ -1046,9 +1127,9 @@ function ChannelWorkspace({
       currentId,
       queries,
       channelType: current?.channelType,
-      archived: !!current?.archived,
+      composing,
     };
-  }, [currentId, queries, current?.channelType, current?.archived]);
+  }, [currentId, queries, current?.channelType, composing]);
   const tabState = useChannelTabState(
     queries,
     currentId,
@@ -1170,7 +1251,9 @@ function ChannelWorkspace({
     const intent = mute.intents.get(channel.id);
     const muted = intent?.pending
       ? intent.muted
-      : preferences.data.muted.includes(channel.id);
+      : (queries.relayActivity?.muted() ?? preferences.data.muted).includes(
+          channel.id,
+        );
     // Confirmed only once saved; a failed save shows the failure notice alone.
     mute.change(channel.id, channel.name, !muted, () =>
       notify(`${muted ? "Unmuted" : "Muted"} ${channel.name}`, "success"),
@@ -2298,7 +2381,16 @@ function ChannelWorkspace({
         );
         const entry = origin && panelBeside(origin, currentId);
         if (entry && historyPanel(entry)) {
-          open(entry, false, detailSource ? "side" : undefined);
+          // A local push has already retained its parent. Applying the routed
+          // visit must select that tab without replacing its siblings again.
+          const alreadyOpen = tabState
+            .getEntries()
+            .some(
+              (item) =>
+                item.target === entry.target &&
+                panelTabId(item) === panelTabId(entry),
+            );
+          open(entry, alreadyOpen, detailSource ? "side" : undefined);
           if (detailSource && !detailReply) tabState.selectMain(undefined);
           // The panel's tab is open again; the layer's view stays in front.
           if (over) tabState.selectThread(over.channelId, over.rootId);
@@ -2370,6 +2462,7 @@ function ChannelWorkspace({
     routedThread,
     detailReply,
     detailSource,
+    tabState.getEntries,
     tabState.enterVisit,
     tabState.selectThread,
     tabState.select,
@@ -3219,22 +3312,6 @@ function ChannelWorkspace({
     BOARD_MAIN_MIN_REM,
   );
   const docked = !!showingPanel && !fullscreenMedia;
-  // Session rebinding rebuilds its addressed tabs in layout effects. Keep the
-  // split snapped through that commit chain, not just its first (empty) render.
-  const [splitVisit, setSplitVisit] = useState<{
-    currentId: string | undefined;
-    queries: RelaySession;
-  }>();
-  const instantSplit =
-    splitVisit?.currentId !== currentId || splitVisit?.queries !== queries;
-  useLayoutEffect(() => {
-    const frame = requestAnimationFrame(() => {
-      // Resolve the restored split before allowing subsequent user motion.
-      split.ref.current?.getBoundingClientRect();
-      setSplitVisit({ currentId, queries });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [currentId, queries, split.ref]);
 
   // A floating dock covers the conversation, even the strip beside a card:
   // keep focus, typing, reading and assistive technology out of it.
@@ -3410,12 +3487,6 @@ function ChannelWorkspace({
       history.querySelector<HTMLElement>("[data-message-scroller]") ?? history
     ).focus({ preventScroll: true });
   }, [currentId, queries.channels]);
-  // Whether the composer below renders.
-  const composing =
-    !!current &&
-    !current.archived &&
-    current.viewerRole !== "guest" &&
-    (!current.readOnly || !!current.cached);
   // Lost membership unmounts the composer, and the header and history with
   // it unless the channel stays open as a preview this visit already
   // resolved. Focus in them falls to the body. The history pane holds it
@@ -3719,6 +3790,8 @@ function ChannelWorkspace({
                   current.joinRole === "guest"))
             }
             onJoin={() => setJoiningChannel(current.id)}
+            onJoinEnded={() => setJoiningChannel(undefined)}
+            onReceiptRemoved={handOffReceiptFocus}
             onHeightChange={setJoinNoticeHeight}
           >
             {current.archived && !solo && handoff && (
@@ -3767,8 +3840,11 @@ function ChannelWorkspace({
             // Another main tab covers it while it stays mounted.
             shown={secondary.selectedMain === "conversation"}
             autoFocus={
-              // Remote unarchive restores controls within the reader's current visit.
-              !(continuingVisit && committedVisit.current?.archived) &&
+              // A composer that arrives within the reader's current visit, such as
+              // after a remote unarchive or an approved join, is not an opening:
+              // focus is wherever the reader left it. An explicit Join asks for
+              // the composer itself.
+              !(continuingVisit && !committedVisit.current?.composing) &&
               // Conversion remounts the body, but isn't a new conversation opening.
               // Its dialog hands off focus after closing and releasing modality.
               !(
@@ -3931,23 +4007,24 @@ function ChannelWorkspace({
     [drawerContext, openPinnedMessages, pinsPanel],
   );
   const workspace = (
-    <div
+    <SplitBoard
+      channelId={currentId}
+      session={queries}
       data-channel-workspace={currentId ?? ""}
       data-reading-thread={readingThread ? "" : undefined}
       data-companion={companion ? "" : undefined}
-      // Entering a channel shows its own dock without animating the split, so
-      // its new timeline measures its final width and reuses saved geometry.
-      data-instant-split={instantSplit ? "" : undefined}
       ref={split.ref}
       style={split.style}
       className={`${styles.board} ${panelStyles.splitMotion}`}
     >
-      {current && membersOpen && (
+      {current && membersOpen && !membersCovered && (
         <ChannelMembersDialog
           key={current.id}
           session={queries}
           channelId={current.id}
           communities={communities}
+          membership={communityInvites ? membership : undefined}
+          navigator={navigator}
           // Routed Members is a navigation visit; without a navigator it is local.
           visit={!!navigator}
           close={() => setMembersOpen(false)}
@@ -4335,7 +4412,7 @@ function ChannelWorkspace({
           </>
         )}
       </PanelDock>
-    </div>
+    </SplitBoard>
   );
   return (
     // The review reads thread-tab links like the workspace.
@@ -4368,6 +4445,46 @@ function ChannelWorkspace({
       </LayerAddressContext>
       {soloMoveNotices}
     </LinkThreadTabContext>
+  );
+}
+
+/** The workspace board. Entering a channel shows its own dock without
+ * animating the split, so its new timeline measures its final width and
+ * reuses saved geometry. Session rebinding rebuilds its addressed tabs in
+ * layout effects, so the snap holds through that commit chain, not just its
+ * first (empty) render. Ending it renders the board alone, not the workspace. */
+function SplitBoard({
+  channelId,
+  session,
+  ref,
+  ...props
+}: Omit<ComponentProps<"div">, "ref"> & {
+  channelId: string | undefined;
+  session: RelaySession;
+  ref: RefObject<HTMLDivElement | null>;
+}) {
+  const [settled, setSettled] = useState<{
+    channelId: string | undefined;
+    session: RelaySession;
+  }>();
+  useLayoutEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      // Resolve the restored split before allowing subsequent user motion.
+      ref.current?.getBoundingClientRect();
+      setSettled({ channelId, session });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [channelId, session, ref]);
+  return (
+    <div
+      {...props}
+      ref={ref}
+      data-instant-split={
+        settled?.channelId !== channelId || settled?.session !== session
+          ? ""
+          : undefined
+      }
+    />
   );
 }
 

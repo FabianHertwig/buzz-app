@@ -59,6 +59,13 @@ export function isThreadTitleLine(
     !!threadTitleText(row.content, row.attachments) &&
     !row.threadRootId &&
     (startsThreads || row.replyCount > 0) &&
+    canMinimizeMessage(row)
+  );
+}
+
+/** Rows that must keep host controls, notices or their own presentation. */
+export function canMinimizeMessage(row: ChannelMessage) {
+  return (
     row.delivery !== "failed" &&
     row.delivery !== "unknown" &&
     !row.forward &&

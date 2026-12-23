@@ -1,6 +1,7 @@
 // Buzz messages in a turn's prompt as exact JSON records, the same for every
 // runtime. A protection plugin re-encodes them exactly, which is how it finds
 // each message to check, and remember, on its own.
+import { TEAM_MENTION_TAG } from "../relay/team-mentions";
 import { CONTEXT_TAG } from "../relay/context-size";
 import type { EventData } from "../relay/events";
 import { relayedFromClaim } from "../relay/relayed-from";
@@ -72,12 +73,14 @@ export function withNames<T extends { id: string; pubkey: string }>(
   };
 }
 
-/** Tags that say what a message means: who it mentions, what it quotes or
- * refers to, the thread it came from, the message it answers, its files,
- * topics and custom emoji, and how big its agent's context was when it
- * posted. Transport and runtime bookkeeping stays out. */
+/** Tags that say what a message means: who it mentions, which of them
+ * are a team its text names only by member, what it quotes or refers to,
+ * the thread it came from, the message it answers, its files, topics and
+ * custom emoji, and how big its agent's context was when it posted.
+ * Transport and runtime bookkeeping stays out. */
 const READABLE = new Set([
   "p",
+  TEAM_MENTION_TAG,
   "q",
   "e",
   "buzz:request",

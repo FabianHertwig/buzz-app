@@ -374,6 +374,9 @@ it("matches kind:0's own handle only when no verified profile overrides it", () 
   );
   expect(found.get(key(2))?.aliases).toContain("jdoe");
   expect(found.get(key(4))?.aliases).not.toContain("squat");
+  // Only a verified username can lead (README section 4 rule 3).
+  expect(found.get(key(2))).not.toHaveProperty("username");
+  expect(found.get(key(4))?.username).toBe("cy");
 });
 
 it("holds an agent from another community for every name its row has without the directory", () => {

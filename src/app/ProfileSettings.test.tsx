@@ -213,7 +213,8 @@ it("shows the checked verified name read-only and saves it", async () => {
   const name = await screen.findByLabelText("Display name");
   await waitFor(() => expect(name).toHaveValue("Verified Name"));
   expect(name).toHaveAttribute("readonly");
-  expect(screen.getByText("Name verified by Block · @verified")).toBeVisible();
+  expect(screen.getByLabelText("Username")).toHaveValue("@verified");
+  expect(screen.getByLabelText("Username")).toBeDisabled();
   expect(ensure).toHaveBeenCalledWith([viewer]);
   await user.type(
     screen.getByLabelText("Profile description (optional)"),
@@ -281,7 +282,7 @@ it("saves the checked verified name on a time zone change alone", async () => {
 
   await user.click(
     await screen.findByRole("checkbox", {
-      name: "Show my local time on my profile",
+      name: "Show on profile",
     }),
   );
   await user.click(screen.getByRole("button", { name: "Save" }));
@@ -303,7 +304,7 @@ it("keeps kind:0's names, unprotected, where the community did not admit the dev
 
   await user.click(
     await screen.findByRole("checkbox", {
-      name: "Show my local time on my profile",
+      name: "Show on profile",
     }),
   );
   await user.click(screen.getByRole("button", { name: "Save" }));
@@ -328,7 +329,7 @@ it("keeps kind:0's names when admission drops during the save", async () => {
 
   await user.click(
     await screen.findByRole("checkbox", {
-      name: "Show my local time on my profile",
+      name: "Show on profile",
     }),
   );
   vi.mocked(communityApi.inspectProfile).mockImplementation(async () => {
@@ -443,9 +444,8 @@ it("keeps the signed name when verification arrives after a name edit", async ()
 
   expect(name).toHaveValue("Verified Name");
   expect(name).toHaveAttribute("readonly");
-  expect(
-    screen.getByText("Cached verification from Block · @verified"),
-  ).toBeVisible();
+  expect(screen.getByLabelText("Username")).toHaveValue("@verified");
+  expect(screen.getByLabelText("Username")).toBeDisabled();
   await user.click(screen.getByRole("button", { name: "Save" }));
   await waitFor(() =>
     expect(publish).toHaveBeenCalledWith(
@@ -1338,7 +1338,7 @@ it("shows a profile without a time zone as sharing this device's, and records un
     { wrapper: ToastProvider },
   );
   const share = await screen.findByRole("checkbox", {
-    name: "Show my local time on my profile",
+    name: "Show on profile",
   });
   // No `tz` key yet: sharing by default will publish this device's zone.
   await waitFor(() => expect(share).toBeChecked());
@@ -1442,7 +1442,7 @@ it("records clearing a shared time zone as an opt-out", async () => {
     { wrapper: ToastProvider },
   );
   const share = await screen.findByRole("checkbox", {
-    name: "Show my local time on my profile",
+    name: "Show on profile",
   });
   await waitFor(() => expect(share).toBeChecked());
   expect(screen.getByRole("combobox", { name: "Time zone" })).toHaveTextContent(
@@ -1486,7 +1486,7 @@ it("saves after a background write already handed to the writer, from what it pu
     { wrapper: ToastProvider },
   );
   const share = await screen.findByRole("checkbox", {
-    name: "Show my local time on my profile",
+    name: "Show on profile",
   });
   await waitFor(() => expect(share).toBeChecked());
   // Sharing by default has dispatched its write; the writer has not signed it.
@@ -1550,7 +1550,7 @@ it("a saved time zone choice answers the change prompt for this device’s zone"
     { wrapper: ToastProvider },
   );
   const share = await screen.findByRole("checkbox", {
-    name: "Show my local time on my profile",
+    name: "Show on profile",
   });
   await waitFor(() => expect(share).toBeEnabled());
   expect(timeZoneAnswer("community-id")).toBeUndefined();
@@ -1579,7 +1579,7 @@ it("a time zone only save keeps kind:0's own handle", async () => {
     { wrapper: ToastProvider },
   );
   const share = await screen.findByRole("checkbox", {
-    name: "Show my local time on my profile",
+    name: "Show on profile",
   });
   await waitFor(() => expect(share).toBeChecked());
   await user.click(share);
@@ -1616,7 +1616,7 @@ it("a time zone only save keeps fields another client changed since Settings ope
     { wrapper: ToastProvider },
   );
   const share = await screen.findByRole("checkbox", {
-    name: "Show my local time on my profile",
+    name: "Show on profile",
   });
   await waitFor(() => expect(share).toBeChecked());
   // Another device edits the profile while Settings is open.
@@ -1664,7 +1664,7 @@ it("unchecking then checking a saved zone offers the saved zone again", async ()
     { wrapper: ToastProvider },
   );
   const share = await screen.findByRole("checkbox", {
-    name: "Show my local time on my profile",
+    name: "Show on profile",
   });
   await waitFor(() => expect(share).toBeChecked());
   await user.click(share);
@@ -1673,4 +1673,77 @@ it("unchecking then checking a saved zone offers the saved zone again", async ()
     "Pacific/Kiritimati",
   );
   expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+});
+
+it("locks the verified name when the relay connects after the profile loads", async () => {
+  const service = communities();
+  service.snapshot().selected = "community-id";
+  const relayListeners = new Set<() => void>();
+  let relayState: Record<string, unknown> = { status: "connecting" };
+  service.relay = {
+    subscribe: (listener: () => void) => {
+      relayListeners.add(listener);
+      return () => relayListeners.delete(listener);
+    },
+    snapshot: () => relayState,
+  } as unknown as Communities["relay"];
+  vi.spyOn(communityApi, "inspectProfile").mockResolvedValue({
+    exists: true,
+    existing: {},
+    profile: { name: "Signed Name", picture: "", about: "" },
+  });
+  const profiles = new Map([
+    [
+      viewer,
+      {
+        name: "Verified Name",
+        verified: {
+          displayName: "verified",
+          username: "verified",
+          fullName: "Verified Name",
+          issuerLabel: "Example Org",
+          verifiedAt: 1,
+          status: "checked" as const,
+          multipleIssuers: false,
+        },
+      },
+    ],
+  ]);
+
+  render(
+    <ProfileSettings
+      communities={service}
+      community={{ id: "community-id", name: "Acme" }}
+    />,
+    { wrapper: ToastProvider },
+  );
+
+  const name = await screen.findByLabelText("Display name");
+  expect(name).toHaveValue("Signed Name");
+  expect(name).not.toHaveAttribute("readonly");
+
+  act(() => {
+    relayState = {
+      status: "ready",
+      viewer,
+      scope: "community-id",
+      generation: 1,
+      session: {
+        viewer,
+        live: {
+          snapshot: () => ({ federated: true }),
+          subscribe: () => () => {},
+        },
+        profiles: {
+          snapshot: () => profiles,
+          subscribe: () => () => {},
+          ensure: vi.fn().mockResolvedValue(undefined),
+        },
+      },
+    };
+    for (const listener of relayListeners) listener();
+  });
+
+  await waitFor(() => expect(name).toHaveAttribute("readonly"));
+  expect(name).toHaveValue("Verified Name");
 });

@@ -23,6 +23,7 @@ import {
   MessageComposer,
   type MessageComposerProps,
 } from "../messages/MessageComposer";
+import { MessageBubble } from "../messages/MessageBubble";
 import { MessageRow, type MessageRowProps } from "../messages/MessageRow";
 import {
   PluginMessageBody,
@@ -49,6 +50,7 @@ import type {
   LinkPreviewSettings,
   GutterMark,
   MessageRenderer,
+  MinimizationPolicy,
   IdentityMark,
   DetailsPolicy,
   ThreadBroadcastPolicy,
@@ -113,6 +115,9 @@ export type Conversation = {
   registerAttachment(renderer: AttachmentRenderer): void;
   messages: ContributionReader<MessageRenderer>;
   registerMessage(renderer: MessageRenderer): void;
+  readonly minimizedMessages?: true;
+  minimizationPolicies?: ContributionReader<MinimizationPolicy>;
+  registerMinimizationPolicy?(policy: MinimizationPolicy): void;
   gutterMarks?: ContributionReader<GutterMark>;
   /** Optional on older hosts: plugins feature-detect before registering. */
   registerGutterMark?(mark: GutterMark): void;
@@ -166,6 +171,19 @@ export type Conversation = {
   composerDefaults: ContributionReader<ComposerDefault>;
   /** Names who a top-level composer starts addressed to; see `ComposerDefault`. */
   registerComposerDefault(value: ComposerDefault): void;
+  /** Composer defaults accept explicit sets and the latest-message source. */
+  readonly composerRecipientSets?: true;
+  /** Where Buzz tells "the viewer never posted here" from "their latest message
+   * is not loaded", and looks that message up for the latest-message source. In
+   * threads its own suggestions use it too. A failed lookup falls back to the
+   * loaded messages. A place left out may read the second as the first. */
+  readonly latestMessageLookup?: Readonly<{
+    /** Threads, and a reply's own thread opened as a branch. */
+    thread?: true;
+    /** A channel's or DM's top-level messages. */
+    channel?: true;
+    solo?: true;
+  }>;
   /** Publishes a message a send gate kept, as the same event the composer
    * would have sent, and resolves to its event id. It doesn't repeat the
    * composer's checks. Rejects when the session can't send it. */
@@ -201,7 +219,13 @@ export type Conversation = {
     };
     /** A message's body without its row: the plugin renderer that claims it,
      * or host Markdown with inline, link and code block renderers. */
-    MessageBody: (props: MessageBodyProps) => ReactNode;
+    MessageBody: ((props: MessageBodyProps) => ReactNode) & {
+      /** Older hosts ignore preview and may mount interactive plugin content. */
+      readonly supportsPreview?: true;
+    };
+    /** Noninteractive raised message surface. The caller owns placement,
+     * sizing, controls and any attachment display. Absent on older hosts. */
+    readonly MessageBubble?: typeof MessageBubble | undefined;
     /** The host's card for a preview rail's small slot: an optional tile, a
      * title, a caption, an optional status pill with `statusTone` and one
      * action. A link preview renderer can draw it to look like the host's own
@@ -299,6 +323,9 @@ export class ConversationService extends Service implements Conversation {
   // no field holds the full list.
   declare readonly messages: ContributionReader<MessageRenderer>;
   private readonly messageEntries;
+  readonly minimizedMessages = true as const;
+  readonly minimizationPolicies;
+  private readonly minimizationPolicyEntries;
   readonly gutterMarks;
   private readonly gutterMarkEntries;
   readonly tools;
@@ -328,6 +355,12 @@ export class ConversationService extends Service implements Conversation {
   readonly threadBroadcastPolicies;
   private readonly threadBroadcastPolicyEntries;
   readonly composerDefaults;
+  readonly composerRecipientSets = true as const;
+  readonly latestMessageLookup = {
+    thread: true,
+    channel: true,
+    solo: true,
+  } as const;
   private readonly composerDefaultEntries;
   private readonly tabEntries;
   private readonly workspaceEntries;
@@ -377,6 +410,12 @@ export class ConversationService extends Service implements Conversation {
         return owner && isBundledOwner(owner) ? allMessages : pluginMessages;
       },
     });
+    const policies = createContributions<MinimizationPolicy>(ctx);
+    this.minimizationPolicyEntries = policies;
+    this.minimizationPolicies = {
+      snapshot: policies.snapshot,
+      subscribe: policies.subscribe,
+    };
     const gutterMarks = createContributions<GutterMark>(ctx);
     this.gutterMarkEntries = gutterMarks;
     this.gutterMarks = {
@@ -517,8 +556,18 @@ export class ConversationService extends Service implements Conversation {
         <MessageComposer {...props} extensions={this} />
       ),
       Message,
-      MessageBody: (props: MessageBodyProps) => (
-        <PluginMessageBody {...props} extensions={this} />
+      MessageBubble,
+      MessageBody: Object.assign(
+        (props: MessageBodyProps) => (
+          <PluginMessageBody
+            {...props}
+            extensions={this}
+            navigation={
+              props.preview ? this.ctx.reflect.get("navigation") : undefined
+            }
+          />
+        ),
+        { supportsPreview: true as const },
       ),
       SmallCard,
       ReplyBranch,
@@ -689,7 +738,34 @@ export class ConversationService extends Service implements Conversation {
       typeof value.ownsSurface !== "boolean"
     )
       throw new Error("A message renderer's ownsSurface must be a boolean");
+    const { minimized } = value;
+    if (
+      minimized !== undefined &&
+      (!minimized ||
+        typeof minimized !== "object" ||
+        (minimized.badge !== undefined && !gutterComponent(minimized.badge)) ||
+        [
+          minimized.eligible,
+          minimized.title,
+          minimized.open,
+          minimized.subscribe,
+        ].some((field) => field !== undefined && typeof field !== "function"))
+    )
+      throw new Error("Invalid minimized message presentation");
     this.messageEntries.register(this.ctx, value);
+  }
+  registerMinimizationPolicy(value: MinimizationPolicy) {
+    if (
+      !value ||
+      typeof value.id !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(value.id) ||
+      typeof value.keepExpanded !== "function" ||
+      typeof value.subscribe !== "function"
+    )
+      throw new Error(
+        "A minimization policy needs an id, keepExpanded and subscribe functions",
+      );
+    this.minimizationPolicyEntries.register(this.ctx, value);
   }
   registerGutterMark(value: GutterMark) {
     if (

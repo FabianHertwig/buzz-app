@@ -992,6 +992,7 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   white-space: normal;
+  overflow-wrap: anywhere;
   font-size: var(--text-body-sm);
   line-height: var(--text-body-sm--line-height);
   letter-spacing: var(--text-body-sm--letter-spacing);
@@ -1053,6 +1054,19 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
 .indicatorLayer,
 .thinkingBadge {
   grid-area: 1 / 1;
+}
+
+/* A row's working pill or temporary clock sits before the unread dot, which
+   keeps the row's end so it stays put as either comes and goes. A tile has
+   room for one, so its indicators stack. */
+.indicatorRow {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+}
+/* Only a drawn dot takes the gap; other unread states are spoken, not seen. */
+.indicatorRow > * + .indicatorLayer > .needsYouDot {
+  margin-inline-start: var(--space-2);
 }
 
 .indicatorLayer {

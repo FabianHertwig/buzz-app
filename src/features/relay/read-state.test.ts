@@ -32,6 +32,7 @@ import {
 } from "./read-state-host";
 import { acceptReadStatePublish } from "./transport";
 import { PublishNotSent } from "./outbox";
+import { createTimingSamples } from "./timing-samples";
 import { ApiPaused } from "./http-admission";
 import vectors from "../../../tests/fixtures/read-state-vectors.json";
 
@@ -278,6 +279,76 @@ describe("durable read-state owner", () => {
     }
   });
 
+  it("reads several channels in one save, leaving out stale ones and one already read that far", async () => {
+    const f = fixture();
+    const owner = f.make();
+    const second = f.make();
+    await Promise.all([owner.ready, second.ready]);
+    await owner.read("read", 30, () => true);
+    const cut = owner.captureLocalUnreadRevision();
+    const channel = (
+      channelId: string,
+      timestamp: number,
+      valid = () => true,
+      keys = [channelId],
+    ) => ({
+      channelId,
+      timestamp,
+      keys,
+      valid,
+      fence: owner.captureLocalUnread(keys, cut),
+    });
+    const reading = [
+      channel("room", 20),
+      channel("other", 21),
+      channel("marked", 22),
+      channel("revoked", 23, () => false),
+      channel("read", 25),
+      channel("threaded", 26, () => true, ["threaded", "thread:root"]),
+    ];
+    // Another window's marks unread, saved after the click: a channel, and
+    // a thread held in one.
+    await second.markLocalUnread("marked", () => true);
+    await second.markLocalUnread("thread:root", () => true);
+    const revision = f.journal()?.revision ?? 0;
+    const { result, stale } = await owner.readChannels(reading);
+    expect(result).toMatchObject({ durability: "saved", sync: "pending" });
+    expect(stale).toEqual(["marked", "revoked", "threaded"]);
+    expect(f.journal()?.state.frontiers).toEqual({
+      read: 30,
+      room: 20,
+      other: 21,
+    });
+    expect(f.journal()?.revision).toBe(revision + 1);
+    expect(owner.localUnread("thread:root")).toBeDefined();
+  });
+  it("clears the marks under a channel read with others, even where its read position stays put", async () => {
+    const f = fixture();
+    const owner = f.make();
+    const second = f.make();
+    await Promise.all([owner.ready, second.ready]);
+    await owner.read("room", 30, () => true);
+    // Marks another window saved before the click.
+    const keys = ["room", "thread:root"];
+    for (const key of keys) await second.markLocalUnread(key, () => true);
+    const { result, stale } = await owner.readChannels([
+      {
+        channelId: "room",
+        timestamp: 25,
+        keys,
+        valid: () => true,
+        fence: owner.captureLocalUnread(keys),
+      },
+    ]);
+    expect(result).toMatchObject({ durability: "saved", sync: "local-only" });
+    expect(stale).toEqual([]);
+    expect(keys.map((key) => owner.localUnread(key))).toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(f.journal()?.state.frontiers.room).toBe(30);
+  });
+
   it("saves intent and exact signed event before publishing, then confirms the coordinate", async () => {
     const f = fixture();
     const owner = f.make();
@@ -437,7 +508,8 @@ describe("durable read-state owner", () => {
         readJournal(JSON.parse(JSON.stringify(saved)), f.key.pubkey),
       );
       now += elapsed;
-      const second = f.make({ now: () => now });
+      const publishTiming = createTimingSamples(true);
+      const second = f.make({ now: () => now, publishTiming });
       await second.ready;
       if (newerIntent) await second.read("room", 13, () => true);
       // Include marker refresh as well as explicit retry, like Retry sync.
@@ -464,6 +536,10 @@ describe("durable read-state owner", () => {
         revision,
         acceptedRevision: revision,
       });
+      // A refused retry that finds the original stored is no publish sample.
+      expect(publishTiming.samples()).toHaveLength(
+        originalStored && !newerIntent ? 0 : 1,
+      );
     },
   );
   it.each(["readback", "decode", "storage", "sign", "replacement-save"])(
@@ -3390,6 +3466,32 @@ describe("expiring unread (version 2)", () => {
       clear: T,
       baseline: 0,
     });
+  });
+
+  it("a read of several channels publishes a synced mark's clear though no read position moves, and then has nothing to write", async () => {
+    const f = fixture(T);
+    const owner = await started(f);
+    await owner.read("room", 30, () => true);
+    await owner.markLocalUnread("room", () => true);
+    await owner.flush();
+    f.setNow(T + 1);
+    const read = () =>
+      owner.readChannels([
+        {
+          channelId: "room",
+          timestamp: 25,
+          keys: ["room"],
+          valid: () => true,
+          fence: owner.captureLocalUnread(["room"]),
+        },
+      ]);
+    expect((await read()).result?.sync).toBe("pending");
+    expect(active(owner)).toBe(false);
+    await owner.flush();
+    expect(f.unread()?.["ov_c:room"]).toBeGreaterThan(T);
+    const revision = f.journal()?.revision;
+    expect((await read()).result).toBeUndefined();
+    expect(f.journal()?.revision).toBe(revision);
   });
 
   it("a captured read fence refuses a synced mark unread another window saved after the cut", async () => {

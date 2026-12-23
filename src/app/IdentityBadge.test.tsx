@@ -79,3 +79,37 @@ it("captions the shortened key as the Buzz ID and offers to copy the full one", 
   fireEvent.click(copy);
   expect(onCopy).toHaveBeenCalledTimes(1);
 });
+
+it("defers WebGL reflection setup past initial mount and cancels it on unmount", () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("WebGLRenderingContext", class {});
+  const getContext = vi
+    .spyOn(HTMLCanvasElement.prototype, "getContext")
+    .mockReturnValue(null);
+  try {
+    const view = render(
+      <IdentityBadge viewer={viewer} name="Fern" onCopy={vi.fn()}>
+        {() => null}
+      </IdentityBadge>,
+    );
+    expect(getContext).not.toHaveBeenCalled();
+
+    // Unmounting before the deferred frame cancels setup completely.
+    view.unmount();
+    act(() => {
+      vi.runAllTimers();
+    });
+    expect(getContext).not.toHaveBeenCalled();
+
+    // Staying mounted initializes WebGL after the initial frame + task.
+    renderBadge();
+    expect(getContext).not.toHaveBeenCalled();
+    act(() => {
+      vi.runAllTimers();
+    });
+    expect(getContext).toHaveBeenCalledWith("webgl", expect.any(Object));
+  } finally {
+    getContext.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});

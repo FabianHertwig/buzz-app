@@ -12,7 +12,9 @@ import {
 import type { Agent, AgentAttention } from "../../features/agents/service";
 import type { AttentionValue } from "../../features/agents/attention";
 import { GitHubError, type GitHubCli } from "./gh";
+import { createManualChecks } from "./manual-checks";
 import { createPullStates } from "./pull-states";
+import { gitHubPulls } from "./service";
 import { POLL_MS, watchPulls } from "./watcher";
 import { QUIET_MS, SPACING_MS } from "./watch";
 import { savePolicy } from "./authors";
@@ -313,7 +315,11 @@ function setup(
     },
     effect: (fn: () => () => void) => disposers.push(fn()),
   } as unknown as Context;
-  watchPulls(ctx, states, github as unknown as GitHubCli, present);
+  const manual = createManualChecks();
+  watchPulls(ctx, states, github as unknown as GitHubCli, {
+    present,
+    isManual: manual.has,
+  });
   const tool = tools[0] as AddedTool;
   const call = (
     args: Record<string, unknown>,
@@ -354,6 +360,8 @@ function setup(
     listings: () =>
       github.mock.calls.filter(([, variables]) => !("ids" in variables)).length,
     states,
+    /** What other plugins use. */
+    pulls: gitHubPulls(states, undefined, manual),
     gh: (value: Pull | null) => {
       gh = value;
     },
@@ -661,6 +669,24 @@ describe("github_watch_pr", () => {
     app.dispose();
   });
 
+  it("tells CI passed once only a check another plugin named is pending", async () => {
+    const app = setup();
+    const release = app.pulls.addManualChecks(["review-gate"]);
+    const gate = { name: "review-gate", conclusion: null };
+    const build = (conclusion: string | null) =>
+      answer({ checks: [{ name: "build", conclusion }, gate] });
+    app.gh(build(null));
+    await app.call({ url });
+    app.gh(build("SUCCESS"));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    const passed = `CI passed on 111111111 for ${url}.\nStill waiting on a person:\n> review-gate`;
+    expect(app.texts()).toEqual([passed]);
+    // So does the answer to an agent that starts watching then.
+    expect(await app.call({ url }, false, "b".repeat(64))).toContain(passed);
+    release();
+    app.dispose();
+  });
+
   it("wakes on the way to merging: conflicts, then ready, then leaving the merge queue", async () => {
     const app = setup();
     const green = { checks: [{ name: "unit", conclusion: "SUCCESS" }] };
@@ -810,6 +836,41 @@ describe("github_watch_pr", () => {
     );
     await vi.advanceTimersByTimeAsync(0);
     expect(next.woke).toHaveBeenCalledTimes(1);
+    next.dispose();
+  });
+
+  it("tells that CI finished when the failed check was the first one listed", async () => {
+    const gate = { name: "gate", conclusion: "FAILURE" };
+    const app = setup(answer({ checks: [gate] }));
+    expect(await app.call({ url })).toContain("Already there:\nCI failed");
+    // It may be the only check, so nothing more is told of it alone.
+    await vi.advanceTimersByTimeAsync(SPACING_MS + POLL_MS);
+    app.gh(answer({ checks: [gate, { name: "unit", conclusion: null }] }));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(app.woke).not.toHaveBeenCalled();
+    app.gh(answer({ checks: [gate, { name: "unit", conclusion: "SUCCESS" }] }));
+    await vi.advanceTimersByTimeAsync(2 * SPACING_MS);
+    expect(app.woke.mock.calls.map(([, wake]) => wake.text)).toEqual([
+      expect.stringMatching(/^CI finished .*\n> gate$/),
+    ]);
+    app.dispose();
+  });
+
+  it("tells after a restart that CI finished, when a failure was told before it", async () => {
+    const gate = { name: "gate", conclusion: "FAILURE" };
+    const app = setup(answer({ checks: [{ name: "unit", conclusion: null }] }));
+    await app.call({ url });
+    app.gh(answer({ checks: [gate, { name: "unit", conclusion: null }] }));
+    await vi.advanceTimersByTimeAsync(POLL_MS);
+    expect(app.woke).toHaveBeenCalledTimes(1);
+    app.dispose();
+    const next = setup(
+      answer({ checks: [gate, { name: "unit", conclusion: "SUCCESS" }] }),
+    );
+    await vi.advanceTimersByTimeAsync(SPACING_MS + POLL_MS);
+    expect(next.woke.mock.calls.map(([, wake]) => wake.text)).toEqual([
+      expect.stringMatching(/^CI finished .*\n> gate$/),
+    ]);
     next.dispose();
   });
 

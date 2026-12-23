@@ -704,7 +704,9 @@ async function run(
       });
     case "wake_cancel":
       return {
-        cancelled: attention.cancelWake(required(args, "wake"), scoped),
+        cancelled: attention.cancelWakeSaved
+          ? await attention.cancelWakeSaved(required(args, "wake"), scoped)
+          : attention.cancelWake(required(args, "wake"), scoped),
       };
     default:
       throw new Error(`No tool ${name}`);

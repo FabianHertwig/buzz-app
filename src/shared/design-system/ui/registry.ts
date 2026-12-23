@@ -687,7 +687,8 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
     name: "Avatar",
     purpose:
       "Show a person or agent with an image or stable fallback. Use a circle for a person and a squircle for an agent, based on identity data supplied by the caller.",
-    behavior: "Base UI Avatar.",
+    behavior:
+      "Base UI Avatar. Optional animation plays one decoded animation over the still, which stays mounted and crossfades back when the play ends.",
     variants: [
       "tiny",
       "compact",
@@ -820,6 +821,7 @@ export const COMPONENTS: readonly ComponentDefinition[] = [
       "resolved preview",
       "avatar",
       "loading",
+      "muted",
       "unresolved",
     ],
     status: "proposed",

@@ -34,6 +34,7 @@ import {
   MenuIcon,
   MenuItem,
   MenuSeparator,
+  useValueAtMenuOpen,
 } from "../../shared/design-system/ui/Menu";
 import { ToastNotice } from "../../shared/design-system/ui/Toast";
 import { DotsThreeIcon } from "../../shared/design-system/icons";
@@ -46,10 +47,12 @@ import {
   recoverSidebarFocus,
 } from "./sidebar-focus-recovery";
 import { soloSuccessor } from "./solo-successor";
+import { HeldMenuActions, offeredAction } from "./HeldMenuActions";
 import type {
   SoloCardProps,
   SoloConversationLinkProps,
   SoloConversationProps,
+  SoloRegionAction,
 } from "./solo-navigation-contract";
 import rowStyles from "../../bundled/channels/SoloWorkspaces.module.css";
 import styles from "./SoloDestination.module.css";
@@ -94,12 +97,10 @@ export function RegionConversation(props: SoloConversationProps) {
   const instanceId = useId();
   const root = useRef<HTMLDivElement>(null);
   const restoreRename = useRef(false);
-  const afterClose = useRef<() => void>(undefined);
-  const chosen = useRef(false);
+  const chosen = useRef<SoloRegionAction>(undefined);
   const chosenItem = useRef<HTMLElement>(null);
   const openMenu = useCallback(() => {
-    afterClose.current = undefined;
-    chosen.current = false;
+    chosen.current = undefined;
     chosenItem.current = null;
   }, []);
   useLayoutEffect(() => openMenu, [openMenu]);
@@ -173,35 +174,13 @@ export function RegionConversation(props: SoloConversationProps) {
             : undefined
         }
       />
-      {!!props.menuActions?.length && (
-        <>
-          <MenuSeparator />
-          <MenuGroup>
-            {props.menuActions.map((action) => (
-              <MenuItem
-                key={action.id}
-                onClick={(event) => {
-                  chosen.current = true;
-                  chosenItem.current = event.currentTarget;
-                  afterClose.current = () => {
-                    if (!active()) return;
-                    try {
-                      void Promise.resolve(action.onSelect()).catch(() => {
-                        if (active()) setError("The action could not run.");
-                      });
-                    } catch {
-                      setError("The action could not run.");
-                    }
-                  };
-                }}
-              >
-                <MenuIcon>{action.icon}</MenuIcon>
-                {action.label}
-              </MenuItem>
-            ))}
-          </MenuGroup>
-        </>
-      )}
+      <PluginMenuActions
+        actions={props.menuActions}
+        choose={(action, item) => {
+          chosen.current = action;
+          chosenItem.current = item;
+        }}
+      />
     </>
   );
   const sourceSelected = props.selected !== undefined;
@@ -233,9 +212,9 @@ export function RegionConversation(props: SoloConversationProps) {
     openMenu,
     closeMenu(popup) {
       if (!popup?.contains(chosenItem.current)) return;
-      const action = afterClose.current;
-      afterClose.current = undefined;
-      if (!action || !root.current?.isConnected || !active()) return;
+      const choice = chosen.current;
+      chosenItem.current = null;
+      if (!choice || !root.current?.isConnected || !active()) return;
       const current = document.activeElement;
       if (
         current !== document.body &&
@@ -244,7 +223,16 @@ export function RegionConversation(props: SoloConversationProps) {
       )
         return;
       (focusTarget() || undefined)?.focus({ preventScroll: true });
-      action();
+      // The plugin can withdraw the action while the menu closes.
+      const action = offeredAction(props.menuActions, choice);
+      if (!action) return;
+      try {
+        void Promise.resolve(action.onSelect()).catch(() => {
+          if (active()) setError("The action could not run.");
+        });
+      } catch {
+        setError("The action could not run.");
+      }
     },
   };
   return (
@@ -294,6 +282,35 @@ export function RegionConversation(props: SoloConversationProps) {
         <ToastNotice title={error} onDismiss={() => setError(undefined)} />
       )}
     </div>
+  );
+}
+
+function PluginMenuActions({
+  actions,
+  choose,
+}: {
+  actions: readonly SoloRegionAction[] | undefined;
+  choose(action: SoloRegionAction, item: HTMLElement): void;
+}) {
+  if (!useValueAtMenuOpen(actions)?.length) return null;
+  return (
+    <>
+      <MenuSeparator />
+      <MenuGroup>
+        <HeldMenuActions actions={actions}>
+          {(saved, offered) => (
+            <MenuItem
+              key={saved.id}
+              disabled={!offered}
+              onClick={(event) => choose(saved, event.currentTarget)}
+            >
+              <MenuIcon>{saved.icon}</MenuIcon>
+              {saved.label}
+            </MenuItem>
+          )}
+        </HeldMenuActions>
+      </MenuGroup>
+    </>
   );
 }
 

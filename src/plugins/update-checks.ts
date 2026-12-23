@@ -1,5 +1,5 @@
 import { gitScope } from "./git-scope";
-import { samePluginRelease } from "./same-release";
+import { grantsMoreProcessAgentEnv, samePluginRelease } from "./same-release";
 import type {
   ImportPreview,
   PluginImports,
@@ -65,7 +65,8 @@ export function pluginUpdateAvailable(snapshot: Snapshot, plugin: PluginInfo) {
     !!result &&
     !result.error &&
     result.release !== undefined &&
-    !samePluginRelease(result.release, plugin)
+    (!samePluginRelease(result.release, plugin) ||
+      grantsMoreProcessAgentEnv(result.candidate, plugin))
   );
 }
 

@@ -28,6 +28,7 @@ const test = base.extend({
   diagnostics: [false, { scope: "worker" }],
   installOnlyRecommendations: [[], { scope: "worker" }],
   relayPolicy: [undefined, { scope: "worker" }],
+  publisherCatalog: [null, { scope: "worker" }],
   compiledApp: [buildApp, { scope: "worker" }],
   directorySize: [35, { option: true }],
   app: async ({ compiledApp, page, context, directorySize }, use) => {
@@ -1098,4 +1099,46 @@ test.describe("large recipient directory", () => {
       page.getByRole("button", { name: "Remove Person 500", exact: true }),
     ).toBeVisible();
   });
+});
+
+test("a To chip previews its person on hover and opens their profile over the page", async ({
+  page,
+  app,
+}) => {
+  await open(page, app);
+  await page.getByRole("option", { name: "Avery Chen", exact: true }).click();
+  const recipients = page.getByRole("combobox", { name: "Message recipients" });
+  // Choosing keeps the list open for the next person; resting on the new chip
+  // still shows who they are.
+  await expect(recipients).toHaveAttribute("aria-expanded", "true");
+  const chip = page.getByRole("button", { name: "Avery Chen", exact: true });
+  await chip.hover();
+  const preview = page.getByRole("dialog", {
+    name: "Avery Chen profile preview",
+  });
+  await expect(preview).toBeVisible();
+  await expect(recipients).toHaveAttribute("aria-expanded", "true");
+  // Below the chip, clear of the chips after it.
+  const chipBox = await chip.boundingBox();
+  const previewBox = await preview.boundingBox();
+  expect(previewBox.y).toBeGreaterThanOrEqual(chipBox.y + chipBox.height);
+  await chip.click();
+  const profile = page.getByRole("dialog", { name: "Profile", exact: true });
+  await expect(profile).toBeVisible();
+  await profile.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(profile).toHaveCount(0);
+  // The keyboard reaches the same profile from the To field.
+  await recipients.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect(chip).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(profile).toBeVisible();
+  await profile.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(profile).toHaveCount(0);
+  // Still addressed to Avery: opening the profile chose nobody else.
+  await expect(
+    page.getByRole("textbox", { name: "Message Avery Chen", exact: true }),
+  ).toBeVisible();
+  expect(app.commands).toHaveLength(0);
+  expect(app.errors.unexplained()).toEqual([]);
 });

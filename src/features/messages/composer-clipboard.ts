@@ -7,12 +7,16 @@ import { parseBuzzLink } from "../navigation/buzz-links";
 import { profileKey, profileTarget } from "../profiles/target";
 import { safeLinkUrl, scanMarkdown } from "../relay/message-content";
 import { foldName } from "../search/person-match";
+import type { MentionRecipient } from "./mention-draft";
 import { pastedHandles } from "./pasted-handles";
 import { unmentionableRanges } from "./pasted-mentions";
+import { copiedTeam } from "./team-chips";
 import {
   composerSchema,
+  composerTeam,
   projectComposerDocument,
   readComposerSnapshot,
+  type ComposerTeam,
 } from "./composer-document";
 import {
   composerMarkdown,
@@ -26,14 +30,23 @@ import {
   spoilerDelimiter,
 } from "./selection-copy";
 
-/** The identity locator a whole source is: `[@Name](nostr:npub…)`. */
+/** A profile URL needs `nostr`, possibly written with character references. */
+export const mayHaveIdentityLink = (text: string) =>
+  /nostr|&#?[a-zA-Z0-9]+;/.test(text);
+
+/** The identity locator a whole source is: `[@Name](nostr:npub…)`, or
+ * `[@.Name](…)` for a name given without notifying them. */
 export function identityLink(
   source: string,
-): { pubkey: string; name: string } | undefined {
+): { pubkey: string; name: string; quiet?: true } | undefined {
+  if (!mayHaveIdentityLink(source)) return;
   const link = markdownLink(source);
   const pubkey = link && profileKey(link.href);
-  const name = link?.label.replace(/^@/, "");
-  return pubkey && name ? { pubkey, name } : undefined;
+  const quiet = !!link?.label.startsWith("@.");
+  const name = link?.label.replace(quiet ? /^@\./ : /^@/, "");
+  return pubkey && name
+    ? { pubkey, name, ...(quiet ? { quiet: true as const } : {}) }
+    : undefined;
 }
 
 /** Read labels with Markdown semantics, including escapes and entities. */
@@ -110,6 +123,23 @@ const serializer = new DOMSerializer(
     list_item: () => ["li", 0],
     hard_break: () => ["br"],
     token: (node) => {
+      // A team keeps its members for this app's paste, which vets each one
+      // as it does a pasted identity link.
+      const team = composerTeam(node.attrs.team, node.attrs.source);
+      if (team)
+        return [
+          "span",
+          {
+            "data-buzz-team": copiedTeam(team.members, team.name),
+          },
+          team.members.map(({ name }) => `@${name}`).join(" "),
+        ];
+      // A quiet name keeps its identity for this app's paste, which restores
+      // it as a quiet name rather than promoting the link to a recipient.
+      const quiet = node.attrs.reference;
+      const href = quiet && profileTarget(quiet.pubkey);
+      if (href)
+        return ["a", { href, "data-buzz-quiet": "" }, `@.${quiet.name}`];
       const link = tokenLink(node);
       return link
         ? ["a", { href: link.href }, link.label]
@@ -131,6 +161,9 @@ function humanised(node: EditorNode): EditorNode {
   if (node.type.name === "token") {
     if (node.attrs.semantic)
       return composerSchema.text(node.attrs.source, node.marks);
+    // A quiet name pastes back as one, as a typed `@.Name` does.
+    if (node.attrs.reference)
+      return composerSchema.text(`@.${node.attrs.reference.name}`, node.marks);
     const link = node.attrs.recipient ? undefined : tokenLink(node);
     const buzz = link && parseBuzzLink(link.href);
     return link &&
@@ -247,6 +280,8 @@ export function buzzCopyDocument(
   html: string,
   mode: ComposerMarkdownMode = "chat",
   renderImages = false,
+  quiet = true,
+  acceptTeam?: AcceptTeam,
 ): EditorNode | undefined {
   if (!html.includes("data-buzz-copy")) return;
   const copy = new DOMParser()
@@ -254,15 +289,42 @@ export function buzzCopyDocument(
     .querySelector("[data-buzz-copy]");
   return (
     (copy &&
-      sourced(copyDocument(copy, undefined, mode), mode, renderImages)) ??
+      sourced(
+        copyDocument(copy, undefined, mode, quiet),
+        mode,
+        renderImages,
+        acceptTeam,
+      )) ??
     undefined
   );
+}
+
+/** What a copied team chip pastes as: the team, when the clipboard's names
+ * and keys can be trusted to be it; else the members to tag, one chip each.
+ * Without it, or with no members, the chip pastes as its `@name` text. */
+type AcceptTeam = (
+  team: ComposerTeam,
+) => ComposerTeam | readonly MentionRecipient[];
+
+function pastedTeam(node: EditorNode, accept?: AcceptTeam) {
+  if (node.type !== composerSchema.nodes.token || !node.attrs.team) return;
+  const team = composerTeam(node.attrs.team, node.attrs.source);
+  const kept = (team && accept?.(team)) ?? [];
+  const chip = (attrs: object) =>
+    node.type.create({ ...attrs, editAsText: false }, null, node.marks);
+  if ("members" in kept) return [chip({ source: `@${kept.name}`, team: kept })];
+  if (!kept.length) return [composerSchema.text(node.attrs.source, node.marks)];
+  return kept.flatMap((recipient, index) => [
+    ...(index ? [composerSchema.text(" ", node.marks)] : []),
+    chip({ source: `@${recipient.name}`, recipient }),
+  ]);
 }
 
 function sourced(
   node: EditorNode,
   mode: ComposerMarkdownMode,
   renderImages: boolean,
+  acceptTeam?: AcceptTeam,
 ): EditorNode | null {
   if (node.isText || (mode === "document" && node.type.name === "hard_break"))
     return node;
@@ -302,6 +364,7 @@ function sourced(
     )
       return parsed.firstChild;
   }
+  if (node.attrs.reference) return node;
   // The schema refuses empty text nodes; a leaf without text contributes none.
   if (node.isLeaf)
     return node.textContent
@@ -310,7 +373,10 @@ function sourced(
   return node.copy(
     Fragment.fromArray(
       node.content.content.flatMap(
-        (child) => sourced(child, mode, renderImages) ?? [],
+        (child) =>
+          pastedTeam(child, acceptTeam) ??
+          sourced(child, mode, renderImages, acceptTeam) ??
+          [],
       ),
     ),
   );

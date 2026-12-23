@@ -180,6 +180,37 @@ it("adds Bestie to one channel, or to all after asking, and reports what didn't 
   );
 });
 
+it("shows an addition the membership authority must decide as a visible receipt, not a failure, until the roster shows it", async () => {
+  const user = userEvent.setup();
+  const channels = [channel("alpha", [YOU])];
+  const { value, add } = session(channels);
+  // NIP-MA: the relay stored the request; nobody joined yet.
+  add.mockImplementation((async () => "requested") as never);
+  const { rerender } = render(
+    <PrivateChannels session={value} bestie={BESTIE} />,
+  );
+  await user.click(screen.getByRole("button", { name: "Choose…" }));
+  await user.click(await screen.findByRole("menuitem", { name: "#alpha" }));
+  const asked = () =>
+    screen.queryByText(
+      (_, node) =>
+        node?.getAttribute("role") !== "status" &&
+        node?.parentElement?.getAttribute("role") === "status" &&
+        !!node.textContent?.includes("#alpha"),
+    );
+  expect(await screen.findByText(/Requested for #alpha/)).toBeVisible();
+  expect(asked()).toBeVisible();
+  expect(screen.queryByRole("alert")).toBeNull();
+  // The authority applies it, and later removes Bestie: the old receipt must
+  // not come back.
+  channels[0] = channel("alpha", [YOU, BESTIE]);
+  rerender(<PrivateChannels session={value} bestie={BESTIE} />);
+  expect(asked()).toBeNull();
+  channels[0] = channel("alpha", [YOU]);
+  rerender(<PrivateChannels session={value} bestie={BESTIE} />);
+  expect(asked()).toBeNull();
+});
+
 it("stops adding a Bestie that changed partway through Add to all", async () => {
   const user = userEvent.setup();
   const { value, add } = session([

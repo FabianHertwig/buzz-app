@@ -28,7 +28,13 @@ import { soloChatLinkMessage } from "../solo/share";
 import { MessageMarkdown } from "../messages/MessageMarkdown";
 import { useReferenceDirectory } from "../messages/ReferenceText";
 import { ConversationPresentation } from "./ConversationPresentation";
-import { LinkThreadTabContext } from "./LinkLabelContext";
+import {
+  LinkAccessibleNameContext,
+  LinkDescriptionContext,
+  LinkThreadTabContext,
+} from "./LinkLabelContext";
+import type { RelaySession } from "../relay/session";
+import { useContext, useEffect, useState } from "react";
 
 afterEach(() => {
   cleanup();
@@ -213,6 +219,109 @@ it("reports a clipboard failure and allows an explicit retry", async () => {
   expect(await screen.findByText("Link copied")).toBeInTheDocument();
   expect(write).toHaveBeenCalledTimes(2);
   expect(onOpenLink).not.toHaveBeenCalled();
+});
+
+it("keeps one anchor while its renderer names it, and opens its menu on the first right-click", async () => {
+  const user = userEvent.setup();
+  let setStatus: (status: string) => void = () => {};
+  const Reporting = () => {
+    const describe = useContext(LinkDescriptionContext);
+    const rename = useContext(LinkAccessibleNameContext);
+    const [status, set] = useState("Checking");
+    setStatus = set;
+    useEffect(() => {
+      describe?.(status);
+      return () => describe?.(undefined);
+    }, [describe, status]);
+    useEffect(() => {
+      rename?.("Pull request 7");
+      return () => rename?.(undefined);
+    }, [rename]);
+    return <span>project#7</span>;
+  };
+  const renderers = [{ ...entry, component: Reporting }];
+  const registry = { snapshot: () => renderers, subscribe: () => () => {} };
+  const session = {
+    unread: undefined,
+    channels: { list: () => ({ channels: [] }), subscribeList: () => () => {} },
+  } as unknown as RelaySession;
+  render(
+    <ToastProvider>
+      <MessageLink
+        url={url}
+        registry={registry}
+        onOpenLink={() => true}
+        session={session}
+      />
+    </ToastProvider>,
+  );
+  const anchor = screen.getByRole("link", { name: "Pull request 7" });
+  expect(anchor).toHaveAttribute("aria-description", "Checking");
+  anchor.focus();
+  act(() => setStatus("Open"));
+  expect(anchor).toHaveAttribute("aria-description", "Open");
+  // No hover first: the first right-click opens the menu on the same anchor.
+  fireEvent.contextMenu(anchor);
+  await screen.findByRole("menu");
+  expect(
+    screen.getByRole("link", { name: "Pull request 7", hidden: true }),
+  ).toBe(anchor);
+  await user.keyboard("{Escape}");
+  await waitFor(() =>
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
+  );
+  expect(anchor).toHaveFocus();
+  expect(anchor).toHaveAttribute("aria-description", "Open");
+});
+
+it("opens the context menu with a long press", async () => {
+  vi.useFakeTimers();
+  try {
+    const { anchor } = mount();
+    fireEvent.touchStart(anchor, { touches: [{ clientX: 10, clientY: 10 }] });
+    await act(() => vi.advanceTimersByTimeAsync(500));
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    expect(screen.getByRole("link", { hidden: true })).toBe(anchor);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the menu mounted through dismissal after Shift+F10 so panel items open", async () => {
+  const user = userEvent.setup();
+  const onOpenLink = vi.fn(() => true);
+  const panel = {
+    key: "test.panel",
+    linkMenu: { label: "Open in side panel" },
+  };
+  const panels = {
+    resolve: () => panel,
+    subscribe: () => () => {},
+  };
+  const emptyRenderers: [] = [];
+  const registry = {
+    snapshot: () => emptyRenderers,
+    subscribe: () => () => {},
+  };
+  render(
+    <ToastProvider>
+      <MessageLink
+        url={url}
+        registry={registry}
+        panels={panels as never}
+        canOpenLink={() => true}
+        onOpenLink={onOpenLink}
+      />
+    </ToastProvider>,
+  );
+  const anchor = screen.getByRole("link");
+  anchor.focus();
+  fireEvent.keyDown(anchor, { key: "F10", shiftKey: true });
+  const item = await screen.findByRole("menuitem", {
+    name: "Open in side panel",
+  });
+  await user.click(item);
+  await waitFor(() => expect(onOpenLink).toHaveBeenCalledWith(url));
 });
 
 const messageId = "a".repeat(64);

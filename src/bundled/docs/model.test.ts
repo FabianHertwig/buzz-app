@@ -326,6 +326,21 @@ describe("channel orchestration", () => {
     ).rejects.toThrow(/ownership could not be verified/);
     expect(f.channels.size).toBe(before);
   });
+  it("stops a creating agent's doc when its addition is requested of the membership authority, instead of publishing as a member", async () => {
+    const f = await fixture();
+    f.storeMembershipsForAuthority();
+    await expect(
+      f
+        .tool("doc_set")
+        .call(
+          f.client(f.ned),
+          {},
+          { id: crypto.randomUUID(), title: "Plan", text: "Work" },
+        ),
+    ).rejects.toThrow(/requested/);
+    // The agent never got to publish a revision.
+    expect(f.revisions.length).toBe(0);
+  });
   it("does not regrant revoked agent access on reads", async () => {
     const f = await fixture(),
       doc = f.seed("Plan", "Selected access");

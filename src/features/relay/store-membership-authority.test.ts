@@ -1,12 +1,13 @@
 import { assert, expect, it, vi } from "vitest";
 import type { LiveCallbacks } from "./live";
-import type { RelayEvent } from "./events";
-import type { HeadPersistence } from "./persistence";
+import type { ReadFilter, RelayEvent } from "./events";
+import type { HeadPersistence, SavedHead } from "./persistence";
 import { mergeEvents } from "./channel-roster-persistence";
 import type { OutgoingEvent } from "./outbox";
 import { matchesEvent } from "./projection";
 import { createRelaySession } from "./session";
 import {
+  bounds,
   cachedRoster,
   flush,
   keypair,
@@ -40,6 +41,42 @@ const list: RelayEvent = signed(authority, {
     ["p", viewer.pubkey, "", "member"],
   ],
 });
+
+/** The channel's saved history: a message and the bounds of its head page. */
+const history = [
+  message(authority, channel, "saved history", 1_700_000_050),
+  bounds(relay, channel, "head", { has_more: false, next_cursor: null }),
+];
+
+/** Saved history and media, to see what a revocation deletes. */
+function savedState(seed: readonly RelayEvent[] = []) {
+  const saved = writableRoster(relay.pubkey, seed);
+  const persistence = {
+    read: async () => [
+      {
+        channelId: channel,
+        savedAt: Date.now(),
+        events: [...history],
+        profiles: [],
+      },
+    ],
+    roster: saved,
+    writeStartup: async () => {},
+    write: async () => {},
+    remove: vi.fn(async () => {}),
+    retain: vi.fn(async (_ids: readonly string[]) => {}),
+    clear: async () => {},
+    close: () => {},
+  } satisfies HeadPersistence;
+  return {
+    persistence,
+    saved,
+    channelMedia: {
+      forget: vi.fn(async () => {}),
+      retain: vi.fn(async (_ids: readonly string[]) => {}),
+    },
+  };
+}
 
 it("lists a channel whose authority signs its roster", async () => {
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
@@ -336,14 +373,179 @@ it("drops a grant when the only list a scan returns is signed by another key", a
   }
 });
 
-it("follows a handoff that removed the viewer to the list that adds them back", async () => {
-  const next = keypair(),
-    added = keypair();
+it("keeps a channel's access and windows while a list that still names the viewer is in transition", async () => {
+  const { persistence, channelMedia } = savedState();
+  const next = keypair();
+  // A handoff that still lists the viewer, whose successor can't be read: the
+  // channel is in transition, but the held list names the viewer.
+  const events = [
+    metadata(relay, channel, "decided", 1_700_000_300, [
+      ["private"],
+      ["t", "stream"],
+      ["membership_authority", next.pubkey],
+    ]),
+    signed(authority, {
+      kind: 39002,
+      content: "",
+      created_at: 1_700_000_200,
+      tags: [
+        ...list.tags.filter(([name]) => name !== "valid_until"),
+        ["membership_authority", next.pubkey],
+      ],
+    }),
+  ];
+  const served = readerOf(
+    () => events,
+    (filters) => {
+      if (
+        (filters as readonly ReadFilter[]).some((f) =>
+          f.authors?.includes(next.pubkey),
+        )
+      )
+        throw new Error("relay unavailable");
+    },
+  );
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      membershipAuthority: true,
+      media: () => undefined,
+      query: served,
+    },
+    { persistence, channelMedia },
+  );
+  const channels = owner.session.channels;
+  try {
+    channels.ensureList();
+    await vi.waitFor(() => expect(channels.list().status).toBe("ready"));
+    channels.ensure(channel);
+    await vi.waitFor(() =>
+      expect(channels.membership?.(channel)?.status).toBe("transition"),
+    );
+    for (let tick = 0; tick < 10; tick++) await flush();
+    // Access isn't withheld for the status: the list names the viewer.
+    expect(channels.get?.(channel)).toBeDefined();
+    expect(channels.list().channels.map(({ id }) => id)).toEqual([channel]);
+    expect(channels.window(channel).status).not.toBe("idle");
+    expect(persistence.remove).not.toHaveBeenCalled();
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("clears a channel's saved history when a handoff's roster omits the viewer, and restores them from a later list that names them", async () => {
+  const next = keypair();
+  const { persistence, channelMedia } = savedState();
+  let events: RelayEvent[] = [list, decided];
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      membershipAuthority: true,
+      media: () => undefined,
+      query: async (filters) =>
+        filters.flatMap((filter) =>
+          events
+            .filter((event) => matchesEvent(event, filter))
+            .slice(0, filter.limit),
+        ),
+    },
+    { persistence, channelMedia },
+  );
+  const channels = owner.session.channels;
+  try {
+    channels.ensureList();
+    await vi.waitFor(() => expect(channels.list().status).toBe("ready"));
+    // The authority handed off, removing the viewer, and the next authority
+    // has published nothing: the handoff is the list, and it omits the viewer.
+    const handedOff = [
+      metadata(relay, channel, "decided", 1_700_000_300, [
+        ["private"],
+        ["t", "stream"],
+        ["membership_authority", next.pubkey],
+      ]),
+      signed(authority, {
+        kind: 39002,
+        content: "",
+        created_at: 1_700_000_200,
+        tags: [
+          ...list.tags.filter(
+            ([name, value]) =>
+              name !== "valid_until" && value !== viewer.pubkey,
+          ),
+          ["membership_authority", next.pubkey],
+        ],
+      }),
+    ];
+    events = handedOff;
+    await channels.resolve?.([channel], { consistency: "strong" });
+    // Removal as on any channel: history and media go, agents are told.
+    await vi.waitFor(() => {
+      expect(persistence.remove).toHaveBeenCalledWith(channel);
+      expect(channelMedia.forget).toHaveBeenCalledWith([channel]);
+    });
+    expect(channels.get?.(channel)).toBeUndefined();
+    expect(channels.revoked?.(channel)).toBe(true);
+    expect(owner.session.agentMessageAccess(viewer.pubkey, { channel })).toBe(
+      "denied",
+    );
+    // A later list that names the viewer restores them through the ordinary
+    // path.
+    events = [
+      ...handedOff,
+      signed(next, {
+        kind: 39002,
+        content: "",
+        created_at: 1_700_000_400,
+        tags: list.tags.filter(([name]) => name !== "valid_until"),
+      }),
+    ];
+    await channels.resolve?.([channel], { consistency: "strong" });
+    await vi.waitFor(() =>
+      expect(channels.get?.(channel)).toMatchObject({
+        membershipAuthority: next.pubkey,
+      }),
+    );
+    expect(channels.revoked?.(channel)).toBe(false);
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("doesn't mark a channel removed when the writer's first answer is only its private metadata", async () => {
+  const { persistence, channelMedia } = savedState();
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      membershipAuthority: true,
+      media: () => undefined,
+      query: readerOf(() => [decided]),
+    },
+    { persistence, channelMedia },
+  );
+  const channels = owner.session.channels;
+  try {
+    await channels
+      .settleMembership?.([channel], { consistency: "strong" })
+      .catch(() => {});
+    expect(channels.revoked?.(channel)).toBe(false);
+    expect(persistence.remove).not.toHaveBeenCalled();
+    expect(channelMedia.forget).not.toHaveBeenCalled();
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("deletes saved history when the next authority's first list omits the viewer, within one read", async () => {
+  const next = keypair();
+  const { persistence, channelMedia } = savedState();
   const roster = (
     signer: ReturnType<typeof keypair>,
     created_at: number,
-    extra: readonly string[][] = [],
-    withViewer = true,
+    extra: readonly string[][],
+    withViewer: boolean,
   ): RelayEvent =>
     signed(signer, {
       kind: 39002,
@@ -357,48 +559,49 @@ it("follows a handoff that removed the viewer to the list that adds them back", 
         ...extra,
       ],
     });
+  const handedOff = metadata(relay, channel, "decided", 1_700_000_300, [
+    ["private"],
+    ["t", "stream"],
+    ["membership_authority", next.pubkey],
+  ]);
+  // The handoff still names the viewer, so access holds while the next
+  // authority's list is owed.
+  const handoff = roster(
+    authority,
+    1_700_000_200,
+    [["membership_authority", next.pubkey]],
+    true,
+  );
   let events: RelayEvent[] = [list, decided];
-  const owner = createRelaySession({
-    viewer: viewer.pubkey,
-    relayAuthor: relay.pubkey,
-    membershipAuthority: true,
-    media: () => undefined,
-    query: async (filters) =>
-      filters.flatMap((filter) =>
-        events
-          .filter((event) => matchesEvent(event, filter))
-          .slice(0, filter.limit),
-      ),
-  });
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      membershipAuthority: true,
+      media: () => undefined,
+      query: async (filters) =>
+        filters.flatMap((filter) =>
+          events
+            .filter((event) => matchesEvent(event, filter))
+            .slice(0, filter.limit),
+        ),
+    },
+    { persistence, channelMedia },
+  );
   const channels = owner.session.channels;
   try {
     channels.ensureList();
-    await vi.waitFor(() => expect(channels.list().status).toBe("ready"));
-    expect(channels.get?.(channel)?.membershipAuthority).toBe(authority.pubkey);
-    // The authority hands off, removing the viewer, unseen; the relay
-    // re-signs metadata and keeps serving the handoff, and the next
-    // authority's list adds the viewer back.
-    events = [
-      metadata(relay, channel, "decided", 1_700_000_300, [
-        ["private"],
-        ["t", "stream"],
-        ["membership_authority", next.pubkey],
-      ]),
-      roster(
-        authority,
-        1_700_000_200,
-        [["membership_authority", next.pubkey]],
-        false,
-      ),
-      roster(next, 1_700_000_400, [["p", added.pubkey, "", "member"]]),
-    ];
+    await vi.waitFor(() => expect(channels.get?.(channel)).toBeDefined());
+    // Everything arrives in one read: the handoff and the successor's first
+    // list, which omits the viewer.
+    events = [handedOff, handoff, roster(next, 1_700_000_400, [], false)];
     await channels.resolve?.([channel], { consistency: "strong" });
-    await vi.waitFor(() =>
-      expect(channels.get?.(channel)).toMatchObject({
-        membershipAuthority: next.pubkey,
-        members: expect.arrayContaining([added.pubkey]),
-      }),
-    );
+    await vi.waitFor(() => {
+      expect(persistence.remove).toHaveBeenCalledWith(channel);
+      expect(channelMedia.forget).toHaveBeenCalledWith([channel]);
+    });
+    expect(channels.get?.(channel)).toBeUndefined();
+    expect(channels.revoked?.(channel)).toBe(true);
   } finally {
     owner.dispose();
   }
@@ -1450,6 +1653,136 @@ it("keeps a channel's saved signer through a scan that can't decide it, across t
     second.dispose();
   }
 });
+
+it.each([
+  ["an empty scan can't decide", "lists the viewer", false, true],
+  ["an empty scan can't decide", "removed the viewer", false, false],
+  ["that starts while the head is verified", "lists the viewer", true, true],
+])(
+  "holds a days-old saved head through a handoff %s, until the next authority's list %s",
+  async (_handoff, _list, verifying, member) => {
+    const next = keypair();
+    let live!: LiveCallbacks;
+    let reached = false;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let heads: SavedHead[] = [
+      {
+        channelId: channel,
+        savedAt: Date.now() - 3 * 24 * 60 * 60 * 1000,
+        events: [
+          message(authority, channel, "saved", 10),
+          bounds(relay, channel, "head", {
+            has_more: false,
+            next_cursor: null,
+          }),
+        ],
+        profiles: [],
+      },
+    ];
+    let served: RelayEvent[] = verifying ? [list, decided] : [];
+    let publish!: () => void;
+    let published: Promise<void> | undefined;
+    const answer = readerOf(
+      () => served,
+      () => published,
+    );
+    const owner = createRelaySession(
+      {
+        viewer: viewer.pubkey,
+        relayAuthor: relay.pubkey,
+        membershipAuthority: true,
+        media: () => undefined,
+        // The channel's own read never answers: only saved rows can show.
+        query: async (filters) =>
+          filters.some((filter) => filter["#h"])
+            ? new Promise<RelayEvent[]>(() => {})
+            : answer(filters),
+        verifyStored: async (events) => {
+          if (events.some((event) => (event as RelayEvent).kind === 9)) {
+            reached = true;
+            if (verifying) await gate;
+          }
+          // No host verifier: the store verifies in JavaScript.
+          throw new Error("unavailable");
+        },
+        subscribe(callbacks) {
+          live = callbacks;
+          return { update() {}, retry() {}, dispose() {} };
+        },
+      },
+      {
+        persistence: {
+          read: async () => [...heads],
+          roster: writableRoster(relay.pubkey, [
+            list,
+            verifying ? decided : naming(next, 1_700_000_300),
+          ]),
+          writeStartup: async () => {},
+          write: async () => {},
+          remove: async (id) => {
+            heads = heads.filter((head) => head.channelId !== id);
+          },
+          retain: async () => {},
+          clear: async () => {},
+          close: () => {},
+        },
+        prepared: true,
+      },
+    );
+    const channels = owner.session.channels;
+    const scanned = () =>
+      vi.waitFor(() =>
+        expect(owner.session.live.snapshot().roster.state).toBe("verified"),
+      );
+    try {
+      await owner.restore();
+      channels.ensureList();
+      await scanned();
+      channels.ensure(channel);
+      if (verifying) {
+        await vi.waitFor(() => expect(reached).toBe(true));
+        // The relay names the next authority but hasn't answered the read that
+        // follows it.
+        published = new Promise<void>((resolve) => {
+          publish = resolve;
+        });
+        live.receive([naming(next, 1_700_000_300)]);
+        await flush();
+        release();
+      }
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Kept through the handoff, but no list has settled the viewer.
+      expect(channels.get?.(channel)).toBeDefined();
+      expect(channels.window(channel).rows).toEqual([]);
+      served = [
+        naming(next, 1_700_000_300),
+        stepped(authority, 1_700_000_200, {
+          extra: [["membership_authority", next.pubkey]],
+        }),
+        stepped(next, 1_700_000_400, member ? {} : { members: [] }),
+      ];
+      // That read alone settles the channel: no later scan restores its head.
+      if (verifying) publish();
+      else channels.refreshList?.();
+      if (member) {
+        await vi.waitFor(() =>
+          expect(channels.window(channel)).toMatchObject({
+            freshness: "cached",
+            rows: [{ content: "saved" }],
+          }),
+        );
+        return;
+      }
+      await vi.waitFor(() => expect(heads).toEqual([]));
+      expect(channels.window(channel).rows).toEqual([]);
+    } finally {
+      owner.dispose();
+    }
+  },
+);
 
 it("follows an omitted channel's failed catch-up again on the next scan", async () => {
   const next = keypair();
