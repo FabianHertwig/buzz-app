@@ -22,6 +22,9 @@ import type { Role } from "../../features/communities/roster";
 import type { CommunityMembership } from "../moderation/membership";
 import type { ChannelDetailsCapability } from "../../features/relay/channel-details";
 import { idleJoin } from "../../features/relay/channel-join";
+import type { RelaySession } from "../../features/relay/session";
+import { keypair } from "../../features/relay/testing";
+import { abbreviatedPublicKey } from "../../shared/identity/public-key";
 
 afterEach(() => {
   cleanup();
@@ -534,6 +537,13 @@ it.each<[string, ChannelSummary, Role | undefined, boolean, boolean]>([
     false,
     false,
   ],
+  [
+    "a channel with a membership authority",
+    { ...publicStream, membershipAuthority: "a".repeat(64) },
+    "owner",
+    false,
+    false,
+  ],
 ])(
   "shows the auto-join switch for %s: %s",
   (_, channel, role, shown, ensured) => {
@@ -568,6 +578,47 @@ it.each<[string, ChannelSummary, Role | undefined, boolean, boolean]>([
     expect(roster.release).toHaveBeenCalledTimes(ensured ? 1 : 0);
   },
 );
+
+it("names who manages membership in a channel with a membership authority", async () => {
+  const authority = keypair().pubkey;
+  // A directory that loads a profile on demand and tells its subscribers.
+  let directory = new Map<string, { name: string }>();
+  const listeners = new Set<() => void>();
+  const profiles = {
+    snapshot: () => directory,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    ensure: async (ids: readonly string[]) => {
+      await Promise.resolve();
+      directory = new Map([
+        ...directory,
+        ...ids.map((id) => [id, { name: "Roster Desk" }] as const),
+      ]);
+      for (const listener of listeners) listener();
+    },
+  };
+  const view = (channel: ChannelSummary) => (
+    <ChannelSettingsPanel
+      scope="community:viewer"
+      channel={channel}
+      session={{ profiles } as unknown as RelaySession}
+      close={() => {}}
+    >
+      Diagnostics
+    </ChannelSettingsPanel>
+  );
+  const { rerender } = render(view(publicStream));
+  expect(screen.queryByText("Membership")).not.toBeInTheDocument();
+  rerender(view({ ...publicStream, membershipAuthority: authority }));
+  expect(screen.getByText("Membership")).toBeVisible();
+  // Until a profile lands, the row names the authority by key.
+  expect(screen.getByText(/^Managed by npub1/)).toBeVisible();
+  // The profile lands without the parent rendering again.
+  expect(await screen.findByText("Managed by Roster Desk")).toBeVisible();
+  expect(screen.getByText(abbreviatedPublicKey(authority) ?? "")).toBeVisible();
+});
 
 it("hides the switch without a membership owner and reflects the signed flag", () => {
   const { rerender } = render(
