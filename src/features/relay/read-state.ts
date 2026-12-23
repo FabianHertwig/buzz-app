@@ -80,6 +80,8 @@ export type ReadSyncSnapshot = Readonly<{
 }>;
 export type ReadMutationResult = Readonly<{
   operationId: string;
+  /** The saved journal's revision, for a single save. */
+  revision?: number;
   durability: "saved";
   sync: "pending" | "local-only";
   /** Conditional device-local inverse; coverage depends on `undoScope`.
@@ -1539,6 +1541,7 @@ export function createReadState({
         );
         return {
           operationId: `${saved.slot}:${saved.revision}`,
+          revision: saved.revision,
           durability: "saved",
           sync:
             capability === "frontier-sync" && synced ? "pending" : "local-only",

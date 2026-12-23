@@ -179,7 +179,7 @@ function setup(
       ),
     /** Another window's Mark as unread, saved to the shared journal: synced
      * for a conversation (read through `readThrough` first, when given), on
-     * this device for a thread. */
+     * this device for a thread or a message. */
     markUnreadElsewhere(key: string, readThrough?: number) {
       if (!journal) throw new Error("Read state not saved yet");
       const revision = journal.revision + 1;
@@ -188,7 +188,7 @@ function setup(
         ...(readThrough !== undefined && { [key]: readThrough }),
       };
       journal = readJournal(
-        key.startsWith("thread:")
+        /^(thread|msg):/.test(key)
           ? {
               ...journal,
               revision,
@@ -1161,7 +1161,8 @@ it("unmuting a channel keeps the mark made while it was muted", async () => {
     messageId: plain.id,
   });
   await vi.advanceTimersByTimeAsync(0);
-  h.relay.read({ rows: [row], totals: totals(), marker: "200.1" });
+  for (let read = 0; read < 8; read++)
+    h.relay.read({ rows: [row], totals: totals(), marker: "200.1" });
   await vi.advanceTimersByTimeAsync(60_000);
   // Applied, without the row.
   h.relay.write(applied(1));
@@ -1196,6 +1197,73 @@ it("a channel read on another device keeps a mark being saved for the message's 
   await thread;
   await vi.advanceTimersByTimeAsync(0);
   expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBe(true);
+});
+
+it("a channel read on another device keeps the mark another window made since", async () => {
+  vi.useFakeTimers();
+  const h = markable();
+  await h.unread.ensure();
+  const row = conversationRow(CHANNEL, { preview: h.plain.id });
+  h.relay.write(applied(1, [{ ...row, unread_from: h.plain.id }]));
+  await h.mark(CHANNEL, h.plain.id);
+  await vi.advanceTimersByTimeAsync(0);
+  // In the message's thread.
+  h.markUnreadElsewhere(`msg:${h.plain.id}`);
+  h.relay.read({
+    rows: [{ ...row, unread: false }],
+    totals: totals(),
+    marker: "200.1",
+  });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)?.unread,
+  ).toBe(false);
+  expect(h.localUnread()).toHaveProperty(`msg:${h.plain.id}`);
+});
+
+it("reading a message sends nothing for another channel read meanwhile", async () => {
+  const h = markable();
+  await h.unread.ensure();
+  for (let i = 0; i < 4; i++) h.relay.write(applied(1));
+  await h.mark(DM, h.dm.id);
+  await h.mark(CHANNEL, h.plain.id);
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(2));
+  await Promise.all([
+    h.unread.prepareChannelRead?.(DM)(),
+    h.unread.markMessageRead(CHANNEL, h.plain.id),
+  ]);
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(4));
+  await new Promise((resolve) => setTimeout(resolve));
+  const sent = h.relay
+    .writes()
+    .slice(2)
+    .flatMap(
+      ({ body }) =>
+        (body as { intents: { target: { channel_id: string } }[] }).intents,
+    );
+  expect(sent.filter(({ target }) => target.channel_id === DM)).toHaveLength(1);
+});
+
+it("reading one marked message keeps the hold of another still being saved", async () => {
+  const h = markable();
+  await h.unread.ensure();
+  const earlier = message(h.peer, CHANNEL, "earlier", 13);
+  h.receive([earlier]);
+  for (let i = 0; i < 4; i++) h.relay.write(applied(1));
+  const reading = h.unread.reading(CHANNEL, undefined, {});
+  // Each starts before the one before it is saved.
+  await Promise.all([
+    h.mark(CHANNEL, earlier.id),
+    h.mark(CHANNEL, h.plain.id),
+    h.unread.markMessageRead(CHANNEL, h.plain.id),
+  ]);
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(3));
+  const next = message(h.peer, CHANNEL, "next", 20);
+  h.receive([next], { phase: "live", channelId: CHANNEL });
+  await reading.catchUp(next.id);
+  await new Promise((resolve) => setTimeout(resolve));
+  expect(h.unread.attention(CHANNEL, earlier.id).marked).toBe(true);
+  expect(h.relay.writes()).toHaveLength(3);
 });
 
 it("reading two marked messages together sends each once", async () => {

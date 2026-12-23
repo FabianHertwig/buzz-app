@@ -435,7 +435,11 @@ export interface UnreadCapability {
   undoMessageRead(
     target: Extract<ReadTarget, { kind: "message" }>,
   ): Promise<ReadMutationResult>;
-  clearUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
+  /** With `revision`, from saving the mark, a newer mark is left alone. */
+  clearUnreadLocal(
+    target: ReadTarget,
+    revision?: number,
+  ): Promise<ReadMutationResult>;
   readonly syncedManualUnread: false;
 }
 /** How far before the newest event a batch already returned a repair reads
@@ -5175,7 +5179,7 @@ export function createUnread({
       return result;
     },
     undoMessageRead: (target) => capability.markUnreadLocal(target),
-    async clearUnreadLocal(target) {
+    async clearUnreadLocal(target, revision = Number.POSITIVE_INFINITY) {
       const key = targetKey(target);
       const channelValid = channelIntentValid(target.channelId);
       const valid = () => {
@@ -5186,7 +5190,12 @@ export function createUnread({
       };
       if (!valid()) throw new Error("Unread target unavailable");
       return serialize(target.channelId, () =>
-        reads.clearLocalUnread(key, [key], valid),
+        reads.clearLocalUnread(
+          key,
+          [key],
+          (current) =>
+            valid() && (ownValue(current.localUnread, key) ?? 0) <= revision,
+        ),
       );
     },
   });
