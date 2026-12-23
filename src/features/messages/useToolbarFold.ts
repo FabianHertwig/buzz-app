@@ -312,11 +312,22 @@ export function solveFold(
 
 const pixels = (value: string) => Number.parseFloat(value) || 0;
 
+/** How much a running transform, such as an opening sheet's, scales the row.
+ * WebKit advances it between reads, so rects are divided by it: the same
+ * control must read the same width each time, or the fold never settles. */
+function rowScale(row: HTMLElement) {
+  const scale = row.getBoundingClientRect().width / row.offsetWidth;
+  return scale > 0 && Number.isFinite(scale) ? scale : 1;
+}
+
+/** Drops what dividing by the scale leaves past a hundredth of a pixel. */
+const hundredths = (width: number) => Math.round(width * 100) / 100;
+
 /** The width a slot's controls take on the row, with the gap they leave. A
  * slot is a `display: contents` box, so the boxes it lays out are read, with
  * their margins. A box a pixel or less each way, as content only a screen
  * reader gets is, draws nothing, so it doesn't count; a divider does. */
-function slotWidth(slot: Element) {
+function slotWidth(slot: Element, scale: number) {
   let left = Number.POSITIVE_INFINITY;
   let right = Number.NEGATIVE_INFINITY;
   const visit = (parent: Element) => {
@@ -328,13 +339,19 @@ function slotWidth(slot: Element) {
       }
       const rect = child.getBoundingClientRect();
       if (!rect.width || !rect.height) continue;
-      if (rect.width <= 1 && rect.height <= 1) continue;
-      left = Math.min(left, rect.left - pixels(style.marginLeft));
-      right = Math.max(right, rect.right + pixels(style.marginRight));
+      // Rounded, as the scale is off by a hair when the row's width is
+      // fractional.
+      if (
+        Math.round(rect.width / scale) <= 1 &&
+        Math.round(rect.height / scale) <= 1
+      )
+        continue;
+      left = Math.min(left, rect.left / scale - pixels(style.marginLeft));
+      right = Math.max(right, rect.right / scale + pixels(style.marginRight));
     }
   };
   visit(slot);
-  return withGap(slot, right > left ? right - left : 0);
+  return withGap(slot, right > left ? hundredths(right - left) : 0);
 }
 
 /** A width on the row with the gap its flex parent leaves beside it. */
@@ -418,6 +435,7 @@ export function useToolbarFold(
     const hidden = new Set(before.hidden);
     element.setAttribute("data-measuring", "");
     const natural = element.scrollWidth;
+    const scale = rowScale(element);
     const found = new Map<string, number>();
     // Installed tools with no button to press from the menu: not foldable.
     const inert = new Set<string>();
@@ -425,13 +443,16 @@ export function useToolbarFold(
       const id = slot.getAttribute("data-fold-slot");
       if (id && slot.hasAttribute("data-installed-tool") && !drawsButton(slot))
         inert.add(id);
-      else if (id) found.set(id, (found.get(id) ?? 0) + slotWidth(slot));
+      else if (id) found.set(id, (found.get(id) ?? 0) + slotWidth(slot, scale));
     }
     const button = element.querySelector<HTMLElement>(
       "[data-tool-menu]:not([hidden])",
     );
     const more = button
-      ? withGap(button, button.getBoundingClientRect().width)
+      ? withGap(
+          button,
+          hundredths(button.getBoundingClientRect().width / scale),
+        )
       : 0;
     element.removeAttribute("data-measuring");
     // A control on the row that isn't drawn frees nothing.
