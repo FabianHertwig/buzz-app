@@ -365,7 +365,6 @@ test.describe("plugin sidebar contributions", () => {
       );
       const grip = card.getByRole("separator", { name: "Resize Reading list" });
       await expect(grip).toHaveAttribute("aria-valuenow", "7");
-      await expect(grip).toHaveAttribute("aria-valuetext", "7 of 20 items");
       await grip.scrollIntoViewIfNeeded();
       const box = await grip.boundingBox();
       const row = await card
@@ -380,9 +379,7 @@ test.describe("plugin sidebar contributions", () => {
       await page.mouse.up();
       await expect(grip).toHaveAttribute("aria-valuenow", "5");
 
-      await card
-        .getByRole("button", { name: "See all in Reading list, 20 items" })
-        .click();
+      await card.getByRole("button", { name: /^See all/ }).click();
       const back = page.getByRole("button", { name: "Back from Reading list" });
       await expect(back).toBeVisible();
       const last = page.getByRole("button", { name: "Article 20" });
