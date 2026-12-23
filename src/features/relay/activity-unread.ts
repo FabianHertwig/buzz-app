@@ -648,6 +648,7 @@ class MessageMarks {
     private readonly rows: RelayRows,
     private readonly store: ActivityStore,
     private readonly intents: ActivityIntents,
+    private readonly display: "local" | "relay",
   ) {}
 
   visit(visit: object, channelId: string) {
@@ -738,7 +739,8 @@ class MessageMarks {
 
   /** Clears each mark the relay showed and then read, as after a read on
    * another device: its row is read, or was read through another message. One
-   * the relay never showed stays until it is read here. */
+   * the relay never showed stays until it is read here. In shadow mode only
+   * its hold ends; what this device shows is not the relay's to change. */
   settle() {
     for (const [messageId, mark] of this.marks) {
       const { scope, intent } = mark;
@@ -754,6 +756,10 @@ class MessageMarks {
         if (!mark.ended) continue;
       }
       const { channelId } = scope;
+      if (this.display === "local") {
+        this.marks.delete(messageId);
+        continue;
+      }
       if (!this.saved(channelId, messageId)) {
         // One from before a restart may not have loaded yet.
         if (intent) this.marks.delete(messageId);
@@ -1316,11 +1322,10 @@ export function createActivityUnread({
   const send: Send = (sent, captured) => {
     if (sent.length) void store.send(sent, captured).catch(() => {});
   };
-  const marks = new MessageMarks(base, rows, store, intents);
-  if (display === "relay") {
+  const marks = new MessageMarks(base, rows, store, intents, display);
+  if (display === "relay")
     void store.whenHydrated().then(() => marks.restore());
-    store.subscribe(() => marks.settle());
-  }
+  store.subscribe(() => marks.settle());
   const tagsYou = (id: string) => {
     const found = event(id);
     return !!found && tagsViewer(found, viewer);

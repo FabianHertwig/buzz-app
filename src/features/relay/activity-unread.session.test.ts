@@ -686,7 +686,7 @@ it.each(["shadow", "on"] as const)(
 
 const DM = "direct";
 /** A saved list the relay shows read, with this device's evidence loaded. */
-function markable() {
+function markable(mode = "1") {
   const peer = keypair();
   const viewer = keypair();
   // The viewer's own thread, so its replies are Activity.
@@ -710,7 +710,7 @@ function markable() {
       },
       CARRIED_FLAGS,
     ),
-    "1",
+    mode,
     peer,
     viewer,
   );
@@ -809,6 +809,32 @@ it.each([true, false])(
     expect(h.unread.attention(CHANNEL, h.plain.id).unread).toBe(false);
   },
 );
+
+it("in shadow mode, a read on another device ends the hold but keeps this device's mark", async () => {
+  vi.useFakeTimers();
+  const h = markable("shadow");
+  await h.unread.ensure();
+  const row = conversationRow(CHANNEL, { preview: h.plain.id });
+  h.relay.write(applied(1, [{ ...row, unread_from: h.plain.id }]));
+  h.relay.write(applied(1));
+  const reading = h.unread.reading(CHANNEL, undefined, {});
+  await h.mark(CHANNEL, h.plain.id);
+  await vi.advanceTimersByTimeAsync(0);
+  h.relay.read({
+    rows: [{ ...row, unread: false }],
+    totals: totals(),
+    marker: "200.1",
+  });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.unread.attention(CHANNEL, h.plain.id).marked).toBe(true);
+  const next = message(h.peer, CHANNEL, "next", 20);
+  h.receive([next], { phase: "live", channelId: CHANNEL });
+  await reading.catchUp(next.id);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.relay.writes()[1]?.body).toMatchObject({
+    intents: [{ type: "mark_through", message_id: next.id }],
+  });
+});
 
 it("Mark as read leaves a muted channel's unseen mention unread", async () => {
   const peer = keypair();
