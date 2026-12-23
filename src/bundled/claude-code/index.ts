@@ -6,10 +6,15 @@ import { repositoriesContext } from "../../features/communities/repositories";
 // Claude answers with the in-process Buzz tools.
 import { isTauri } from "@tauri-apps/api/core";
 import { type ComponentType, createElement } from "react";
-import { pubkeyOf } from "../../features/agents/membership";
-import { ownerReads, readyOwnerReads } from "../../features/agents/reads";
+import { type AgentKey, pubkeyOf } from "../../features/agents/membership";
+import { ownerReads, readyAgentReads } from "../../features/agents/reads";
 import { withProviderWords } from "../../features/agents/failure-words";
 import { PROTECTED_NEEDS, refusedByBuzz } from "./auth";
+import {
+  type ClaudeTurnRecovery,
+  classifyClaudeTurnError,
+  formatClaudeTurnError,
+} from "./turn-errors";
 import type { PluginModule } from "../../plugins/api";
 import { ClaudeLogoIcon } from "../../shared/design-system/icons";
 import { claudeRun, TYPE_ID } from "./run";
@@ -23,17 +28,65 @@ import { ClaudeDefaults } from "./defaults";
 import { HARNESS } from "./attribution";
 import { routeFor, upstreamFor } from "../../features/agents/gateway/route";
 import { ClaudeRuntime, type Config, config, DEFAULT_CONFIG } from "./runtime";
-import { ClaudeSetup, withScript } from "./setup";
+import { ClaudeSetup } from "./setup";
+import { claudeNative, type NativeHost, withClaude } from "./native";
+import { bundledFileWrites, type Host } from "../../features/host/service";
 import { createTabs } from "./tabs";
 import { targetKey } from "../../features/navigation/targets";
 import { activeRoute, routeLabel } from "../../features/agents/model-routes";
 import type { ClaudeConnection } from "./ClaudeSettings";
 import { readUsage } from "./usage";
+import { usageCache } from "../../features/agents/session-usage";
 import { usageOn } from "../../features/agents/standalone-sessions";
+import {
+  claudeConfigRead,
+  claudeSnapshot,
+  claudeUserConfig,
+} from "./inherited";
 
 export { TYPE_ID };
 /** How often Buzz's copy of Claude looks for a new release. */
 const UPDATE_MS = 6 * 60 * 60_000;
+
+/** The host commands Claude's steps run on, when this host has them all. */
+function nativeHost(host: Host): NativeHost | undefined {
+  const {
+    managed,
+    platform,
+    privateFolder,
+    envPresent,
+    readFile,
+    readFilePage,
+    stat,
+    listFiles,
+    resolveDirectory,
+  } = host;
+  if (
+    !managed ||
+    !platform ||
+    !privateFolder ||
+    !envPresent ||
+    !readFile ||
+    !readFilePage ||
+    !stat ||
+    !listFiles ||
+    !resolveDirectory
+  )
+    return undefined;
+  const bind = <F extends (...args: never[]) => unknown>(f: F) =>
+    f.bind(host) as F;
+  return {
+    managed,
+    platform: bind(platform),
+    privateFolder: bind(privateFolder),
+    envPresent: bind(envPresent),
+    readFile: bind(readFile),
+    readFilePage: bind(readFilePage),
+    stat: bind(stat),
+    listFiles: bind(listFiles),
+    resolveDirectory: bind(resolveDirectory),
+  };
+}
 
 export const inject = [
   "agents",
@@ -43,14 +96,25 @@ export const inject = [
   "settingsCards",
 ];
 export const apply: PluginModule["apply"] = (ctx) => {
-  // Only the desktop app can start `claude`, and setup and file uploads run
-  // `bash` and `base64`, which stock Windows lacks; no unusable type elsewhere.
-  if (!isTauri() || !/Mac|Linux/i.test(navigator.platform)) return;
+  // Only the desktop app can start `claude`; no unusable type elsewhere.
+  if (!isTauri() || !/Mac|Linux|Win/i.test(navigator.platform)) return;
   const { agents, host } = ctx;
   const typeKey = `${ctx.pluginOwner?.id ?? "buzz.claude-code"}/${TYPE_ID}`;
-  const spawn = host.spawn && withScript(host.spawn.bind(host));
-  const readFile = host.readFile?.bind(host);
-  const setup = new ClaudeSetup(spawn, (input) => host.request(input));
+  const files = host.readFile?.bind(host);
+  // Claude Code's own config, read where `CLAUDE_CONFIG_DIR` puts it.
+  const readFile =
+    files &&
+    claudeConfigRead(
+      files,
+      async () =>
+        (await host.envFolder?.("claude", "CLAUDE_CONFIG_DIR")) ?? null,
+    );
+  const calls = nativeHost(host);
+  // Built once: history read through it is kept for it, shared by Activity
+  // and Usage.
+  const native = calls && claudeNative(calls);
+  const spawn = host.spawn && calls && withClaude(host.spawn.bind(host), calls);
+  const setup = new ClaudeSetup(spawn, (input) => host.request(input), native);
   // Older replacement auth implementations need not provide key management.
   const { Settings } = setup.auth as {
     Settings?: ComponentType<{
@@ -115,12 +179,25 @@ export const apply: PluginModule["apply"] = (ctx) => {
     providerDefaults.follow(
       agents.snapshot().running.find((item) => item.key === agent?.key)?.config,
     );
+  const writes = bundledFileWrites(host);
   // No turn starts without credentials.
   const runtime = new ClaudeRuntime(
     {
       ...(spawn ? { spawn: setup.auth.authorize(spawn, true) } : {}),
+      ...(native ? { native } : {}),
+      ...(readFile ? { readFile } : {}),
       ...(host.resolveDirectory
         ? { resolveDirectory: host.resolveDirectory.bind(host) }
+        : {}),
+      ...(host.privateFolder && writes
+        ? {
+            privateFolder: host.privateFolder.bind(host),
+            writeFile: writes.writeFile,
+            removeFile: writes.removeFile,
+            ...(host.listEntries
+              ? { listEntries: host.listEntries.bind(host) }
+              : {}),
+          }
         : {}),
     },
     (key) =>
@@ -153,7 +230,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     undefined,
     undefined,
     (agent, signal, channelId) =>
-      readyOwnerReads(
+      readyAgentReads(
         agents.relay(agent.key),
         agent,
         signal,
@@ -190,9 +267,11 @@ export const apply: PluginModule["apply"] = (ctx) => {
   };
   // One spare session waits for whichever running agent needs it next.
   if (spawn) {
+    // Another plugin's process at the limit may stop an idle conversation's.
+    host.onProcessLimit?.(() => runtime.room());
     const unsubscribe = agents.subscribe(sync);
     const unsubscribeDefaults = providerDefaults.subscribe(sync);
-    const unsubscribeAuth = setup.auth.subscribe(() => runtime.restart());
+    const unsubscribeAuth = setup.onCredentials(() => runtime.restart());
     sync();
     const timer = setInterval(
       () => void setup.update(needed ?? false),
@@ -216,12 +295,36 @@ export const apply: PluginModule["apply"] = (ctx) => {
     void ctx.navigation.open({ version: 1, kind: "settings", ...destination });
   // Failed turns' reports link to the same place, then quote Claude. Buzz's
   // own refusal to start Claude isn't Claude's words, and the link says it.
+  // The plugin explains them itself, asking authentication only how its
+  // credentials are recovered, and each time: the answer changes with setup.
   runtime.explain = (error) => {
-    const explained = setup.auth.explainTurn(error, settingsLink);
+    // A `ClaudeAuth` without `turnRecovery` that signs in interactively
+    // (`signIn`) recovers by signing in again. Any other keeps its own
+    // explanation (`explainTurn`): Buzz can't guess how its credentials are
+    // recovered.
+    const auth: {
+      turnRecovery?: ClaudeTurnRecovery;
+      signIn?: unknown;
+      explainTurn(error: string, settings: string): string;
+    } = setup.auth;
+    const recovery =
+      auth.turnRecovery ??
+      (auth.signIn ? ({ mode: "interactive" } as const) : undefined);
+    if (recovery)
+      return formatClaudeTurnError(error, {
+        settings: settingsLink,
+        recovery,
+        refusedByBuzz,
+      });
+    const explained = auth.explainTurn(error, settingsLink);
     return explained === error || refusedByBuzz(error)
       ? explained
       : withProviderWords(explained, "Claude", error);
   };
+  // Whatever the setup, Claude's own words or Buzz's refusal to start it say
+  // when it was signed out.
+  runtime.signedOut = (error) =>
+    refusedByBuzz(error) || classifyClaudeTurnError(error) !== "unknown";
   const {
     Create,
     CreateAction,
@@ -248,6 +351,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     execution: true,
     conversationFolders: true,
     conversationSections: true,
+    conversationAddsAttention: true,
     notes: true,
     skillFolders: ["~/.claude/skills"],
     hooks: { events: CLAUDE_HOOK_EVENTS },
@@ -332,32 +436,36 @@ export const apply: PluginModule["apply"] = (ctx) => {
         (model || "Claude")
       );
     },
-    ...(spawn &&
-      readFile && {
-        usage: async (agent, { since, signal }) => {
-          if (await agents.inspectExecution(agent.key))
-            throw new Error("Usage is unavailable for remote Claude agents.");
-          // Its workspace's sessions, and those of each conversation folder.
-          const found = await Promise.all(
-            runtime
-              .sessionPlaces(agent.key, config(agent.config).workspace)
-              .map(({ place, saved, standalone }) =>
-                readUsage(
-                  { spawn, readFile },
-                  place,
-                  agent.key,
-                  saved,
-                  since,
-                  signal,
-                  standalone,
-                ),
+    ...(native && {
+      // Claude Code deletes transcripts after 30 days by default.
+      usageDays: 30,
+      usage: async (agent, { since, signal }) => {
+        if (await agents.inspectExecution(agent.key))
+          throw new Error("Usage is unavailable for remote Claude agents.");
+        // Its workspace's sessions, and those of each conversation folder.
+        const found = await Promise.all(
+          runtime
+            .sessionPlaces(agent.key, config(agent.config).workspace)
+            .map(({ place, saved, standalone }) =>
+              readUsage(
+                { native, usage: usageCache(agent) },
+                place,
+                agent.key,
+                saved,
+                since,
+                signal,
+                standalone,
               ),
-          );
-          return (await runtime.withWakes(agent.key, found.flat())).sort(
-            (a, b) => b.lastAt - a.lastAt,
-          );
-        },
-      }),
+            ),
+        );
+        return (
+          await runtime.withLauncherSessionIds(
+            agent.key,
+            await runtime.withWakes(agent.key, found.flat()),
+          )
+        ).sort((a, b) => b.lastAt - a.lastAt);
+      },
+    }),
     provider: {
       snapshot: setup.providerSnapshot,
       subscribe: setup.subscribe,
@@ -416,6 +524,76 @@ export const apply: PluginModule["apply"] = (ctx) => {
       },
     ],
     // A mention during the first download waits for it, within its deadline.
+    mcpServers: {
+      transports: ["stdio", "http"],
+      label: "Claude Code",
+      inherited: async (agent) => {
+        if (agent.protection) return { servers: [] };
+        // One read of each file serves the list and the comparison.
+        // Saved or not, the folder its processes start in.
+        const { workspace } = config(agent.config);
+        const user = readFile && claudeUserConfig(readFile);
+        const listing = claudeSnapshot(
+          readFile,
+          workspace,
+          host.resolveDirectory?.bind(host),
+          user,
+        );
+        const [{ servers }, changed] = await Promise.all([
+          listing,
+          runtime.nativeMcpChanged(
+            agent.key,
+            user
+              ? {
+                  user,
+                  folders: new Map([[workspace, listing]]),
+                }
+              : undefined,
+          ),
+        ]);
+        return { servers, changed };
+      },
+    },
+    // Turns that failed signed out are offered once Claude can sign in
+    // again: a sign-in in Buzz finished, a key was saved, or the person's
+    // own setup has a new sign-in, as a fix in the Claude CLI makes. That is
+    // asked when Buzz is focused again, as a fix made elsewhere returns there.
+    // Only agents that run here: a target signs in on its own.
+    credentialsRenewed: (listener) => {
+      const renew = () =>
+        listener((key: AgentKey) => !agents.executionBinding(key));
+      // Builds may replace authentication without these: then only a
+      // sign-in in Buzz renews.
+      const auth: Pick<typeof setup.auth, "subscribe"> & {
+        login?(): Promise<string | undefined>;
+        onSaved?(listener: () => void): () => void;
+      } = setup.auth;
+      const offSignedIn = setup.onSignedIn(renew);
+      const offSaved = auth.onSaved?.call(auth, renew) ?? (() => {});
+      const { login } = auth;
+      if (!login)
+        return () => {
+          offSignedIn();
+          offSaved();
+        };
+      // The sign-in Claude last told; null until it answers, whose first
+      // answer is no news. One it can't give keeps the last.
+      const ask = () => login.call(auth).catch(() => null);
+      let known = ask();
+      const poll = () => {
+        known = Promise.all([known, ask()]).then(([was, now]) => {
+          if (now === null) return was;
+          if (was !== null && now !== undefined && now !== was) renew();
+          return now;
+        });
+      };
+      globalThis.addEventListener?.("focus", poll);
+      return () => {
+        offSignedIn();
+        offSaved();
+        globalThis.removeEventListener?.("focus", poll);
+      };
+    },
     ...claudeRun(runtime, async (signal, agent) => {
       // A remote target runs Recommended on its own default.
       if (agent && (await agents.inspectExecution(agent.key))) return;

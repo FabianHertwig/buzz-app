@@ -1,30 +1,34 @@
-// Real Codex transport and persistence, synthetic account and loopback model, no external model or relay.
+// Buzz's Codex home stays out of the user's Codex history. Real Codex
+// app-server started through Buzz's launcher on a disposable home, synthetic
+// sign-in and a loopback model; no external model or relay. macOS and Linux.
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
 import {
-  mkdtemp,
+  lstat,
   mkdir,
+  mkdtemp,
   readFile,
   readdir,
+  readlink,
   realpath,
   rm,
-  writeFile,
+  stat,
   symlink,
+  unlink,
+  utimes,
+  writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { createServer } from "node:http";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { build } from "rolldown";
-const script = await readFile(new URL("./codex.sh", import.meta.url), "utf8");
 
 const root = await realpath(
   await mkdtemp(join(tmpdir(), "buzz-codex-isolation-")),
 );
 const shared = join(root, "desktop");
-const isolated =
-  process.platform === "darwin"
-    ? join(root, "Library/Application Support/Buzz/codex-home")
-    : join(root, "data/buzz/codex-home");
+const data = join(root, "data");
+const isolated = join(data, "codex-home");
 const servers = [];
 const model = createServer((request, response) => {
   request.resume();
@@ -97,53 +101,116 @@ requires_openai_auth = false
 `;
   await writeFile(join(shared, "config.toml"), configuration);
   await build({
-    input: new URL("./rpc.ts", import.meta.url).pathname,
-    output: { dir: root, entryFileNames: "rpc.mjs", format: "esm" },
+    input: {
+      rpc: new URL("./rpc.ts", import.meta.url).pathname,
+      launcher: new URL("./launcher.ts", import.meta.url).pathname,
+    },
+    output: { dir: root, entryFileNames: "[name].mjs", format: "esm" },
   });
   const { AppServer } = await import(join(root, "rpc.mjs"));
+  const { CodexLauncher } = await import(join(root, "launcher.mjs"));
   const codex = execFileSync("which", ["codex"], { encoding: "utf8" }).trim();
-  const releases = isolated.slice(0, -5);
-  await mkdir(join(releases, "0.1.0/bin"), { recursive: true });
-  await symlink(codex, join(releases, "0.1.0/bin/codex"));
-  await writeFile(join(releases, "current"), "0.1.0");
-  const env = {
-    ...process.env,
-    HOME: root,
-    XDG_DATA_HOME: join(root, "data"),
-    CODEX_HOME: shared,
-    CODEX_SQLITE_HOME: shared,
+  const env = { ...process.env, HOME: root, CODEX_HOME: shared };
+  let release = "0.1.0";
+  /** A process the launcher starts, wrapped as the host wraps one. */
+  const started = (child, options = {}) => {
+    child.stdout.on("data", (bytes) => options.onStdout?.(String(bytes)));
+    child.stderr.on("data", (bytes) => options.onStderr?.(String(bytes)));
+    const exited = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("exit", resolve);
+    });
+    return {
+      write: (text) =>
+        new Promise((resolve, reject) =>
+          child.stdin.write(text, (error) =>
+            error ? reject(error) : resolve(),
+          ),
+        ),
+      end: async () => child.stdin.end(),
+      kill: async () => child.kill("SIGKILL"),
+      exited,
+    };
   };
-  // Buzz starts app-server through codex.sh; desktop runs Codex on the shared home.
+  const filesUnder = async (dir, suffix) =>
+    (await readdir(dir, { recursive: true }).catch(() => []))
+      .filter((name) => name.endsWith(suffix))
+      .map((name) => ({ path: join(dir, name) }));
+  // The host's file commands on the real disk, as Buzz's would run them.
+  const launcher = new CodexLauncher({
+    windows: false,
+    spawn: async (id, options = {}) => {
+      assert.equal(id, "codex");
+      assert.equal(options.version, release);
+      const childEnv = { ...env };
+      for (const [name, value] of Object.entries(options.env ?? {}))
+        if (value === null) delete childEnv[name];
+        else childEnv[name] = value;
+      return started(
+        spawn(codex, options.args ?? [], { env: childEnv }),
+        options,
+      );
+    },
+    managed: {
+      current: async () => release,
+      lock: async () => async () => {},
+    },
+    privateFolder: async (name) => {
+      await mkdir(join(data, name), { recursive: true, mode: 0o700 });
+      return join(data, name);
+    },
+    envFolder: async () => shared,
+    resolveDirectory: async (path, { create = true } = {}) => {
+      if (create) await mkdir(path, { recursive: true });
+      return realpath(path);
+    },
+    stat: async (path) => {
+      const found = await stat(path).catch(() => {
+        throw new Error(`${path}: No such file`);
+      });
+      if (!found.isFile()) throw new Error(`${path} is not a file`);
+      return { size: found.size, mtimeMs: found.mtimeMs };
+    },
+    readFile: (path) => readFile(path),
+    writeFile: async (path, bytes) => {
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, bytes);
+    },
+    copyFile: async (from, to, options = {}) => {
+      if (options.noClobber && (await lstat(to).catch(() => null)))
+        return false;
+      await mkdir(dirname(to), { recursive: true });
+      let bytes = await readFile(from);
+      if (options.ensureTrailingNewline && bytes.at(-1) !== 10)
+        bytes = Buffer.concat([bytes, Buffer.from("\n")]);
+      await writeFile(to, bytes);
+      if (options.keepMtime) {
+        const { atime, mtime } = await stat(from);
+        await utimes(to, atime, mtime);
+      }
+      return true;
+    },
+    removeFile: (path) => unlink(path).catch(() => {}),
+    deletePrivate: (path) => rm(path, { recursive: true, force: true }),
+    link: (target, path) => symlink(target, path),
+    readLink: (path) => readlink(path).catch(() => null),
+    listFiles: (dir, { suffix }) => filesUnder(dir, suffix),
+    listEntries: (dir) => readdir(dir),
+  });
+  // Buzz starts app-server through the launcher; desktop runs Codex on the
+  // shared home.
   const open = async (desktop = false) => {
     const rpc = new AppServer();
     servers.push(rpc);
     await rpc.open(async (id, options = {}) => {
       assert.equal(id, "app-server");
-      const child = desktop
-        ? spawn(codex, ["app-server"], { env })
-        : spawn("bash", ["-c", script, "codex.sh", "run", "app-server"], {
-            env,
-          });
-      child.stdout.on("data", (data) => options.onStdout?.(String(data)));
-      child.stderr.on("data", (data) => options.onStderr?.(String(data)));
-      const exited = new Promise((resolve, reject) => {
-        child.once("error", reject);
-        child.once("exit", resolve);
-      });
-      return {
-        write: (data) =>
-          new Promise((resolve, reject) =>
-            child.stdin.write(data, (error) =>
-              error ? reject(error) : resolve(),
-            ),
-          ),
-        end: async () => child.stdin.end(),
-        kill: async () => child.kill("SIGKILL"),
-        exited,
-      };
+      return desktop
+        ? started(spawn(codex, ["app-server"], { env }), options)
+        : launcher.spawn("app-server", options);
     });
     return rpc;
   };
+  const adopt = (thread) => launcher.adopt(thread);
   const turn = async (rpc, id, text) => {
     let complete;
     const finished = new Promise((resolve) => {
@@ -207,9 +274,7 @@ requires_openai_auth = false
     "Isolated fixture persists after restart",
   );
   await current.close();
-  await mkdir(join(releases, "0.2.0/bin"), { recursive: true });
-  await symlink(codex, join(releases, "0.2.0/bin/codex"));
-  execFileSync("bash", ["-c", script, "codex.sh", "use", "0.2.0"], { env });
+  release = "0.2.0";
   const restarted = await open();
   assert.equal(
     (await restarted.request("thread/resume", { threadId: newId })).thread.id,
@@ -218,13 +283,13 @@ requires_openai_auth = false
   assert.equal(await has(restarted, newId), true);
   assert.equal(await has(restarted, desktopId), false);
   // A conversation saved before Buzz had its own home is missing until the
-  // runtime has `codex.sh adopt` copy it, then continues from the copy.
+  // runtime has the launcher adopt it, then continues from the copy.
   await assert.rejects(
     restarted.request("thread/resume", { threadId: desktopId }),
     { message: `no rollout found for thread id ${desktopId}` },
   );
   const original = await readFile(await rollout(shared, desktopId));
-  execFileSync("bash", ["-c", script, "codex.sh", "adopt", desktopId], { env });
+  await adopt(desktopId);
   assert.equal(
     (await restarted.request("thread/resume", { threadId: desktopId })).thread
       .id,

@@ -19,13 +19,16 @@ import {
   SquaresFourIcon,
   ChatCircleIcon,
   ThreadIcon,
+  CircleNotchIcon,
   HashIcon,
   LockIcon,
+  GearIcon,
 } from "../../shared/design-system/icons/index";
+import type { Context } from "@deepseek-ai/cordis";
 import {
   useContext,
   useEffect,
-  type ComponentProps,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -33,8 +36,12 @@ import {
   LinkContentContext,
   LinkChannelKindContext,
   LinkAccessibleNameContext,
+  LinkCommunityOriginContext,
 } from "../../features/conversation/LinkLabelContext";
-import { buzzLinkKind } from "../../features/navigation/buzz-links";
+import {
+  buzzLinkKind,
+  parseBuzzLink,
+} from "../../features/navigation/buzz-links";
 import styles from "../../shared/InlineReference.module.css";
 import { channelIconClass } from "../../shared/inline-reference";
 import { parseDocLink } from "../docs/links";
@@ -100,7 +107,7 @@ export function githubSkillLabel(href: string): string | undefined {
   }
 }
 
-export function linkKind(href: string) {
+export function linkKind(href: string, communityOrigin?: string) {
   try {
     const url = new URL(href);
     if (url.protocol === "buzz:") {
@@ -108,6 +115,10 @@ export function linkKind(href: string) {
       return parseDocLink(href) ? "doc" : buzzLinkKind(href);
     }
     if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+    if (url.protocol === "https:") {
+      const buzz = buzzLinkKind(href, communityOrigin);
+      if (buzz) return buzz;
+    }
     if (githubSkillLabel(href)) return "github";
     // Microsoft's OneDrive for Business host shape; ordinary SharePoint stays generic.
     if (/^[a-z0-9-]+-my\.sharepoint\.com$/.test(url.hostname))
@@ -154,6 +165,8 @@ const icons = {
   spreadsheet: TableIcon,
   presentation: PresentationIcon,
   plugin: SquaresFourIcon,
+  page: SquaresFourIcon,
+  settings: GearIcon,
   doc: NoteIcon,
   buzz: ChatCircleIcon,
   chat: ChatCircleIcon,
@@ -162,40 +175,45 @@ const icons = {
   thread: ThreadIcon,
 };
 
-/** Anchor wrapper for the isolated lab; messages use LinkLabel in a host-owned anchor. */
-export function InlineLink({
-  href,
-  children,
-  ...props
-}: Omit<ComponentProps<"a">, "className" | "children"> & {
-  href: string;
-  children?: string;
-}) {
-  const kind = linkKind(href);
-  if (!kind) return <>{children ?? href}</>;
-  return (
-    <a {...props} href={href} className={styles.link} data-kind={kind}>
-      <LinkLabel href={href} label={children ?? href} />
-    </a>
-  );
+type PluginNames = Pick<Context["pluginStatus"], "name" | "subscribe">;
+const noSubscribe = () => () => {};
+
+/** The plugin a plugin page or plugin settings link names. */
+function linkedPluginId(href: string) {
+  const link = parseBuzzLink(href);
+  return link?.format === "plugin" || link?.format === "settings"
+    ? link.pluginId
+    : undefined;
 }
 
 export function LinkLabel({
   href,
   label = href,
   icon,
+  plugins,
 }: {
   href: string;
   label?: string;
   /** In place of the service's icon, for a renderer that knows more. */
   icon?: ReactNode;
+  /** Names the plugin a plugin link opens while that plugin is on. */
+  plugins?: PluginNames | undefined;
 }) {
   const contextualLabel = useContext(LinkLabelContext);
   const content = useContext(LinkContentContext);
   const channelKind = useContext(LinkChannelKindContext);
-  const destination = linkKind(href);
+  const communityOrigin = useContext(LinkCommunityOriginContext);
+  const destination = linkKind(href, communityOrigin);
   const kind =
     destination === "channel" && channelKind === "chat" ? "chat" : destination;
+  const pluginId =
+    kind === "page" || kind === "settings" ? linkedPluginId(href) : undefined;
+  const readName = () => (pluginId ? plugins?.name?.(pluginId) : undefined);
+  const pluginName = useSyncExternalStore(
+    plugins?.subscribe ?? noSubscribe,
+    readName,
+    readName,
+  );
   if (kind && label === href && contextualLabel) label = contextualLabel;
   if (label === href) {
     if (kind === "channel") label = "Channel";
@@ -203,6 +221,9 @@ export function LinkLabel({
     else if (kind === "message") label = "Message";
     else if (kind === "thread") label = "Thread";
     else if (kind === "plugin") label = "Plugin";
+    else if (kind === "page") label = pluginName ?? "Plugin";
+    else if (kind === "settings")
+      label = pluginId ? `${pluginName ?? "Plugin"} settings` : "Settings";
     else if (kind === "doc") label = "Docs";
     else if (kind === "buzz") label = "Buzz";
   }
@@ -216,7 +237,7 @@ export function LinkLabel({
   const rawDestination =
     label === href ||
     (kind !== null &&
-      linkKind(label) !== null &&
+      linkKind(label, communityOrigin) !== null &&
       new URL(label).href === new URL(href).href);
   const skill =
     rawDestination || label.trim().toLowerCase() === "skill.md"
@@ -231,6 +252,14 @@ export function LinkLabel({
   if (skill) label = skill;
   const Icon =
     kind === "channel" && channelKind === "private" ? LockIcon : icons[kind];
+  if (!icon && Icon === ThreadIcon) {
+    icon = (
+      <span className={styles.icon} data-preview-icon="" aria-hidden="true">
+        <ThreadIcon />
+        <CircleNotchIcon className={styles.loader} />
+      </span>
+    );
+  }
   icon ??= (
     <Icon
       aria-hidden="true"

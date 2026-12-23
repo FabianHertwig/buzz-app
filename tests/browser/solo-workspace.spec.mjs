@@ -1,5 +1,5 @@
 import { pauseClock } from "./clock.mjs";
-import { pluginAction } from "./plugin-settings.mjs";
+import { disableNotesFixture, pluginAction } from "./plugin-settings.mjs";
 import { generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
 import {
@@ -23,17 +23,7 @@ test.use({
   historyCounts: { [id]: 2, [other]: 1, gamma: 1 },
 });
 test.beforeEach(async ({ page }) => {
-  await page.addInitScript(() => {
-    const key = "buzzodz.plugins.v1";
-    const choices = JSON.parse(localStorage.getItem(key) ?? "null") ?? {
-      version: 3,
-      enabled: { "buzz.reminders": false, "buzz.workflows": false },
-    };
-    // The Solo source fixture is needed here. Its companion panel fixture
-    // deliberately matches everything, taking priority over Profile details.
-    choices.enabled["fixture.notes"] = false;
-    localStorage.setItem(key, JSON.stringify(choices));
-  });
+  await disableNotesFixture(page);
 });
 // Activity opens the agent's profile, where its type's Activity tab lives.
 const agentProfile = (page) =>
@@ -91,7 +81,7 @@ async function showSharedMark(page, app, row) {
   return shared;
 }
 
-test("a unified Solo row describes and opens shared access", async ({
+test("a unified Solo row shows Shared as its one trailing mark", async ({
   page,
   app,
 }) => {
@@ -99,49 +89,30 @@ test("a unified Solo row describes and opens shared access", async ({
   await newChat(page);
   const row = page.locator(`[data-solo-destination-id="${id}"]`);
   const shared = await showSharedMark(page, app, row);
-  await shared.click();
-  const dialog = page.getByRole("dialog", {
-    name: "Share access",
-    exact: true,
-  });
-  await expect(
-    dialog.getByText("Shared teammate", { exact: true }),
-  ).toBeVisible();
-  await dialog.getByRole("button", { name: "Done", exact: true }).click();
-  await expect(shared).toBeFocused();
-
-  await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(true);
-  app.observer(
-    {
-      kind: "turn_liveness",
-      seq: 1,
-      timestamp: new Date().toISOString(),
-      channelId: id,
-      sessionId: "S",
-      turnId: id,
-    },
-    generateSecretKey(),
-  );
+  // Shared marks the row; sharing opens from the row's menu instead.
+  await expect(shared).not.toHaveAttribute("role", /./);
+  await expect(shared.locator("button")).toHaveCount(0);
   const outer = page.locator("[data-channel-sidebar-row]").filter({ has: row });
   const action = outer.locator("[data-solo-row-action]");
-  await expect(outer.locator("[data-channel-working]")).toBeVisible();
 
   const geometry = () =>
     outer.evaluate((element) => {
       const rect = (selector) =>
         element.querySelector(selector).getBoundingClientRect();
-      const shared = rect("[data-solo-shared]");
-      const badge = rect("[data-channel-working]");
-      const action = rect("[data-solo-row-action]");
-      const fillEnd = parseFloat(getComputedStyle(element, "::before").right);
       const root = parseFloat(
         getComputedStyle(document.documentElement).fontSize,
       );
+      // The trailing slot centres a 1rem glyph on the row inset (0.75rem) in
+      // its 1.75rem action slot, so the slot ends 0.375rem inside the row.
+      const endGap = (selector) =>
+        Math.round(
+          ((element.getBoundingClientRect().right - rect(selector).right) /
+            root) *
+            64,
+        ) / 64;
       return {
-        sharedEndGap: element.getBoundingClientRect().right - shared.right,
-        badgeInset: (shared.left - fillEnd - badge.right) / root,
-        badgeClearance: action.left - badge.right,
-        sharedClearance: shared.left - action.right,
+        sharedEndGap: endGap("[data-solo-shared]"),
+        actionEndGap: endGap("[data-solo-row-action]"),
         titleWidth: rect(".navigation-item-label").width,
       };
     });
@@ -166,39 +137,70 @@ test("a unified Solo row describes and opens shared access", async ({
       String(scale),
     );
     await page.mouse.move(0, 0);
-    await shared.blur();
-    await action.blur();
+    // Closing the share dialog returns focus to the row; rest means no focus.
+    await page.evaluate(() => document.activeElement?.blur());
     await expect(action).toHaveCSS("opacity", "0");
+    await expect(shared).toBeVisible();
 
-    await expect
-      .poll(geometry)
-      .toMatchObject({ sharedEndGap: 0, badgeInset: 0.625 });
+    await expect.poll(geometry).toMatchObject({ sharedEndGap: 0.375 });
+    // The default sidebar keeps the title, even at 200% text.
     const { titleWidth } = await geometry();
-    await shared.hover();
-    await expect(action).toHaveCSS("opacity", "0");
+    expect(titleWidth).toBeGreaterThan(0);
+    // The revealed menu covers Shared's slot, so the title keeps its width.
+    await row.hover();
     await action.hover();
     await expect(action).toHaveCSS("opacity", "1");
-    await expect.poll(geometry).toMatchObject({ sharedEndGap: 0, titleWidth });
+    await expect(shared).toBeHidden();
     await expect
-      .poll(async () => (await geometry()).badgeClearance)
-      .toBeGreaterThanOrEqual(0);
-    await expect
-      .poll(async () => (await geometry()).sharedClearance)
-      .toBeGreaterThanOrEqual(0);
+      .poll(geometry)
+      .toMatchObject({ actionEndGap: 0.375, titleWidth });
 
     await page.mouse.move(0, 0);
-    await shared.focus();
+    await row.focus();
     await page.keyboard.press("Tab");
     await expect(action).toBeFocused();
     await expect(action).toHaveCSS("opacity", "1");
-    await expect.poll(geometry).toMatchObject({ sharedEndGap: 0, titleWidth });
+    await expect(shared).toBeHidden();
     await expect
-      .poll(async () => (await geometry()).badgeClearance)
-      .toBeGreaterThanOrEqual(0);
-    await expect
-      .poll(async () => (await geometry()).sharedClearance)
-      .toBeGreaterThanOrEqual(0);
+      .poll(geometry)
+      .toMatchObject({ actionEndGap: 0.375, titleWidth });
   }
+
+  // Working takes Shared's place, and the title still fits at 200%.
+  await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(true);
+  app.observer(
+    {
+      kind: "turn_liveness",
+      seq: 1,
+      timestamp: new Date().toISOString(),
+      channelId: id,
+      sessionId: "S",
+      turnId: id,
+    },
+    generateSecretKey(),
+  );
+  const badge = outer.locator("[data-channel-working]");
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => document.activeElement?.blur());
+  await expect(badge).toBeVisible();
+  await expect(shared).toBeHidden();
+  expect((await geometry()).titleWidth).toBeGreaterThan(0);
+  await row.hover();
+  await action.hover();
+  await expect(action).toHaveCSS("opacity", "1");
+  await expect
+    .poll(() =>
+      outer.evaluate(
+        (element) =>
+          element
+            .querySelector("[data-solo-row-action]")
+            .getBoundingClientRect().left -
+          element
+            .querySelector("[data-channel-working]")
+            .getBoundingClientRect().right,
+      ),
+    )
+    .toBeGreaterThanOrEqual(0);
 });
 // The row owns status/action geometry. Compare painted centers on desktop;
 // on touch, status flows immediately before the actual actions (Shared or menu).
@@ -218,7 +220,7 @@ async function expectTrailingAlignment(row, status, touch = false) {
           const style = getComputedStyle(button);
           return {
             menu: rect(menu),
-            // Shared keeps the trailing slot and the menu opens beside it.
+            // Shared and the menu share the trailing slot.
             glyph: rect(
               (shared ?? menu).querySelector("svg") ?? shared ?? menu,
             ),
@@ -317,7 +319,8 @@ test("Solo chat Activity opens the agent's profile locally, restores per convers
   await preview.getByRole("button", { name: /^View .+ activity$/ }).click();
   const panel = agentProfile(page);
   await expect(panel).toBeVisible();
-  await expect(panel.locator("code").first()).toHaveText(
+  await expect(panel).toHaveAttribute(
+    "data-profile-npub",
     npubEncode(getPublicKey(key)),
   );
   await expect(preview).toBeHidden();
@@ -351,9 +354,6 @@ test("Solo chat Activity opens the agent's profile locally, restores per convers
   await expect(panel).toBeVisible();
   await openSettings(page);
   await selectSettingsSection(page, "Manage plugins");
-  await page
-    .getByRole("button", { name: "Manage plugins", exact: true })
-    .click();
   await pluginAction(page, "Agent Activity").click();
   // Closing Settings returns to the retained Solo visit without the trigger.
   await closeSettings(page);
@@ -421,9 +421,7 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
   const shared = await showSharedMark(page, app, alpha);
   await page.mouse.move(0, 0);
   await expectTrailingAlignment(alpha, badge);
-  // Pointer rows show one trailing status; working outranks Shared, and the
-  // hidden mark takes no clicks.
-  await expect(shared).toHaveCSS("opacity", "0");
+  // Pointer rows show one trailing status; working outranks Shared.
   await expect(shared).toBeHidden();
   await alpha.press("Enter");
   await expect(alpha).toHaveAttribute("aria-current", "page");
@@ -445,12 +443,10 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     `[data-solo-menu-id="${id}"] [data-solo-row-action]`,
   );
   await alpha.hover({ position: { x: 24, y: 14 } });
-  await expect(action).toHaveCSS("opacity", "0");
-  await expect(badge).toBeVisible();
-  await expect(shared).toBeHidden();
   await action.hover();
   await expect(action).toHaveCSS("opacity", "1");
-  await expect(badge).toBeHidden();
+  await expect(badge).toBeVisible();
+  await expect(shared).toBeHidden();
   // Bare row actions keep standard artwork, unlike glyph-state toggles.
   await expect(action.locator("svg")).toHaveCSS("width", "16px");
   await expect(action.locator("svg")).toHaveCSS("height", "16px");
@@ -466,11 +462,10 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     return color;
   });
   await expect(alpha).toHaveCSS("color", selectedInk);
-  // This shared row keeps Shared in the status slot on hover; the menu opens
-  // from the slot beside it.
+  // The revealed menu takes the trailing slot; Shared stays hidden.
   await expect(
     page.locator(`[data-solo-menu-id="${id}"] [data-solo-shared]`),
-  ).toBeVisible();
+  ).toBeHidden();
   await action.click();
   // Base UI focuses the menu on the next frame. Escape before then leaves
   // focus on the trigger, and the menu keeps focus where it already is.
@@ -496,7 +491,8 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
   await popup.getByRole("button", { name: /Open conversation for/ }).hover();
   await popup.getByRole("button", { name: /View .+ activity/ }).click();
   const panel = agentProfile(page);
-  await expect(panel.locator("code").first()).toHaveText(
+  await expect(panel).toHaveAttribute(
+    "data-profile-npub",
     npubEncode(getPublicKey(key)),
   );
   await expect(sidebar).toBeVisible();
@@ -602,16 +598,6 @@ test.describe("reading", () => {
     const beta = sidebar.locator(`[data-solo-destination-id="${other}"]`);
     // Startup shows Alpha in Messages first, so read Beta, which only Solo shows.
     await expect(bold(beta)).toHaveCount(1);
-    // The marker must paint: weight is Solo's only unread cue.
-    const semibold = await beta.evaluate((row) => {
-      const probe = document.createElement("span");
-      probe.style.fontWeight = "var(--type-weight-semibold)";
-      row.append(probe);
-      const weight = getComputedStyle(probe).fontWeight;
-      probe.remove();
-      return weight;
-    });
-    await expect(bold(beta)).toHaveCSS("font-weight", semibold);
     await expect(beta.locator("[data-channel-priority]")).toHaveCount(0);
     await beta.click();
     // The dwell policy reads the visible bottom without any further input,

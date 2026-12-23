@@ -89,7 +89,7 @@ test.use({ historyCounts: { alpha: 1, beta: 0 } });
 test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const requests = [];
   let messageSignRequests = 0;
   await page.route("**/api/relay/*/sign", (route) => {
@@ -162,7 +162,7 @@ test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
     page.getByRole("tab", { name: "GIF", exact: true }),
   ).toBeVisible();
   await expect(picker).toBeVisible();
-  await expect(picker).toHaveCSS("border-radius", "24px");
+  await expect(picker).toHaveCSS("border-radius", "16px");
   await expect(picker).toHaveCSS("border-top-width", "1px");
   await expect(picker).not.toHaveCSS("box-shadow", "none");
   const emojiTab = page.getByRole("tab", { name: "Emoji", exact: true });
@@ -292,7 +292,16 @@ test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
   await expect(searchFrame).toHaveCSS("outline-style", "none");
   await expect(searchFrame).toHaveClass(/search-field/);
   await expect(searchFrame).toHaveCSS("background-color", "rgb(255, 255, 255)");
-  await expect(searchFrame).toHaveCSS("border-top-color", "rgb(128, 128, 128)");
+  // After a key press, the focused field shows keyboard focus as its border.
+  const focusBorder = await searchFrame.evaluate((element) => {
+    const probe = document.createElement("div");
+    probe.style.borderColor = "var(--border-focus)";
+    element.append(probe);
+    const color = getComputedStyle(probe).borderColor;
+    probe.remove();
+    return color;
+  });
+  await expect(searchFrame).toHaveCSS("border-top-color", focusBorder);
   await expect(search).toHaveCSS("color", "rgb(15, 15, 15)");
   await expect(search).toHaveCSS("font-family", /Inter Variable/);
   const gifSearchPosition = await searchFrame.boundingBox();
@@ -418,7 +427,6 @@ test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
   await expect(
     page.getByTestId("klipy-gif-grid").getByRole("button"),
   ).toHaveCount(2);
-  await page.screenshot({ path: testInfo.outputPath("gif-picker.png") });
 
   await trending.click();
   // A picked GIF joins the attachment row, where it sends, not the prose.
@@ -609,7 +617,7 @@ test.describe("GIF send roundtrip", () => {
   test("chosen GIF sends as an image attachment instead of visible markdown body text", async ({
     page,
     app,
-  }, testInfo) => {
+  }) => {
     await page.route("**/api/relay/*/gif-info", fulfillGifInfo);
     await page.route("**/api/relay/*/gifs", (route) =>
       route.fulfill({
@@ -659,9 +667,6 @@ test.describe("GIF send roundtrip", () => {
     await expect(draft).toHaveJSProperty("value", "");
     await expect(draft).toBeFocused();
     await page.keyboard.type("Look at this");
-    await page.screenshot({
-      path: testInfo.outputPath("gif-draft-preview.png"),
-    });
     await draft.press("Enter");
     await expect(row).toHaveCount(0);
 

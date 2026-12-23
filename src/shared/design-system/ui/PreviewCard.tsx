@@ -1,6 +1,7 @@
 import { PreviewCard as BasePreviewCard } from "@base-ui/react/preview-card";
 import {
   useCallback,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactElement,
@@ -8,7 +9,8 @@ import {
   type RefObject,
 } from "react";
 import { behindActiveOverlay, observeOverlays } from "../overlayLayer";
-import { hoverOpenTiming } from "./hoverIntent";
+import { hoverOpenTiming, type HoverOpen } from "./hoverIntent";
+import { anchor, node, oneOf, pluginProps, str } from "../plugin-props";
 
 export type PreviewCardProps = {
   /** The one interactive element that anchors and reveals this preview. */
@@ -16,6 +18,8 @@ export type PreviewCardProps = {
   /** Context that supplements, but never replaces, the trigger's destination. */
   children: ReactNode;
   open?: boolean;
+  /** A controlled preview waiting for content. Only a rested hover or focus owns Escape. */
+  pending?: "rest" | "hover" | "focus" | undefined;
   onOpenChange?: BasePreviewCard.Root.Props["onOpenChange"];
   side?: BasePreviewCard.Positioner.Props["side"];
   /** Distance from the anchor; defaults to 8px. */
@@ -26,15 +30,24 @@ export type PreviewCardProps = {
   anchor?: BasePreviewCard.Positioner.Props["anchor"];
   /** A preview in the same group is already open: move to this one at once. */
   warm?: boolean;
-  className?: string;
+  /** Seam previews use the helpful hint rest before opening. */
+  intent?: HoverOpen;
+  className?: string | undefined;
   id?: string;
   "aria-label"?: string;
   /** Optional anchor that makes the whole card open the trigger's destination. */
   link?: ReactElement;
   /** First supplemental control or scrollport, reachable with Tab. Not used with link. */
   actionRef?: RefObject<HTMLElement | null>;
+  /** Hover-only actions whose keyboard equivalents live outside this preview. */
+  pointerActions?: boolean;
   /** Keep within the viewport when space is tight; defaults to interactive previews. */
   sticky?: boolean;
+  /** "inverse" is a short tip. "media" lets an image or video fill the card. */
+  tone?: "surface" | "inverse" | "media";
+  /** The id of a popup that belongs with the trigger, such as its field's
+   * suggestions. The preview shows over it instead of hiding behind it. */
+  ownPopup?: string | undefined;
 };
 
 const focusableActions =
@@ -65,26 +78,30 @@ export function PreviewCard({
   trigger,
   children,
   open,
+  pending,
   onOpenChange,
   side = "bottom",
   sideOffset = 8,
   align = "start",
   anchor,
   warm = false,
+  intent = "preview",
   className,
   id,
   link,
   actionRef,
-  sticky = !!actionRef,
+  pointerActions = false,
+  sticky = !!actionRef || pointerActions,
+  tone = "surface",
+  ownPopup,
   "aria-label": label,
 }: PreviewCardProps) {
   const triggerRef = useRef<HTMLAnchorElement>(null);
-  const [boundary, setBoundary] = useState<HTMLElement>();
+  // The group becomes warm as soon as its first preview opens. Capture the
+  // entry state before that update so only the first preview grows in.
+  const [openedWarm, setOpenedWarm] = useState(false);
   const rememberTrigger = useCallback((element: HTMLAnchorElement | null) => {
     triggerRef.current = element;
-    setBoundary(
-      element?.closest<HTMLElement>("[data-overlay-boundary]") ?? undefined,
-    );
   }, []);
   const actions = useRef<BasePreviewCard.Root.Actions>(null);
   const popupRef = useRef<HTMLDivElement>(null);
@@ -96,24 +113,7 @@ export function PreviewCard({
   const heldLeave = useRef(false);
   // The card reopened during its exit, keeping its place in the top layer.
   const rejoin = useRef(false);
-  const promote = useCallback((positioner: HTMLDivElement) => {
-    // Join the top layer after the hovered row's floating actions, but not
-    // above an unrelated interactive overlay. The portal is never inside one.
-    // Base UI still owns placement, timing, focus and unmounting.
-    const update = () => {
-      const trigger = triggerRef.current;
-      if (trigger && behindActiveOverlay(trigger)) positioner.hidePopover?.();
-      else if (rejoin.current && popupRef.current?.hasAttribute("data-open")) {
-        // The reopening has committed, with any row actions that the same
-        // pointer move showed again. Join again, after them. A manual
-        // popover keeps focus through this.
-        rejoin.current = false;
-        positioner.hidePopover?.();
-        positioner.showPopover?.();
-      } else positioner.showPopover?.();
-    };
-    update();
-    const stopObserving = observeOverlays(update);
+  const observeScroll = useCallback((pending: boolean) => {
     // Hover cannot see its trigger scroll away from a still pointer: the
     // preview would stay open, follow the trigger out of its scroller and
     // take the wheel. Keyboard focus keeps its preview, because focusing a
@@ -132,9 +132,9 @@ export function PreviewCard({
       triggerPlace.current = place;
       const keyboard = ":focus-visible, :has(:focus-visible)";
       if (
-        popup?.hasAttribute("data-open") &&
+        (pending || popup?.hasAttribute("data-open")) &&
         !trigger.matches(keyboard) &&
-        !popup.matches(keyboard) &&
+        !popup?.matches(keyboard) &&
         (!before ||
           !place ||
           Math.abs(place.x - before.x) >= 1 ||
@@ -142,41 +142,102 @@ export function PreviewCard({
       )
         actions.current?.close();
     };
-    // While hit-testing is suppressed, the trigger cannot hear the pointer
-    // leave. Close a held preview once the pointer is off both surfaces.
-    const trackPointer = (event: PointerEvent) => {
-      pointer.current = {
-        x: event.clientX,
-        y: event.clientY,
-        time: event.timeStamp,
-      };
-      const trigger = triggerRef.current;
-      if (
-        heldLeave.current &&
-        trigger &&
-        !isOver(trigger, event.clientX, event.clientY) &&
-        !(event.target instanceof Node && positioner.contains(event.target))
-      ) {
-        heldLeave.current = false;
-        actions.current?.close();
-      }
-    };
     document.addEventListener("scroll", closeOnScroll, {
       capture: true,
       passive: true,
     });
-    document.addEventListener("pointermove", trackPointer, {
-      capture: true,
-      passive: true,
-    });
-    return () => {
-      stopObserving();
-      heldLeave.current = false;
-      pointer.current = null;
-      document.removeEventListener("scroll", closeOnScroll, true);
-      document.removeEventListener("pointermove", trackPointer, true);
-    };
+    return () => document.removeEventListener("scroll", closeOnScroll, true);
   }, []);
+  // Base UI mounts its dismissal handlers with the popup. Before then the
+  // pending preview gets first chance at Escape, ahead of its enclosing pane.
+  useLayoutEffect(() => {
+    const trigger = triggerRef.current;
+    if (!pending || !trigger) return;
+    // A background recheck can take an open card back to pending. Return
+    // focus before its destination unmounts, only if it still owns focus.
+    if (popupRef.current?.contains(document.activeElement))
+      trigger.focus({ preventScroll: true });
+    const dismiss = (event: KeyboardEvent) => {
+      if (
+        event.key !== "Escape" ||
+        event.shiftKey ||
+        event.defaultPrevented ||
+        event.isComposing ||
+        event.keyCode === 229 ||
+        behindActiveOverlay(trigger)
+      )
+        return;
+      event.preventDefault();
+      event.stopPropagation();
+      actions.current?.close();
+    };
+    if (pending !== "rest") document.addEventListener("keydown", dismiss, true);
+    if (pending === "rest")
+      triggerPlace.current = trigger.getBoundingClientRect();
+    const stopScroll = pending !== "focus" && observeScroll(true);
+    return () => {
+      document.removeEventListener("keydown", dismiss, true);
+      if (stopScroll) stopScroll();
+    };
+  }, [pending, observeScroll]);
+  const promote = useCallback(
+    (positioner: HTMLDivElement) => {
+      // Join the top layer after the hovered row's floating actions, but not
+      // above an unrelated interactive overlay. The portal is never inside one.
+      // Base UI still owns placement, timing, focus and unmounting.
+      const update = () => {
+        const trigger = triggerRef.current;
+        const own = ownPopup ? document.getElementById(ownPopup) : null;
+        if (trigger && behindActiveOverlay(trigger, own))
+          positioner.hidePopover?.();
+        else if (
+          rejoin.current &&
+          popupRef.current?.hasAttribute("data-open")
+        ) {
+          // The reopening has committed, with any row actions that the same
+          // pointer move showed again. Join again, after them. A manual
+          // popover keeps focus through this.
+          rejoin.current = false;
+          positioner.hidePopover?.();
+          positioner.showPopover?.();
+        } else positioner.showPopover?.();
+      };
+      update();
+      const stopObserving = observeOverlays(update);
+      const stopScroll = observeScroll(false);
+      // While hit-testing is suppressed, the trigger cannot hear the pointer
+      // leave. Close a held preview once the pointer is off both surfaces.
+      const trackPointer = (event: PointerEvent) => {
+        pointer.current = {
+          x: event.clientX,
+          y: event.clientY,
+          time: event.timeStamp,
+        };
+        const trigger = triggerRef.current;
+        if (
+          heldLeave.current &&
+          trigger &&
+          !isOver(trigger, event.clientX, event.clientY) &&
+          !(event.target instanceof Node && positioner.contains(event.target))
+        ) {
+          heldLeave.current = false;
+          actions.current?.close();
+        }
+      };
+      document.addEventListener("pointermove", trackPointer, {
+        capture: true,
+        passive: true,
+      });
+      return () => {
+        stopObserving();
+        heldLeave.current = false;
+        pointer.current = null;
+        stopScroll();
+        document.removeEventListener("pointermove", trackPointer, true);
+      };
+    },
+    [observeScroll, ownPopup],
+  );
   const focusedTrigger = useRef<HTMLElement | null>(null);
   const closingPopup = useRef<HTMLDivElement | null>(null);
   const restoreFocus = () => {
@@ -201,6 +262,10 @@ export function PreviewCard({
       open={open}
       actionsRef={actions}
       onOpenChange={(next, details) => {
+        if (pointerActions && next && details.reason === "trigger-focus") {
+          details.cancel();
+          return;
+        }
         // Scrolling can briefly stop the trigger from hit-testing under a
         // still pointer: the virtualized timeline sets pointer-events: none
         // while it scrolls. WebKit then reports a mouseleave that the
@@ -228,6 +293,7 @@ export function PreviewCard({
         }
         onOpenChange?.(next, details);
         if (details.isCanceled) return;
+        if (next && tone === "media") setOpenedWarm(warm);
         triggerPlace.current = next
           ? (triggerRef.current?.getBoundingClientRect() ?? null)
           : null;
@@ -256,7 +322,7 @@ export function PreviewCard({
     >
       <BasePreviewCard.Trigger
         render={trigger}
-        {...hoverOpenTiming.preview}
+        {...hoverOpenTiming[intent]}
         {...(warm && { delay: 0 })}
         ref={rememberTrigger}
         // Base UI marks every open popup's trigger data-popup-open; this tells
@@ -287,8 +353,8 @@ export function PreviewCard({
         }}
       />
       <BasePreviewCard.Portal>
-        <BasePreviewCard.Positioner
-          collisionBoundary={boundary}
+        <PreviewCardPositioner
+          triggerRef={triggerRef}
           side={side}
           // Keep supplemental controls reachable when no side has enough room.
           sticky={sticky}
@@ -325,17 +391,48 @@ export function PreviewCard({
               .filter(Boolean)
               .join(" ")}
             render={link}
-            role={link ? "link" : actionRef ? "dialog" : "tooltip"}
+            role={
+              link
+                ? "link"
+                : actionRef
+                  ? "dialog"
+                  : pointerActions
+                    ? "group"
+                    : "tooltip"
+            }
             aria-modal={actionRef ? false : undefined}
-            data-interactive={actionRef ? "" : undefined}
+            data-interactive={actionRef || pointerActions ? "" : undefined}
             tabIndex={link ? 0 : undefined}
             data-destination={link ? "" : undefined}
+            data-opened-warm={openedWarm || undefined}
+            data-tone={tone === "surface" ? undefined : tone}
             aria-label={label}
           >
             {children}
           </BasePreviewCard.Popup>
-        </BasePreviewCard.Positioner>
+        </PreviewCardPositioner>
       </BasePreviewCard.Portal>
     </BasePreviewCard.Root>
   );
 }
+/** Mounted only inside Portal while open or exiting so closed triggers avoid
+ * DOM walks while the first open frame still receives its pane boundary. */
+function PreviewCardPositioner({
+  triggerRef,
+  ...props
+}: Omit<BasePreviewCard.Positioner.Props, "collisionBoundary"> & {
+  triggerRef: RefObject<HTMLAnchorElement | null>;
+}) {
+  const boundary =
+    triggerRef.current?.closest<HTMLElement>("[data-overlay-boundary]") ??
+    undefined;
+  return <BasePreviewCard.Positioner {...props} collisionBoundary={boundary} />;
+}
+
+export const plugin = pluginProps<PreviewCardProps>()({
+  trigger: anchor,
+  children: node,
+  side: oneOf("top", "right", "bottom", "left").or("bottom"),
+  align: oneOf("start", "center", "end").or("start"),
+  "aria-label": str,
+});

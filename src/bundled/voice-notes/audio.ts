@@ -6,14 +6,6 @@ export type AudioAttachmentImetaEntry = {
   waveform?: number[];
 };
 
-export type ResolvedAudioAttachment = {
-  duration?: number;
-  filename: string;
-  href: string;
-  size?: number;
-  waveform?: number[];
-};
-
 export const VOICE_NOTE_MAX_DURATION_SECONDS = 5 * 60;
 // Five pixels per sample at 120 ms is 25% slower than the original 90 ms strip.
 export const VOICE_NOTE_WAVEFORM_INTERVAL_MS = 120;
@@ -35,33 +27,6 @@ export function isVoiceNoteAttachment(
   if (!filename.startsWith("voice-note-")) return false;
   if (mime.startsWith("audio/")) return true;
   return mime === "video/mp4" && filename.endsWith(".mp4");
-}
-
-export function isAudioAttachment(
-  entry: AudioAttachmentImetaEntry | undefined,
-): boolean {
-  const mime = entry?.m?.toLowerCase() ?? "";
-  return mime.startsWith("audio/") || isVoiceNoteAttachment(entry);
-}
-
-export function resolveAudioAttachment(
-  entry: AudioAttachmentImetaEntry | undefined,
-  href: string | undefined,
-  childText: string,
-): ResolvedAudioAttachment | null {
-  if (!href || !entry || !isAudioAttachment(entry)) return null;
-
-  return {
-    ...(entry.duration === undefined ? {} : { duration: entry.duration }),
-    filename:
-      entry.filename ||
-      childText.trim() ||
-      href.split("/").pop() ||
-      "voice-note",
-    href,
-    ...(entry.size === undefined ? {} : { size: entry.size }),
-    ...(entry.waveform ? { waveform: entry.waveform } : {}),
-  };
 }
 
 export function applyVoiceNotePlaybackRate(

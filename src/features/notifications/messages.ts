@@ -10,6 +10,7 @@ import type { IncomingListener } from "../relay/incoming";
 import { relayPartition } from "../relay/partition";
 import type { RelaySession } from "../relay/session";
 import type { NotificationsService } from "./service";
+import { OWN_AGENT_MESSAGES } from "./preferences";
 import { messageNotificationText } from "./content";
 
 const labels = {
@@ -53,7 +54,41 @@ export function localSoloAgentReply(
     return "reply";
   if (candidates.some((item) => item.publishing)) return "pending";
 }
-/** No new subscriptions: this first adapter covers only the selected community. */
+export type MessageSender = "person" | "own-agent" | "other-agent";
+/** Who sent a message, for its alert. "Agent" is the profile's `isAgent`; an
+ * agent is the viewer's when its signed profile's verified owner is the
+ * viewer. A claimed but not yet verified owner waits for verification. An
+ * author whose profile is not held is read once, and the alert waits for that
+ * read; an author still unknown after it is a person, so a person is never
+ * silenced. */
+export function messageSender(
+  profiles: Pick<RelaySession["profiles"], "snapshot" | "ensure" | "owner">,
+  author: string,
+  viewer: string,
+  /** The read finished without a profile, so nothing else reports it. */
+  settled: () => void,
+) {
+  let read: "none" | "reading" | "done" = "none";
+  return (): MessageSender | "wait" => {
+    const profile = profiles.snapshot().get(author);
+    if (profile) {
+      if (!profile.isAgent) return "person";
+      if (profiles.owner?.(author) === viewer) return "own-agent";
+      return profile.ownerPubkey === viewer ? "wait" : "other-agent";
+    }
+    if (read === "none") {
+      read = "reading";
+      const done = () => {
+        read = "done";
+        settled();
+      };
+      profiles.ensure([author], "background").then(done, done);
+    }
+    return read === "done" ? "person" : "wait";
+  };
+}
+/** A conversation alert needs its channel in the session already held for the
+ * target's own community, selected or not. No new sessions or subscriptions. */
 export function notificationAuthorized(
   communities: Communities,
   target: OpenTarget,
@@ -69,11 +104,9 @@ export function notificationAuthorized(
   )
     return false;
   if (target.kind !== "conversation") return true;
-  const relay = communities.relay.snapshot();
+  const relay = communities.retained(scope);
   return (
-    !!client.selected &&
-    communityDestination(client.selected).url === scope.communityOrigin &&
-    relay.status === "ready" &&
+    relay?.status === "ready" &&
     relay.viewer === scope.viewer &&
     relay.session.channels
       .list()
@@ -87,53 +120,44 @@ export function notificationAuthorized(
   );
 }
 
+/** Message alerts for every community a session is already held for, selected
+ * or not. It follows those sessions and never opens, promotes or keeps one,
+ * so a community with no session gets no alert. */
 export function bindMessageNotifications(
   notifications: NotificationsService,
   communities: Communities,
   localActivity?: LocalAgentSource,
 ) {
   let closed = false;
-  let session: RelaySession | undefined;
-  let identity = "";
-  let generation = 0;
-  let stopIncoming = () => {};
-  let stopAccess = () => {};
-  let stopSync = () => {};
-  let stopPreferences = () => {};
-  let stopActivity = () => {};
-  const update = () => {
-    const client = communities.snapshot();
-    void notifications.selectViewer(client.viewer);
-    const relay = communities.relay.snapshot();
-    const origin = client.selected
-      ? communityDestination(client.selected).url
-      : undefined;
-    const next = `${client.viewer ?? ""}:${origin ?? ""}:${relay.status}`;
-    if (session === relay.session && identity === next) return;
-    generation++;
-    stopIncoming();
-    stopAccess();
-    stopSync();
-    stopPreferences();
-    stopActivity();
-    notifications.revalidate();
-    session = relay.session;
-    identity = next;
+  type Bound = { session: RelaySession; viewer: string; stop: () => void };
+  const bound = new Map<string, Bound>();
+  let selection = "";
+  let selected: RelaySession | undefined;
+  // Every session's connection reads its sidebar preferences once it is
+  // established, and the session's recovery retries a read that failed for a
+  // reason a retry can fix. Only the selected community asks ahead of that,
+  // so the others add no read.
+  const askAhead = (session: RelaySession) => {
     if (
-      closed ||
-      relay.status !== "ready" ||
-      !origin ||
-      !client.viewer ||
-      relay.viewer !== client.viewer
+      communities.relay.snapshot().session === session &&
+      session.sidebarPreferences.snapshot().status === "idle"
     )
-      return;
-    const viewer = client.viewer;
-    const owned = relay.session;
-    const current = generation;
+      void session.sidebarPreferences.ensure();
+  };
+  const bind = (
+    id: string,
+    origin: string,
+    viewer: string,
+    owned: RelaySession,
+  ) => {
+    const scope = { viewer, communityOrigin: origin };
+    const entry: Bound = { session: owned, viewer, stop: () => {} };
+    bound.set(id, entry);
+    // Still the session held for this community.
     const valid = () =>
       !closed &&
-      generation === current &&
-      communities.relay.snapshot().session === owned;
+      bound.get(id) === entry &&
+      communities.retained(scope)?.session === owned;
     const receive: IncomingListener = (messages) => {
       for (const message of messages) {
         if (!valid()) return;
@@ -144,6 +168,9 @@ export function bindMessageNotifications(
           message.channelId,
           message.messageId,
         );
+        // Nor does an agent where a plugin made agents quiet, apart from a
+        // mention of the viewer it still counts.
+        if (owned.quietAgentIncoming(message, !!attention.mentioned)) continue;
         // A reply whose conversation lookup is pending may become thread
         // attention; admission waits until the lookup decides it.
         const category =
@@ -162,6 +189,28 @@ export function bindMessageNotifications(
           soloReply === "reply"
         )
           continue;
+        // Where a plugin made agents quiet, a relayed message is the verified
+        // agent's: the viewer's own relay reaches here only as that agent's
+        // counted mention. Elsewhere it stays the signer's, as before. An
+        // attestation can verify while the alert waits, so each check asks
+        // again.
+        const author = () =>
+          owned.quietRelayedAgent(message) ?? message.authorId;
+        const senders = new Map<string, () => MessageSender | "wait">();
+        const check = (id: string) => {
+          let read = senders.get(id);
+          if (!read) {
+            read = messageSender(owned.profiles, id, viewer, () =>
+              notifications.revalidate(),
+            );
+            senders.set(id, read);
+          }
+          return read();
+        };
+        // Workflow output is the community's, not an agent's.
+        const sender = message.workflowOwnerId
+          ? () => "person" as const
+          : () => check(author());
         void notifications.admit(
           category,
           labels[category],
@@ -170,15 +219,38 @@ export function bindMessageNotifications(
             target: {
               version: 1,
               kind: "conversation",
-              scope: { viewer, communityOrigin: origin },
+              scope,
               channelId: message.channelId,
               messageId: message.messageId,
-              ...(attention.rootId ? { threadRootId: attention.rootId } : {}),
+              // A reply opens its thread, which a page may claim as it may a
+              // link to it; one whose root is still unknown is placed when it
+              // opens. A top-level message opens in the timeline, even before
+              // the conversation's rows are fresh.
+              ...(attention.rootId
+                ? {
+                    threadRootId: attention.rootId,
+                    messageLink: "thread" as const,
+                  }
+                : attention.reply
+                  ? {}
+                  : { context: "channel" as const }),
             },
           },
           valid,
           () => {
             if (!valid() || Date.now() - message.createdAt * 1000 > 120000)
+              return false;
+            // Before any wait: a plugin quieting the conversation, or its
+            // mentions, meanwhile cancels the alert for good, as does
+            // anything else that leaves the message ineligible.
+            const attention = owned.unread.attention(
+              message.channelId,
+              message.messageId,
+            );
+            if (
+              attention.status === "ineligible" ||
+              owned.quietAgentIncoming(message, !!attention.mentioned)
+            )
               return false;
             if (category === "mention") {
               const current = localSoloAgentReply(
@@ -189,16 +261,42 @@ export function bindMessageNotifications(
               if (current === "reply") return false;
               if (current === "pending") return "wait";
             }
-            const attention = owned.unread.attention(
-              message.channelId,
-              message.messageId,
-            );
+            // The viewer's relay kept as its agent's mention is never the
+            // viewer's own: it waits on the agent's ownership and is dropped
+            // once that no longer verifies.
+            const relay = owned.quietRelayUnverified(message);
+            if (relay === "lost") return false;
+            if (relay === "wait") {
+              // An agent profile the cache dropped is read again once; still
+              // absent after that read, nothing can verify the relay.
+              const agent = message.relayedFrom;
+              return agent &&
+                !owned.profiles.snapshot().get(agent) &&
+                check(agent) === "person"
+                ? false
+                : "wait";
+            }
+            // Other people's agents never alert; the viewer's own agents
+            // alert unless "Messages from your agents" is off.
+            const from = sender();
+            if (from === "wait") return "wait";
+            if (
+              from === "other-agent" ||
+              (from === "own-agent" &&
+                notifications.snapshot().preferences.categories[
+                  OWN_AGENT_MESSAGES
+                ] === false)
+            )
+              return false;
             const sync = owned.unread.sync();
             // Explicit mentions bypass channel mute, as in the legacy policy —
             // including p-tagged messages in DM channels, whose category is
             // "direct". Unknown preferences must not briefly release ordinary
             // alerts at startup; a display-only saved copy cannot cancel them.
-            if (!attention.mentioned) {
+            const relayMutes = owned.relayActivity?.muted();
+            if (!attention.mentioned && relayMutes) {
+              if (relayMutes.includes(message.channelId)) return false;
+            } else if (!attention.mentioned) {
               const preferences = owned.sidebarPreferences.snapshot();
               if (
                 !preferences.cached &&
@@ -214,7 +312,6 @@ export function bindMessageNotifications(
             const whileViewing =
               notifications.snapshot().preferences.notifyWhileViewing;
             if (
-              attention.status === "ineligible" ||
               (!attention.pending && attention.category !== category) ||
               (!whileViewing && attention.viewing)
             )
@@ -241,9 +338,9 @@ export function bindMessageNotifications(
                 .channels.find((item) => item.id === message.channelId),
               owned.profiles
                 .snapshot()
-                .get(message.workflowOwnerId ?? message.authorId),
+                .get(message.workflowOwnerId ?? author()),
               owned.names.resolve(
-                message.workflowOwnerId ?? message.authorId,
+                message.workflowOwnerId ?? author(),
                 undefined,
                 owned.channels
                   .list()
@@ -254,45 +351,110 @@ export function bindMessageNotifications(
         );
       }
     };
-    stopIncoming = owned.subscribeIncoming(receive);
+    const stopIncoming = owned.subscribeIncoming(receive);
     // Only reconsider retained live candidates; readiness is not an event source.
-    stopSync = owned.unread.subscribeSync(() => notifications.revalidate());
-    stopActivity =
-      localActivity?.subscribeWork(() => notifications.revalidate()) ??
-      (() => {});
+    const stopSync = owned.unread.subscribeSync(() =>
+      notifications.revalidate(),
+    );
     const preferencesChanged = () => {
       notifications.revalidate();
-      if (owned.sidebarPreferences.snapshot().status === "idle")
-        void owned.sidebarPreferences.ensure();
+      askAhead(owned);
     };
-    stopPreferences = owned.sidebarPreferences.subscribe(preferencesChanged);
-    preferencesChanged();
-    // App-global ownership: Channels may not be mounted. Start its shared
-    // observation only after discovery, so an empty startup roster cannot
-    // consume the unread owner's one-shot evidence repair.
+    const stopSidebar = owned.sidebarPreferences.subscribe(preferencesChanged);
+    const stopRelayMutes =
+      owned.relayActivity?.subscribeMuted(() => notifications.revalidate()) ??
+      (() => {});
+    // A sender's profile or verified owner arriving releases or drops the
+    // alerts waiting on it.
+    const stopProfiles = owned.profiles.subscribe(() =>
+      notifications.revalidate(),
+    );
+    // A plugin quieting a conversation, or its mentions, drops alerts
+    // waiting there; restoring the setting doesn't bring them back.
+    const stopQuietAgents = owned.subscribeQuietAgentPolicy(() =>
+      notifications.revalidate(),
+    );
+    // App-global ownership: Channels may not be mounted, and a session opened
+    // for an agent has no badge observer. Start the shared observation only
+    // after discovery, so an empty startup roster cannot consume the unread
+    // owner's one-shot evidence repair.
     const accessChanged = () => {
       notifications.revalidate();
+      // The Dock badge counts the selected community only.
+      if (communities.relay.snapshot().session === owned)
+        notifications.revalidateDockBadge();
       if (
         owned.channels.list().status === "ready" &&
         owned.unread.sync().capability !== "unsupported"
       )
         void owned.unread.ensure();
     };
-    stopAccess = owned.channels.subscribeList(accessChanged);
+    const stopAccess = owned.channels.subscribeList(accessChanged);
+    entry.stop = () => {
+      stopIncoming();
+      stopSync();
+      stopSidebar();
+      stopRelayMutes();
+      stopProfiles();
+      stopQuietAgents();
+      stopAccess();
+    };
+    // Both run only now, so anything they reach can already stop this entry.
+    preferencesChanged();
     accessChanged();
   };
-  const stop = communities.relay.subscribe(update);
+  const update = () => {
+    const client = communities.snapshot();
+    void notifications.selectViewer(client.viewer);
+    const viewer = client.viewer;
+    const relay = communities.relay.snapshot();
+    const next = `${viewer ?? ""}:${client.selected ?? ""}:${relay.status}`;
+    const reselected = selected !== relay.session;
+    // The Dock badge counts the selected community only, so it follows that
+    // community's session and connection, not the other held sessions.
+    const dock = reselected || selection !== next;
+    let changed = dock;
+    selected = relay.session;
+    selection = next;
+    const held = new Set<string>();
+    if (!closed && viewer)
+      for (const id of communities.held()) {
+        const origin = communityDestination(id).url;
+        const state = communities.retained({ viewer, communityOrigin: origin });
+        if (state?.status !== "ready" || state.viewer !== viewer) continue;
+        held.add(id);
+        const entry = bound.get(id);
+        if (entry?.session === state.session && entry.viewer === viewer)
+          continue;
+        entry?.stop();
+        bind(id, origin, viewer, state.session);
+        changed = true;
+      }
+    for (const [id, entry] of bound) {
+      if (held.has(id)) continue;
+      entry.stop();
+      bound.delete(id);
+      changed = true;
+    }
+    // A community bound while it was not selected has not asked yet.
+    const current = client.selected ? bound.get(client.selected) : undefined;
+    if (reselected && current) askAhead(current.session);
+    if (!changed) return;
+    notifications.revalidate();
+    if (dock) notifications.revalidateDockBadge();
+  };
+  const stopHeld = communities.subscribeHeld(update);
   const stopCommunities = communities.subscribe(update);
+  const stopActivity =
+    localActivity?.subscribeWork(() => notifications.revalidate()) ??
+    (() => {});
   update();
   return () => {
     closed = true;
-    generation++;
-    stop();
+    stopHeld();
     stopCommunities();
-    stopIncoming();
-    stopAccess();
-    stopSync();
-    stopPreferences();
     stopActivity();
+    for (const entry of bound.values()) entry.stop();
+    bound.clear();
   };
 }

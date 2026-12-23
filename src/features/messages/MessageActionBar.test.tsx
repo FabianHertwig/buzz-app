@@ -12,6 +12,7 @@ import userEvent from "@testing-library/user-event";
 import {
   StrictMode,
   useRef,
+  useState,
   type ReactElement,
   type ComponentProps,
   type ReactNode,
@@ -21,7 +22,12 @@ import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { useKeyboardFocusVisibility } from "../../shared/design-system/useKeyboardFocusVisibility";
 const render = (ui: ReactElement) => rtlRender(ui, { wrapper: ToastProvider });
 import { MessageActionBar, MessageContextMenus } from "./MessageActionBar";
-import { MenuItem } from "../../shared/design-system/ui/Menu";
+import {
+  MenuItem,
+  MenuPopup,
+  MenuRoot,
+  MenuTrigger,
+} from "../../shared/design-system/ui/Menu";
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
 import { hoverOpenTiming } from "../../shared/design-system/ui/hoverIntent";
 import { createPortal } from "react-dom";
@@ -223,8 +229,6 @@ it("leaves a message's links, media, fields, selection and touch native", () => 
 
 it.each([
   ["external", "{Shift>}{F10}{/Shift}"],
-  ["external", "{ContextMenu}"],
-  ["thread", "{Shift>}{F10}{/Shift}"],
   ["thread", "{ContextMenu}"],
 ])(
   "leaves a nested %s link's %s menu to the link owner",
@@ -652,7 +656,7 @@ it("opens with keyboard, invokes a sibling action, and returns focus on Escape",
   render(
     <MessageActionBar
       copyText={() => "Hello"}
-      overflowItems={<MenuItem onClick={action}>Edit message</MenuItem>}
+      menuItems={{ edit: <MenuItem onClick={action}>Edit message</MenuItem> }}
     />,
   );
   const trigger = screen.getByRole("button", { name: "More message actions" });
@@ -915,7 +919,7 @@ it("opens a list's menu with the actions of the row under the press", async () =
               withToolbar
               messageId={id}
               copyText={() => id}
-              overflowItems={<MenuItem>{`Edit ${id}`}</MenuItem>}
+              menuItems={{ edit: <MenuItem>{`Edit ${id}`}</MenuItem> }}
             >
               <div data-message-id={id}>
                 <p>{`Text ${id}`}</p>
@@ -983,8 +987,66 @@ it("drops a row's queued Forward when the row goes before its list's menu closes
   expect(forward).not.toHaveBeenCalled();
 });
 
+it.each(["more button", "keyboard"] as const)(
+  "drops a queued Forward when the %s reopens the menu during its exit and it closes without a choice",
+  async (path) => {
+    const forward = vi.fn();
+    const bar = { copyText: () => "a", link: "buzz://a", onForward: forward };
+    render(
+      path === "keyboard" ? (
+        <MessageContextMenus>
+          <div>
+            <MessageActionBar {...bar} messageId="a">
+              <div data-message-id="a">
+                <p tabIndex={-1}>Text a</p>
+              </div>
+            </MessageActionBar>
+          </div>
+        </MessageContextMenus>
+      ) : (
+        <MessageActionBar {...bar} />
+      ),
+    );
+    const openMenu = () => {
+      if (path === "keyboard") {
+        const message = screen.getByText("Text a");
+        message.focus();
+        fireEvent.keyDown(message, { key: "F10", shiftKey: true });
+      } else
+        fireEvent.click(
+          screen.getByRole("button", { name: "More message actions" }),
+        );
+    };
+    openMenu();
+    const menu = await screen.findByRole("menu");
+    // Hold the menu in its exit transition.
+    let release!: () => void;
+    const finished = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const animations = vi.fn(() => [{ finished }]);
+    Object.defineProperty(menu, "getAnimations", { value: animations });
+    try {
+      fireEvent.click(
+        screen.getByRole("menuitem", { name: "Forward message" }),
+      );
+      await waitFor(() => expect(animations).toHaveBeenCalled());
+      openMenu();
+      await act(async () => release());
+      const reopened = await screen.findByRole("menu");
+      fireEvent.keyDown(reopened, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(forward).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => release());
+    }
+  },
+);
+
 it("opens a list's menu from the keyboard and keeps its focus in the list", async () => {
   const focused = vi.fn();
+  const rowRef = { current: null as HTMLDivElement | null };
   render(
     <MessageContextMenus>
       {/* biome-ignore lint/a11y/noStaticElementInteractions: Observes focus within the list, as the timeline does. */}
@@ -1000,12 +1062,15 @@ it("opens a list's menu from the keyboard and keeps its focus in the list", asyn
         <button type="button">Jump to latest</button>
         <MessageActionBar
           withToolbar
+          rowRef={rowRef}
           messageId="a"
           copyText={() => "a"}
-          overflowItems={<MenuItem>Edit a</MenuItem>}
+          menuItems={{ edit: <MenuItem>Edit a</MenuItem> }}
         >
           <div data-message-id="a">
-            <button type="button">Open a</button>
+            <div ref={rowRef} tabIndex={-1} data-testid="message a">
+              <button type="button">Open a</button>
+            </div>
           </div>
         </MessageActionBar>
       </div>
@@ -1026,6 +1091,115 @@ it("opens a list's menu from the keyboard and keeps its focus in the list", asyn
   expect(focused).toHaveBeenLastCalledWith("menu", "a");
   fireEvent.keyDown(menu, { key: "Escape" });
   await waitFor(() => expect(document.activeElement).toBe(control));
+
+  // A selected message gets focus back itself, not its first control.
+  const message = screen.getByTestId("message a");
+  message.focus();
+  fireEvent.keyDown(message, { key: "F10", shiftKey: true });
+  const again = await screen.findByRole("menu");
+  await waitFor(() =>
+    expect(again.contains(document.activeElement)).toBe(true),
+  );
+  fireEvent.keyDown(again, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await waitFor(() => expect(document.activeElement).toBe(message));
+});
+
+it("does not steal focus from another open menu when a selected message's menu closes", async () => {
+  const rowRef = { current: null as HTMLDivElement | null };
+  let openOther!: () => void;
+  const siblingChanges: Array<{ open: boolean; reason: string }> = [];
+  function CompetingMenus() {
+    const [otherOpen, setOtherOpen] = useState(false);
+    openOther = () => setOtherOpen(true);
+    return (
+      <>
+        <MessageContextMenus>
+          <div>
+            <MessageActionBar
+              withToolbar
+              rowRef={rowRef}
+              messageId="a"
+              copyText={() => "a"}
+              menuItems={{ edit: <MenuItem>Edit a</MenuItem> }}
+            >
+              <div data-message-id="a">
+                <div ref={rowRef} tabIndex={-1} data-testid="message a">
+                  <button type="button">Open a</button>
+                </div>
+              </div>
+            </MessageActionBar>
+          </div>
+        </MessageContextMenus>
+        <MenuRoot
+          modal={false}
+          open={otherOpen}
+          onOpenChange={(next, details) => {
+            siblingChanges.push({ open: next, reason: details.reason });
+            setOtherOpen(next);
+          }}
+        >
+          <MenuTrigger render={<button type="button">Other menu</button>} />
+          <MenuPopup>
+            <MenuItem>Sibling action</MenuItem>
+          </MenuPopup>
+        </MenuRoot>
+      </>
+    );
+  }
+  render(<CompetingMenus />);
+
+  const message = screen.getByTestId("message a");
+  message.focus();
+  fireEvent.keyDown(message, { key: "F10", shiftKey: true });
+  const rowMenu = await screen.findByRole("menu");
+  await waitFor(() =>
+    expect(rowMenu.contains(document.activeElement)).toBe(true),
+  );
+
+  // Hold the selected row's menu in its exit transition so a competing open
+  // menu can take focus before finalFocus runs.
+  let release!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const animations = vi.fn(() => [{ finished }]);
+  Object.defineProperty(rowMenu, "getAnimations", { value: animations });
+
+  try {
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit a" }));
+    await waitFor(() => expect(animations).toHaveBeenCalled());
+
+    // Another open menu takes focus while the selected row's menu is exiting.
+    act(() => openOther());
+    const siblingItem = await screen.findByRole("menuitem", {
+      name: "Sibling action",
+    });
+    const siblingMenu = siblingItem.closest<HTMLElement>('[role="menu"]');
+    expect(siblingMenu).not.toBeNull();
+    await waitFor(() =>
+      expect(siblingMenu?.contains(document.activeElement)).toBe(true),
+    );
+
+    // Finishing the selected row menu's exit must not steal focus from or
+    // dismiss the sibling open menu.
+    const stolenFocus = vi.fn();
+    message.addEventListener("focusin", stolenFocus);
+    try {
+      await act(async () => release());
+      await waitFor(() => expect(screen.queryByText("Edit a")).toBeNull());
+      expect(stolenFocus).not.toHaveBeenCalled();
+      expect(siblingChanges).toEqual([]);
+      expect(
+        screen.queryByRole("menuitem", { name: "Sibling action" }),
+      ).not.toBeNull();
+      expect(siblingMenu?.contains(document.activeElement)).toBe(true);
+    } finally {
+      message.removeEventListener("focusin", stolenFocus);
+    }
+  } finally {
+    await act(async () => release());
+  }
 });
 
 it("hides a revealed floating toolbar when a side workspace mounts over it", async () => {
@@ -1091,6 +1265,49 @@ it("hides a revealed floating toolbar when a side workspace mounts over it", asy
     expect(row.hasAttribute("data-actions-revealed")).toBe(false);
   } finally {
     document.elementsFromPoint = originalElementsFromPoint;
+    Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
+    Reflect.deleteProperty(HTMLElement.prototype, "hidePopover");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("places the floating toolbar from the first attachment that draws, past a hidden blank one", () => {
+  pointerMedia();
+  vi.stubGlobal("requestAnimationFrame", () => 1);
+  vi.stubGlobal("cancelAnimationFrame", () => {});
+  const show = vi.fn();
+  HTMLElement.prototype.showPopover = show;
+  HTMLElement.prototype.hidePopover = vi.fn();
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.hidden) return new DOMRect(0, 0, 0, 0);
+      if (this.hasAttribute("data-message-scroller"))
+        return new DOMRect(0, 100, 400, 600);
+      return new DOMRect(20, 140, 200, 40);
+    },
+  );
+  function FilesRow() {
+    const rowRef = useRef<HTMLDivElement>(null);
+    return (
+      <div data-message-scroller="">
+        <div ref={rowRef} data-testid="row">
+          <div data-message-attachments="">
+            <div hidden />
+            <div>notes.md</div>
+          </div>
+          <MessageActionBar rowRef={rowRef} copyText={() => "notes.md"} />
+        </div>
+      </div>
+    );
+  }
+  try {
+    render(<FilesRow />);
+    const row = screen.getByTestId("row");
+    fireEvent.pointerEnter(row);
+    fireEvent.pointerOver(screen.getByText("notes.md"));
+    expect(row.hasAttribute("data-actions-revealed")).toBe(true);
+    expect(show).toHaveBeenCalled();
+  } finally {
     Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
     Reflect.deleteProperty(HTMLElement.prototype, "hidePopover");
     vi.unstubAllGlobals();

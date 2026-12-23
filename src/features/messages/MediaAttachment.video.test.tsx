@@ -72,15 +72,89 @@ it.each([true, false])(
     });
     expect(link).toHaveTextContent("+3");
     expect(view.queryByRole("button", { name: "Play video" })).toBeNull();
-    if (available)
-      expect(view.container.querySelector("video")).toHaveAttribute(
-        "preload",
-        "metadata",
-      );
     fireEvent.click(link);
     expect(open).toHaveBeenCalledWith(videoAttachment, 0);
   },
 );
+
+it.each([
+  [undefined, undefined, false, "auto"],
+  [undefined, undefined, true, "auto"],
+  ["https://fixture.test/poster.jpg", undefined, false, "metadata"],
+  ["https://fixture.test/poster.jpg", "none", false, "none"],
+  [undefined, "none", true, "none"],
+] as const)(
+  "caps auto preload to metadata without raising none (%s, %s, compact=%s)",
+  (previewUrl, preload, compact, expected) => {
+    const { container } = render(
+      <MediaAttachment
+        attachment={{ ...videoAttachment, ...(previewUrl && { previewUrl }) }}
+        media={media}
+        {...(preload && { preload })}
+        compact={compact}
+      />,
+    );
+    expect(container.querySelector("video")).toHaveAttribute(
+      "preload",
+      expected,
+    );
+  },
+);
+
+it.each(["loadedData", "playing"] as const)(
+  "keeps the poster overlay after play until %s arrives",
+  (readyEvent) => {
+    const posterUrl = "https://fixture.test/poster.jpg";
+    const { container } = render(
+      <MediaAttachment
+        attachment={{ ...videoAttachment, previewUrl: posterUrl }}
+        media={media}
+      />,
+    );
+    const video = container.querySelector("video");
+    const preview = container.querySelector("[data-video-preview]");
+    if (!video || !preview) throw new Error("Missing video preview");
+    Object.defineProperty(video, "readyState", {
+      configurable: true,
+      value: HTMLMediaElement.HAVE_METADATA,
+    });
+    const poster = () =>
+      container.querySelector(`img[src="${media(posterUrl)}"]`);
+    expect(poster()).not.toBeNull();
+
+    fireEvent.play(video);
+    expect(preview).toHaveAttribute("data-started", "true");
+    expect(preview).toHaveAttribute("data-playing", "true");
+    expect(poster()).not.toBeNull();
+
+    fireEvent[readyEvent](video);
+    expect(poster()).toBeNull();
+  },
+);
+
+it("keeps the source if the pointer leaves between Play and the play event", () => {
+  const { container } = render(
+    <MediaAttachment
+      attachment={{
+        ...videoAttachment,
+        previewUrl: "https://fixture.test/poster.jpg",
+        dimensions: { width: 320, height: 180 },
+      }}
+      media={media}
+    />,
+  );
+  const video = container.querySelector("video");
+  if (!video) throw new Error("Missing video element");
+  const play = vi.spyOn(video, "play").mockResolvedValue(undefined);
+  const button = screen.getByRole("button", { name: "Play video" });
+  expect(video).not.toHaveAttribute("src");
+  fireEvent.pointerOver(button);
+  expect(video).toHaveAttribute("src", media(videoAttachment.url));
+  fireEvent.click(button);
+  fireEvent.pointerOut(button);
+  expect(play).toHaveBeenCalledTimes(1);
+  expect(video).toHaveAttribute("src", media(videoAttachment.url));
+});
 
 it("tracks received video play, pause, time updates, and review handoff", () => {
   const onPlayback = vi.fn();
@@ -129,6 +203,151 @@ it("tracks received video play, pause, time updates, and review handoff", () => 
     screen.getByRole("button", { name: "Play video" }),
   ).toBeInTheDocument();
   expect(preview).not.toHaveAttribute("data-playing");
+});
+
+it("lets waiting previews take over from stalled ones, and retries those", () => {
+  vi.useFakeTimers();
+  try {
+    const load = vi
+      .spyOn(HTMLMediaElement.prototype, "load")
+      .mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "networkState", "get").mockReturnValue(
+      HTMLMediaElement.NETWORK_LOADING,
+    );
+    const list = (names: string) =>
+      [...names].map((name) => (
+        <MediaAttachment
+          key={name}
+          attachment={{ ...videoAttachment, url: name }}
+          media={media}
+        />
+      ));
+    const { container, rerender } = render(list("abc"));
+    const loading = () =>
+      Array.from(container.querySelectorAll("video[src]"), (video) =>
+        video.getAttribute("src")?.at(-1),
+      ).join("");
+    const wait = (ms: number) => act(() => vi.advanceTimersByTime(ms));
+
+    // Nothing else needs the connections, so slow previews keep loading.
+    wait(60_000);
+    expect(loading()).toBe("abc");
+    rerender(list("abcd"));
+    expect(loading()).toBe("abc");
+    wait(5000);
+    expect(loading()).toBe("bcd");
+    // Every stalled preview gets another turn.
+    rerender(list("abcdef"));
+    wait(300_000);
+    expect(loading()).toHaveLength(3);
+    const seen = new Set(loading());
+    for (let i = 0; i < 100; i++) {
+      wait(5000);
+      for (const name of loading()) seen.add(name);
+    }
+    expect([...seen].sort().join("")).toBe("abcdef");
+
+    // A new preview goes ahead of those retries.
+    rerender(list("abcdefg"));
+    wait(5000);
+    expect(loading()).toContain("g");
+
+    // Unmounting releases what a preview holds and makes room for the next.
+    const first = container.querySelector("video[src]");
+    const name = first?.getAttribute("src")?.at(-1) ?? "";
+    load.mockClear();
+    rerender(list("abcdefg".replace(name, "")));
+    expect(first).not.toHaveAttribute("src");
+    expect(load.mock.contexts).toContain(first);
+    expect(loading()).toHaveLength(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("keeps the inline position when fullscreen pauses before metadata", () => {
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  const { container } = render(
+    <MediaAttachment attachment={videoAttachment} media={media} />,
+  );
+  const inline = container.querySelector("video");
+  if (!inline) throw new Error("Missing inline video");
+  mockPlayback(inline);
+  fireEvent.pointerOver(inline);
+  inline.currentTime = 42;
+  fireEvent.timeUpdate(inline);
+  fireEvent.click(
+    screen.getByRole("button", { name: "Open video fullscreen" }),
+  );
+  const full = screen.getByRole("dialog").querySelector("video");
+  if (!full) throw new Error("Missing fullscreen video");
+
+  // Chromium sends a timeupdate at zero before the pause event.
+  fireEvent.timeUpdate(full);
+  fireEvent.pause(full);
+  expect(inline.currentTime).toBe(42);
+  fireEvent.loadedMetadata(full);
+  expect(full.currentTime).toBe(42);
+
+  full.currentTime = 0;
+  fireEvent.timeUpdate(full);
+  expect(inline.currentTime).toBe(0);
+});
+
+it("shows that a video is loading until it can play, and pausing it is no failure", async () => {
+  vi.useFakeTimers();
+  try {
+    const { container } = render(
+      <MediaAttachment attachment={videoAttachment} media={media} />,
+    );
+    const video = container.querySelector("video");
+    if (!video) throw new Error("Missing video element");
+    const playback = mockPlayback(video);
+    let reject: ((reason: unknown) => void) | undefined;
+    const pending = () => {
+      Object.defineProperty(video, "paused", {
+        configurable: true,
+        value: false,
+      });
+      video.dispatchEvent(new Event("play"));
+      return new Promise<void>((_, fail) => {
+        reject = fail;
+      });
+    };
+    playback.play.mockImplementationOnce(pending);
+    const readyState = (value: number) =>
+      Object.defineProperty(video, "readyState", {
+        configurable: true,
+        value,
+      });
+
+    readyState(HTMLMediaElement.HAVE_METADATA);
+    fireEvent.click(screen.getByRole("button", { name: "Play video" }));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("status")).toHaveTextContent("Loading video");
+
+    // A network failure reloads the clip: play is rejected with no pause event.
+    Object.defineProperty(video, "paused", { configurable: true, value: true });
+    await act(async () => reject?.(new DOMException("", "AbortError")));
+    expect(screen.getByText(/Playback paused/)).toBeInTheDocument();
+    playback.play.mockImplementationOnce(pending);
+    fireEvent.click(screen.getByRole("button", { name: "Play video" }));
+
+    // Still offers pause, which rejects the pending play.
+    fireEvent.click(screen.getByRole("button", { name: "Pause video" }));
+    await act(async () => reject?.(new DOMException("", "AbortError")));
+    expect(screen.queryByText("Loading video")).toBeNull();
+    expect(screen.queryByText(/Playback paused/)).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Play video" }));
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByText("Loading video")).toBeInTheDocument();
+    readyState(HTMLMediaElement.HAVE_ENOUGH_DATA);
+    fireEvent.canPlay(video);
+    expect(screen.queryByText("Loading video")).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("replays an explicit seek request for a received video", () => {
@@ -201,6 +420,10 @@ it("offers inline seek, speed and volume controls and hands off the scrubbed pos
   mockPlayback(video);
   Object.defineProperty(video, "duration", { configurable: true, value: 90 });
   fireEvent.durationChange(video);
+  fireEvent.pointerOver(video);
+  // The keyboard keeps the timeline when the pointer leaves.
+  screen.getByRole("slider", { name: "Video progress" }).focus();
+  fireEvent.pointerOut(video, { relatedTarget: document.body });
   fireEvent.change(screen.getByRole("slider", { name: "Video progress" }), {
     target: { value: "32" },
   });
@@ -259,6 +482,235 @@ it("shares the saved playback speed with mounted previews and later videos", () 
     screen.getByRole("button", { name: "Playback speed: 1.75x" }),
   ).toBeInTheDocument();
 });
+
+/** The events a real mouse sends, so Base UI records the pointer type. */
+function mouseClick(
+  target: Element,
+  press: MouseEventInit = {},
+  release = press,
+) {
+  fireEvent.pointerDown(target, { pointerType: "mouse", ...press });
+  fireEvent.mouseDown(target, press);
+  fireEvent.click(target, { detail: 1, ...release });
+}
+
+function optionClick(target: Element) {
+  mouseClick(target, { altKey: true });
+}
+
+/**
+ * Base UI opens a menu from a press inside an animation frame, so a menu that
+ * is absent right after the press proves nothing. Frames run in the order they
+ * were requested: once these have run, an open the press asked for has rendered.
+ */
+async function menuOpenSettled() {
+  await act(async () => {
+    for (let frame = 0; frame < 2; frame += 1)
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+  });
+}
+
+it.each([
+  [undefined, "1", 2],
+  ["2", "2", 1],
+  ["1.5", "1.5", 1],
+])(
+  "Option-click switches a saved speed of %s to normal or double speed",
+  async (saved, shown, next) => {
+    if (saved) localStorage.setItem("buzz.video.playback-speed", saved);
+    const { container } = render(
+      <>
+        <MediaAttachment attachment={videoAttachment} media={media} />
+        <MediaAttachment
+          attachment={{
+            ...videoAttachment,
+            url: "https://fixture.test/second.mp4",
+          }}
+          media={media}
+        />
+      </>,
+    );
+    const control = screen.getAllByRole("button", {
+      name: `Playback speed: ${shown}x`,
+    })[0];
+    if (!control) throw new Error("Missing speed control");
+    optionClick(control);
+    await menuOpenSettled();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(
+      [...container.querySelectorAll("video")].map(
+        (video) => video.playbackRate,
+      ),
+    ).toEqual([next, next]);
+    expect(
+      screen.getAllByRole("button", { name: `Playback speed: ${next}x` }),
+    ).toHaveLength(2);
+    expect(localStorage.getItem("buzz.video.playback-speed")).toBe(
+      String(next),
+    );
+  },
+);
+
+it("treats a press that began with Option as an Option-click when Option is released first", async () => {
+  const { container } = render(
+    <MediaAttachment attachment={videoAttachment} media={media} />,
+  );
+  mouseClick(
+    screen.getByRole("button", { name: "Playback speed: 1x" }),
+    { altKey: true },
+    {},
+  );
+  expect(container.querySelector("video")?.playbackRate).toBe(2);
+  await menuOpenSettled();
+  expect(screen.queryByRole("menu")).toBeNull();
+});
+
+it("treats a press that began without Option as a plain click when Option is pressed before release", async () => {
+  const { container } = render(
+    <MediaAttachment attachment={videoAttachment} media={media} />,
+  );
+  // The release lands before the frame in which Base UI opens the menu for the press.
+  mouseClick(
+    screen.getByRole("button", { name: "Playback speed: 1x" }),
+    {},
+    { altKey: true },
+  );
+  await menuOpenSettled();
+  expect(screen.getByRole("menu")).toBeInTheDocument();
+  expect(container.querySelector("video")?.playbackRate).toBe(1);
+  expect(localStorage.getItem("buzz.video.playback-speed")).toBeNull();
+});
+
+/** A mouse arriving on the control and resting there, which is what opens the menu by hover. */
+function rest(control: Element, init: MouseEventInit = {}) {
+  fireEvent.mouseEnter(control, init);
+  fireEvent.mouseMove(control, init);
+}
+
+/** Longer than the hover rest, with the pointer still moving over the control. */
+async function restPastHoverDelay(control: Element, init: MouseEventInit = {}) {
+  fireEvent.mouseMove(control, { movementX: 4, ...init });
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  });
+}
+
+it("closes a hover-opened speed menu on Option-click and keeps it closed while the pointer stays", async () => {
+  const { container } = render(
+    <MediaAttachment attachment={videoAttachment} media={media} />,
+  );
+  const control = screen.getByRole("button", { name: "Playback speed: 1x" });
+  rest(control);
+  await screen.findByRole("menu");
+  optionClick(control);
+  expect(container.querySelector("video")?.playbackRate).toBe(2);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await restPastHoverDelay(control);
+  expect(screen.queryByRole("menu")).toBeNull();
+  optionClick(control);
+  expect(container.querySelector("video")?.playbackRate).toBe(1);
+  await restPastHoverDelay(control);
+  expect(screen.queryByRole("menu")).toBeNull();
+});
+
+it("does not open the speed menu by hover after an Option-click that came before the hover delay", async () => {
+  const { container } = render(
+    <MediaAttachment attachment={videoAttachment} media={media} />,
+  );
+  const control = screen.getByRole("button", { name: "Playback speed: 1x" });
+  rest(control);
+  optionClick(control);
+  expect(container.querySelector("video")?.playbackRate).toBe(2);
+  await restPastHoverDelay(control);
+  expect(screen.queryByRole("menu")).toBeNull();
+});
+
+it("does not open the speed menu by hover while Option is held", async () => {
+  render(<MediaAttachment attachment={videoAttachment} media={media} />);
+  const control = screen.getByRole("button", { name: "Playback speed: 1x" });
+  rest(control, { altKey: true });
+  await restPastHoverDelay(control, { altKey: true });
+  expect(screen.queryByRole("menu")).toBeNull();
+  fireEvent.mouseMove(control, { movementX: 4 });
+  expect(await screen.findByRole("menu")).toBeInTheDocument();
+});
+
+it.each(["keyup", "blur"])(
+  "suppresses hover when Option is pressed after the pointer stops and restores it after %s",
+  async (recovery) => {
+    render(<MediaAttachment attachment={videoAttachment} media={media} />);
+    const control = screen.getByRole("button", { name: "Playback speed: 1x" });
+    // The hover delay starts with Option up and the pointer never moves again.
+    rest(control);
+    fireEvent.keyDown(document.body, { key: "Alt", altKey: true });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(screen.queryByRole("menu")).toBeNull();
+    if (recovery === "keyup") {
+      fireEvent.keyUp(document.body, { key: "Alt" });
+    } else {
+      fireEvent.blur(window);
+    }
+    fireEvent.mouseMove(control, { movementX: 4 });
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+  },
+);
+
+it.each([
+  ["hover", (control: Element) => rest(control)],
+  [
+    "plain click",
+    (control: Element) => {
+      fireEvent.mouseEnter(control);
+      mouseClick(control);
+    },
+  ],
+])(
+  "opens the speed menu by %s once the pointer has left and returned after an Option-click",
+  async (_, arrive) => {
+    const { container } = render(
+      <MediaAttachment attachment={videoAttachment} media={media} />,
+    );
+    const control = screen.getByRole("button", { name: "Playback speed: 1x" });
+    rest(control);
+    await screen.findByRole("menu");
+    optionClick(control);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    fireEvent.mouseLeave(control);
+    arrive(control);
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+    expect(container.querySelector("video")?.playbackRate).toBe(2);
+  },
+);
+
+it.each([
+  ["plain mouse click", (control: Element) => mouseClick(control)],
+  [
+    "click with no pointer press",
+    (control: Element) => fireEvent.click(control),
+  ],
+  [
+    "Option-Enter",
+    (control: Element) => {
+      fireEvent.keyDown(control, { key: "Enter", altKey: true });
+      fireEvent.click(control, { altKey: true });
+    },
+  ],
+])(
+  "opens the speed menu on a %s after an Option-click",
+  async (_, activate) => {
+    const { container } = render(
+      <MediaAttachment attachment={videoAttachment} media={media} />,
+    );
+    optionClick(screen.getByRole("button", { name: "Playback speed: 1x" }));
+    await menuOpenSettled();
+    expect(screen.queryByRole("menu")).toBeNull();
+    activate(screen.getByRole("button", { name: "Playback speed: 2x" }));
+    expect(await screen.findByRole("menu")).toBeInTheDocument();
+    expect(container.querySelector("video")?.playbackRate).toBe(2);
+  },
+);
 
 it("uses normal speed when a saved preference is invalid", () => {
   localStorage.setItem("buzz.video.playback-speed", "NaN");
@@ -429,7 +881,11 @@ it("keeps fallback or valid geometry when decoded video dimensions are unavailab
   );
   const video = container.querySelector("video");
   if (!video) throw new Error("Missing video");
-  Object.defineProperty(video, "currentTime", { configurable: true, value: 1 });
+  Object.defineProperty(video, "currentTime", {
+    configurable: true,
+    value: 1,
+    writable: true,
+  });
   const dimensions = (width: number, height: number) => {
     Object.defineProperty(video, "videoWidth", {
       configurable: true,
@@ -500,10 +956,12 @@ it("reuses a captured opening frame when a virtualized preview remounts", async 
   const url = "https://fixture.test/remount.mp4";
   const first = mountCapturable(url);
   expect(first.video).not.toHaveAttribute("poster");
+  expect(first.video).toHaveAttribute("preload", "auto");
   fireEvent.loadedData(first.video);
   expect(first.seek).toHaveBeenCalledWith(0.1);
   fireEvent.seeked(first.video);
   await waitFor(() => expect(first.video).toHaveAttribute("poster", FRAME));
+  expect(first.video).toHaveAttribute("preload", "metadata");
   const poster = first.container.querySelector(`img[src="${FRAME}"]`);
   if (!poster) throw new Error("Missing poster");
   // jsdom decodes nothing; give the painted frame its size.
@@ -513,11 +971,19 @@ it("reuses a captured opening frame when a virtualized preview remounts", async 
 
   const second = mountCapturable(url);
   expect(second.video).toHaveAttribute("poster", FRAME);
+  expect(second.video).toHaveAttribute("preload", "metadata");
   // A new element would paint empty for a frame in WebKit.
   expect(second.container.querySelector(`img[src="${FRAME}"]`)).toBe(poster);
   expect(second.video.style.getPropertyValue("--media-ratio")).toBe(
     "1280 / 720",
   );
+  // A tap can precede hover or focus. The user gesture must start
+  // playback even though the preview holds only a poster.
+  expect(second.video).not.toHaveAttribute("src");
+  const playback = mockPlayback(second.video);
+  fireEvent.click(screen.getByRole("button", { name: "Play video" }));
+  expect(second.video).toHaveAttribute("src", media(url));
+  expect(playback.play).toHaveBeenCalledTimes(1);
   fireEvent.loadedData(second.video);
   fireEvent.seeked(second.video);
   expect(second.seek).not.toHaveBeenCalled();
@@ -542,6 +1008,20 @@ it.each([
   expect(second.video).not.toHaveAttribute("poster");
   fireEvent.loadedData(second.video);
   expect(second.seek).toHaveBeenCalledWith(0.1);
+});
+
+it("captures a clip that starts above zero, and lets go of it", async () => {
+  stubCanvas(true);
+  const clip = mountCapturable("https://fixture.test/offset.mp4");
+  clip.video.currentTime = 0.5;
+  // Its own start, or a link's #t=, is no position the viewer chose.
+  fireEvent.timeUpdate(clip.video);
+  fireEvent.loadedData(clip.video);
+  expect(clip.seek).toHaveBeenLastCalledWith(0.6);
+  fireEvent.seeked(clip.video);
+  fireEvent.timeUpdate(clip.video);
+  await waitFor(() => expect(clip.video).toHaveAttribute("poster", FRAME));
+  expect(clip.video).not.toHaveAttribute("src");
 });
 
 it("keeps the opening frame when a later seek follows before its encode finishes", async () => {

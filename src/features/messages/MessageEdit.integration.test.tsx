@@ -20,6 +20,7 @@ import {
   metadata,
   roster,
   signed,
+  threadWindowQuery,
 } from "../relay/testing";
 import { ThreadPanel } from "./ThreadPanel";
 import { MediaReviewViewer } from "./MediaReviewViewer";
@@ -66,6 +67,11 @@ it("real ThreadPanel edits its own reply and recovers emoji preparation without 
       scope: "https://edit.test",
       media: () => undefined,
       query: async (filters) =>
+        threadWindowQuery(
+          { relay, scope: "https://edit.test", viewer: viewer.pubkey },
+          filters,
+          events,
+        ) ??
         filters.flatMap((filter) => {
           if (filter.kinds?.includes(30030)) {
             if (!emojiAvailable) throw new Error("Emoji unavailable");
@@ -188,6 +194,11 @@ function editOwner(
       scope: "https://edit.test",
       media: (url) => url,
       query: async (filters) =>
+        threadWindowQuery(
+          { relay, scope: "https://edit.test", viewer: viewer.pubkey },
+          filters,
+          events.filter((event) => event.id !== exactOnly),
+        ) ??
         filters.flatMap((filter) => {
           if (filter.kinds?.includes(39002))
             return [
@@ -205,14 +216,6 @@ function editOwner(
                 ([name, id]) =>
                   name === "e" && filter["#e"]?.includes(id ?? ""),
               ),
-            );
-          if (filter.depth_limit)
-            return events.filter(
-              (event) =>
-                event.id !== exactOnly &&
-                event.tags.some(([name]) => name === "e") &&
-                (filter.thread_cursor === undefined ||
-                  event.created_at > filter.thread_cursor),
             );
           return [];
         }),

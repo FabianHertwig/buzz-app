@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Credential } from "../../bundled/builderlab/session";
+import { createFirstRunLogin } from "../../bundled/builderlab/oauth/first-run";
 import type { HostRequest, HostResponse } from "../host/service";
 import { BackupError, type BackupStatus, createBackupStatus } from "./backup";
 import { BACKUP_FAILURES } from "./backup-failure";
@@ -587,6 +588,75 @@ describe("bind", () => {
       identity: { pubkey_hex: key },
       correlation_id: correlationId,
     });
+  it.each([
+    ["challenge", 403, "unauthorized", false],
+    ["verify", 403, "unauthorized", true],
+    ["verify", 409, "pubkey_already_bound", true],
+    ["verify", 409, "identity_already_bound", false],
+    ["verify", 403, "invalid_challenge", false],
+    ["verify", 503, "unauthorized", false],
+  ] as const)(
+    "marks only a verify refusal for first-run repair (%s/%s/%s)",
+    async (stage, status, code, refused) => {
+      vi.mocked(invoke).mockResolvedValue(event);
+      const { request } = kgoose(
+        unbound,
+        stage === "challenge" ? refusal(status, code) : answer(200, challenge),
+        ...(stage === "verify" ? [refusal(status, code)] : []),
+      );
+      const account = forwardedAccount(credential, request, untouched);
+      const error = await account.bind(pubkey).catch((error: unknown) => error);
+      if (refused) expect(error).toHaveProperty("repairPubkey", pubkey);
+      else expect(error).not.toHaveProperty("repairPubkey");
+    },
+  );
+  it.each([false, true])(
+    "requires the actual first-run capability before reading eligibility (%s)",
+    async (enabled) => {
+      const { request } = kgoose(
+        answer(200, { capabilities: { can_repair_identity: enabled } }),
+        ...(enabled
+          ? [answer(200, { state: "eligible", pubkey_hex: pubkey })]
+          : []),
+      );
+      await expect(
+        forwardedAccount(credential, request, untouched).repairEligibility?.(
+          pubkey,
+        ),
+      ).resolves.toEqual({ state: enabled ? "eligible" : "unavailable" });
+      expect(request).toHaveBeenCalledTimes(enabled ? 2 : 1);
+    },
+  );
+  it.each(["retired", "waiting", "unknown"])(
+    "first run reads authoritative key eligibility (%s)",
+    async (state) => {
+      const { request } = kgoose(
+        answer(200, { capabilities: { can_repair_identity: true } }),
+        state === "retired"
+          ? refusal(404, "identity_action_unavailable")
+          : state === "waiting"
+            ? {
+                ...refusal(429, "identity_repair_cooldown"),
+                headers: { "Retry-After": "90" },
+              }
+            : refusal(503, "request_failed"),
+      );
+      const result = forwardedAccount(
+        credential,
+        request,
+        untouched,
+      ).repairEligibility?.(pubkey);
+      if (state === "unknown")
+        await expect(result).rejects.toMatchObject({ status: 503 });
+      else if (state === "retired")
+        await expect(result).resolves.toEqual({ state: "unavailable" });
+      else
+        await expect(result).resolves.toMatchObject({
+          state: "waiting",
+          message: expect.stringContaining("1 minute 30 seconds"),
+        });
+    },
+  );
   const at = (origin: string) => ({
     method: "POST",
     headers: {
@@ -641,12 +711,12 @@ describe("bind", () => {
     [
       "a verify for an account bound to another key",
       [answer(200, challenge), refusal(409, "identity_already_bound")],
-      "This Builderlab account is connected to another Buzz identity.",
+      "This Builderlab account already has a different Buzz identity. You may have used Buzz with this email on another device. Sign in with that identity’s private key, or try another email. If that doesn’t work, contact support.",
     ],
     [
       "a verify for a key bound to another account",
       [answer(200, challenge), refusal(409, "pubkey_already_bound")],
-      "This Buzz identity is connected to another Builderlab account.",
+      "This Buzz identity is already connected to a different Builderlab account. You may have signed in with a different email before. Try that one. If that doesn’t work, contact support.",
     ],
     // kgoose's codes the card lacks.
     [
@@ -738,13 +808,13 @@ describe("bind", () => {
     [
       "identity_already_bound",
       409,
-      "This Builderlab account is connected to another Buzz identity.",
+      "This Builderlab account already has a different Buzz identity. You may have used Buzz with this email on another device. Sign in with that identity’s private key, or try another email. If that doesn’t work, contact support.",
       false,
     ],
     [
       "pubkey_already_bound",
       409,
-      "This Buzz identity is connected to another Builderlab account.",
+      "This Buzz identity is already connected to a different Builderlab account. You may have signed in with a different email before. Try that one. If that doesn’t work, contact support.",
       false,
     ],
     // Defensive, not a kgoose reply: its identity routes never send `unknown`,
@@ -799,7 +869,7 @@ describe("bind", () => {
       [
         "pubkey_already_bound",
         409,
-        "This Buzz identity is connected to another Builderlab account.",
+        "This Buzz identity is already connected to a different Builderlab account. You may have signed in with a different email before. Try that one. If that doesn’t work, contact support.",
       ],
     ] as const) {
       warn.mockClear();
@@ -1025,6 +1095,7 @@ describe("unbind", () => {
   const old = "cd".repeat(32);
   const bound = (key: string) =>
     answer(200, {
+      capabilities: { can_repair_identity: true },
       identity: { pubkey_hex: key },
       correlation_id: correlationId,
     });
@@ -1041,16 +1112,61 @@ describe("unbind", () => {
     body: "{}",
   });
 
-  it("reads the bound key, then deletes the old key's binding at the build URL through the NIP-FI forwarder and Origin", async () => {
-    const { request, sent } = kgoose(bound(old), bound(old));
+  it("unpairs only the expected old key and confirms the account no longer holds it", async () => {
+    const { request, sent } = kgoose(
+      bound(old),
+      answer(200, { state: "unpaired" }),
+      unbound,
+    );
     await forwardedAccount(credential, request, untouched).unbind(old, pubkey);
     const api = "https://t.example/api/goose/v1/buzz/nostr-identities";
     expect(sent).toEqual([
       { url: `${api}/current`, ...at("https://t.example") },
-      { url: `${api}/delete`, ...at("https://t.example") },
+      {
+        url: `${api}/unpair`,
+        ...at("https://t.example"),
+        body: JSON.stringify({ expected_pubkey_hex: old }),
+      },
+      { url: `${api}/current`, ...at("https://t.example") },
     ]);
     expect(invoke).not.toHaveBeenCalled();
   });
+
+  it("keeps permanent unlink on a legacy server without self-service capabilities", async () => {
+    const { request, sent } = kgoose(
+      answer(200, { identity: { pubkey_hex: old } }),
+      answer(200, { identity: { pubkey_hex: old } }),
+      unbound,
+    );
+    await forwardedAccount(credential, request, untouched).unbind(
+      old,
+      pubkey,
+      "permanent",
+    );
+    expect(sent[1]).toMatchObject({
+      url: "https://t.example/api/goose/v1/buzz/nostr-identities/delete",
+      body: "{}",
+    });
+  });
+
+  it.each(["reversible", "permanent"] as const)(
+    "refuses a change from the confirmed %s consequences before mutating",
+    async (confirmed) => {
+      const current =
+        confirmed === "reversible"
+          ? answer(200, { identity: { pubkey_hex: old } })
+          : bound(old);
+      const { request, sent } = kgoose(current);
+      await expect(
+        forwardedAccount(credential, request, untouched).unbind(
+          old,
+          pubkey,
+          confirmed,
+        ),
+      ).rejects.toThrow("consequences again");
+      expect(sent).toHaveLength(1);
+    },
+  );
 
   it.each([
     ["no key", unbound],
@@ -1074,7 +1190,7 @@ describe("unbind", () => {
       .catch((error: unknown) => error);
     expect(failed).toBeInstanceOf(Error);
     expect((failed as Error).message).toBe(
-      "Your Builderlab account is linked to a different key, so your new key can’t be linked.",
+      "Your Builderlab account now has a different Buzz identity, so this one can’t be connected to it. Sign in again to check, or contact support.",
     );
     expect((failed as { retryable?: unknown }).retryable).toBeUndefined();
     expect(sent.map(({ url }) => url)).toEqual([
@@ -1082,13 +1198,8 @@ describe("unbind", () => {
     ]);
   });
 
-  // kgoose answers 200 with no `identity` when nothing was bound, and also
-  // when the session or its authorization lapsed, removing nothing.
-  const deletes = [
-    ["no identity", answer(200, { correlation_id: correlationId })],
-    ["identity null", unbound],
-    ["another key", bound("ef".repeat(32))],
-  ] as const;
+  // A mutation response alone is not proof: confirm the new binding state.
+  const deletes = [["unpaired", answer(200, { state: "unpaired" })]] as const;
 
   it.each(
     deletes.flatMap(([deleted, reply]) => [
@@ -1104,7 +1215,7 @@ describe("unbind", () => {
       ).resolves.toBeUndefined();
       expect(sent.map(({ url }) => url.split("/").at(-1))).toEqual([
         "current",
-        "delete",
+        "unpair",
         "current",
       ]);
     },
@@ -1124,7 +1235,7 @@ describe("unbind", () => {
         "a third key",
         reply,
         bound("12".repeat(32)),
-        "Your Builderlab account is linked to a different key, so your new key can’t be linked.",
+        "Your Builderlab account now has a different Buzz identity, so this one can’t be connected to it. Sign in again to check, or contact support.",
       ],
     ]),
   )(
@@ -1192,7 +1303,7 @@ describe("unbind", () => {
     [
       "a defensive `unknown` 500",
       refusal(500, "unknown"),
-      "Could not unlink your old key from this Builderlab account.",
+      "Could not unpair your old key from this Builderlab account. Sign in again and retry.",
       true,
     ],
     [
@@ -1424,6 +1535,101 @@ describe("backup", () => {
 });
 
 describe("federatedBuilderlabAccount", () => {
+  it.each([false, true])(
+    "a refused stored key can retry repair with the installed session (transient status failure=%s)",
+    async (transientStatus) => {
+      const h = federatedFixture();
+      const authority = h.service.snapshot().authority;
+      if (!authority) throw new Error("Missing fixture authority");
+      h.publish({
+        status: "signed-in",
+        revision: credential.revision,
+        authority: { ...authority, identityOrigin: "https://t.example" },
+      });
+      const actionId = "00000000-0000-4000-8000-000000000001";
+      let repaired = false;
+      let repairChallenge = false;
+      let statuses = 0;
+      const paths: string[] = [];
+      h.request.mockImplementation(async ({ path, body }) => {
+        paths.push(path);
+        if (path.endsWith("/current"))
+          return answer(200, {
+            capabilities: { can_repair_identity: true },
+            ...(repaired
+              ? { identity: { pubkey_hex: pubkey }, latest_repair_id: actionId }
+              : {}),
+          });
+        if (path.endsWith("/repair-eligibility"))
+          return answer(200, { state: "eligible", pubkey_hex: pubkey });
+        if (path.endsWith("/actions/start"))
+          return answer(200, {
+            action_id: actionId,
+            state: "login_required",
+            purpose: "REPAIR",
+            pubkey_hex: pubkey,
+          });
+        if (path.endsWith("/actions/status"))
+          return !transientStatus || statuses++ > 0
+            ? answer(200, {
+                action_id: actionId,
+                state: "verified",
+                purpose: "REPAIR",
+                pubkey_hex: pubkey,
+              })
+            : refusal(503, "temporarily_unavailable");
+        if (path.endsWith("/challenge")) {
+          repairChallenge =
+            JSON.parse(body ?? "{}").nostr_identity_action_id === actionId;
+          return answer(200, {
+            challenge_id: "challenge",
+            nonce: "nonce",
+            verification_code: "123456",
+            origin: "https://t.example",
+            expires_at: "2030-01-01T00:00:00Z",
+            correlation_id: correlationId,
+          });
+        }
+        if (path.endsWith("/verify")) {
+          if (!repairChallenge) return refusal(403, "unauthorized");
+          repaired = true;
+          return answer(200, { identity: { pubkey_hex: pubkey } });
+        }
+        throw new Error("Unexpected route");
+      });
+      vi.mocked(invoke).mockResolvedValue({ pubkey });
+      const account = federatedBuilderlabAccount(credential, h.service, {
+        ...untouched,
+        snapshot: () => ({ status: "ready", viewer: pubkey }),
+      });
+      const login = createFirstRunLogin(async () => credential);
+      await login.signIn();
+      const repair = () => {
+        const held = login.credential().revision;
+        return account.repair?.(pubkey, () => true, {
+          adopted: (session) => {
+            login.adoptRevision(held, session.revision);
+          },
+        });
+      };
+      await expect(account.bind(pubkey)).rejects.toMatchObject({
+        code: "unauthorized",
+      });
+      if (transientStatus) {
+        await expect(repair()).rejects.toMatchObject({ status: 503 });
+        // Native already installed this same-account purpose renewal. A failed
+        // status read must not strand the first-run account on the old revision.
+        await expect(account.linkedKey()).resolves.toBeNull();
+        expect(login.credential().revision).toBe(h.service.snapshot().revision);
+        expect(paths.at(-1)).toContain("/current");
+        expect(repaired).toBe(false);
+      }
+      await repair();
+      await expect(account.linkedKey()).resolves.toBe(pubkey);
+      expect(login.credential().revision).toBe(h.service.snapshot().revision);
+    },
+  );
+
   const signedIn = async () => {
     const fi = federatedFixture();
     await fi.service.signIn();
@@ -1432,6 +1638,34 @@ describe("federatedBuilderlabAccount", () => {
       credential: { ...credential, revision: fi.service.snapshot().revision },
     };
   };
+
+  it.each([false, true])(
+    "device-bound Start over is unavailable only for reversible unpairing (capability=%s)",
+    async (reversible) => {
+      const fi = await signedIn();
+      fi.publish({ deviceBound: true });
+      fi.request.mockResolvedValue(
+        answer(200, {
+          identity: { pubkey_hex: pubkey },
+          capabilities: { can_repair_identity: reversible },
+        }),
+      );
+      const account = federatedBuilderlabAccount(
+        fi.credential,
+        fi.service,
+        untouched,
+      );
+      await expect(account.unpairing?.()).resolves.toBe(
+        reversible ? "unavailable" : "permanent",
+      );
+      if (reversible) {
+        await expect(
+          account.unbind(pubkey, "b".repeat(64), "unavailable"),
+        ).rejects.toThrow("does not support reversible");
+        expect(fi.request).toHaveBeenCalledTimes(1);
+      }
+    },
+  );
 
   it("sends the card's routes through the NIP-FI forwarder under the session's API base, with no session credential", async () => {
     vi.mocked(invoke).mockResolvedValue({

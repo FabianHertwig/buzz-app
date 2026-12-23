@@ -1,7 +1,13 @@
 import type { Agent, Agents } from "../../features/agents/service";
 import type { RelayData, RelaySnapshot } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
-import { FEATURES, featureState, LEGACY, memory } from "./features";
+import {
+  FEATURES,
+  featureState,
+  LEGACY,
+  memory,
+  upgradedFeature,
+} from "./features";
 import { privateChannels } from "./PrivateChannels";
 import {
   cannotEdit,
@@ -304,10 +310,18 @@ export function stopFormerCheckIns(relay: RelayData, agents: ReconcileAgents) {
       rememberBestie(relaySnapshot.scope, current);
     const { agents: here, running = [] } = agents.snapshot();
     for (const agent of here) {
-      // Bestie's old hourly check-in is replaced, anyone else's stopped.
+      const timerOnly = running.some(
+        (other) =>
+          other.pubkey === agent.pubkey && !inCommunity(other, relaySnapshot),
+      );
+      // Bestie's old hourly check-in is replaced, anyone else's stopped, and
+      // Bestie's stock memory section of an earlier version is upgraded.
       const replacing =
         agent.pubkey === current &&
-        LEGACY.some((feature) => featurePresent(agent, feature));
+        (LEGACY.some((feature) => featurePresent(agent, feature)) ||
+          (!timerOnly &&
+            upgradedFeature(instructionsOf(agent), memory) !==
+              instructionsOf(agent)));
       const on =
         agent.pubkey === current
           ? []
@@ -322,10 +336,6 @@ export function stopFormerCheckIns(relay: RelayData, agents: ReconcileAgents) {
         !inCommunity(agent, relaySnapshot)
       )
         continue;
-      const timerOnly = running.some(
-        (other) =>
-          other.pubkey === agent.pubkey && !inCommunity(other, relaySnapshot),
-      );
       saving.add(agent.key);
       tried.set(agent.key, seen);
       // Not while the agents are telling their listeners of a change.

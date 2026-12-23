@@ -3,10 +3,39 @@
   min-width: 0;
   flex-shrink: 0;
 }
+/* Work that continues its agent's own message is that message's next row, so
+   the row's own stacked spacing is the whole gap. Under a message that ends
+   with its branch's summary it is a row of its own and keeps its gap. */
+.joined:has(> [data-continues-message]) {
+  margin-block-start: 0;
+}
+/* Work that moved under its agent's message was already showing: no arrival. */
+.moved,
+.moved > * {
+  animation: none;
+}
 .previews {
   display: flex;
   flex-direction: column;
   gap: var(--space-1);
+}
+
+/* A failed row's whole error, selectable and scrolled within a fixed height. */
+.errorDetail {
+  padding-inline: var(--space-2);
+}
+.errorDetail > pre {
+  max-height: 12rem;
+  overflow: auto;
+  margin: var(--space-1) 0 0;
+  padding: var(--space-2);
+  border-radius: var(--radius-control);
+  background: var(--surface-inset);
+  font-family: var(--font-mono);
+  font-size: var(--text-mono-sm);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
 
 /* One glanceable line each, ending in an ellipsis; the profile's Activity tab
@@ -63,60 +92,4 @@
   align-items: center;
   gap: var(--space-1);
   padding: var(--space-1);
-}
-
-.overlayControls:has(> .inlineStop) {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-}
-.overlayControls > * {
-  grid-area: 1 / 1;
-}
-.overlayContent {
-  display: flex;
-  min-width: 0;
-  width: 100%;
-  mask-image: linear-gradient(
-    to right,
-    currentColor calc(100% - var(--space-16) - var(--space-4)),
-    transparent calc(100% - var(--space-16))
-  );
-}
-.inlineStop {
-  z-index: 1;
-  pointer-events: none;
-  justify-self: end;
-  display: flex;
-  justify-content: end;
-  align-items: center;
-  width: calc(var(--space-16) + var(--space-8));
-  padding-inline-end: var(--space-1);
-}
-.inlineStop > button {
-  pointer-events: auto;
-}
-@media (hover: hover) and (pointer: fine) {
-  .inlineStop > button {
-    pointer-events: none;
-  }
-  .inlineStop {
-    opacity: 0;
-    pointer-events: none;
-  }
-  /* Not :focus-within: inside :is() or :not() before a descendant, WebKit
-     restyles the whole document on every focus change. */
-  .overlayControls:not(:hover, :focus, :has(:focus)):not(:has([data-stopping]))
-  .overlayContent {
-    mask-image: none;
-  }
-  .overlayControls:hover > .inlineStop,
-  .overlayControls:focus-within > .inlineStop,
-  .overlayControls > .inlineStop[data-stopping] {
-    opacity: 1;
-  }
-  .overlayControls:hover > .inlineStop > button,
-  .overlayControls:focus-within > .inlineStop > button,
-  .overlayControls > .inlineStop[data-stopping] > button {
-    pointer-events: auto;
-  }
 }

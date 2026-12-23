@@ -20,6 +20,25 @@ vi.mock("@tauri-apps/api/core", async (original) => ({
 
 afterEach(cleanup);
 
+it("requests repair before retrying a recording when FFmpeg cannot start", async () => {
+  vi.mocked(invoke).mockResolvedValueOnce(undefined);
+  const retry = vi.fn();
+  render(
+    <FfmpegInstall
+      file={new File(["voice"], "note.wav") as unknown as globalThis.File}
+      disabled={false}
+      repair
+      retry={retry}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Repair for note.wav" }));
+  await waitFor(() => expect(retry).toHaveBeenCalledOnce());
+  expect(invoke).toHaveBeenCalledWith("install_ffmpeg", {
+    repair: true,
+    requireVersion8: false,
+  });
+});
+
 it.each(["replaced", "dismissed"])(
   "skips the abandoned upload when the card is %s during installation",
   async (action) => {

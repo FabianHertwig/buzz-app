@@ -59,7 +59,7 @@ jobs:
 
   desktop:
     needs: source
-    uses: ./.github/workflows/desktop-build.yml
+    uses: $/.github/workflows/desktop-build.yml
     permissions:
       contents: write
       id-token: write

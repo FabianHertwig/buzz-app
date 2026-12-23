@@ -82,15 +82,13 @@ function setup({
                   copyText={() => "Whole message"}
                   link="buzz://message?channel=general&id=one"
                   onForward={vi.fn()}
-                  leadingItems={
-                    <MenuItem onClick={markUnread}>Mark unread</MenuItem>
-                  }
-                  overflowItems={
-                    <>
-                      <MenuItem>Delete message</MenuItem>
-                      <MenuItem>Follow thread</MenuItem>
-                    </>
-                  }
+                  menuItems={{
+                    primary: (
+                      <MenuItem onClick={markUnread}>Mark unread</MenuItem>
+                    ),
+                    edit: <MenuItem>Delete message</MenuItem>,
+                    more: <MenuItem>Follow thread</MenuItem>,
+                  }}
                 >
                   <div data-message-id="one" data-layout="timeline">
                     <p>
@@ -191,9 +189,9 @@ it("prepends selection actions to the message menu, including over a selected li
     "Quote highlight",
     "Copy link URL",
     "Mark unread",
+    "Forward message",
     "Copy message",
     "Copy message link",
-    "Forward message",
     "Delete message",
     "Follow thread",
   ]);

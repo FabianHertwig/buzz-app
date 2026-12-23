@@ -37,6 +37,36 @@ it("retains hover hints and click dismissal by default", async () => {
   );
 });
 
+it("lets modified Escape chords reach window shortcuts without dismissing", async () => {
+  const user = userEvent.setup();
+  const seen: boolean[] = [];
+  const onKeyDown = (event: KeyboardEvent) => {
+    if (event.key === "Escape") seen.push(event.defaultPrevented);
+  };
+  window.addEventListener("keydown", onKeyDown);
+  try {
+    render(
+      <Tooltip content="Search Buzz">
+        <button type="button">Search</button>
+      </Tooltip>,
+    );
+    await user.hover(screen.getByRole("button", { name: "Search" }));
+    expect(await screen.findByRole("tooltip")).toHaveTextContent("Search Buzz");
+
+    await user.keyboard("{Shift>}{Escape}{/Shift}");
+    expect(seen).toEqual([false]);
+    expect(screen.getByRole("tooltip")).toHaveTextContent("Search Buzz");
+
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(screen.queryByRole("tooltip")).not.toBeInTheDocument(),
+    );
+    expect(seen).toEqual([false]);
+  } finally {
+    window.removeEventListener("keydown", onKeyDown);
+  }
+});
+
 function Feedback({ follow = "trigger" }: { follow?: "trigger" | "pointer" }) {
   const [open, setOpen] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -293,5 +323,27 @@ describe("hover intent", () => {
     act(() => trigger.focus());
     await rest(0);
     expect(trigger).toHaveAttribute("data-popup-open");
+  });
+
+  it("opens a pointer-action preview on hover and keeps it closed on focus alone", async () => {
+    render(
+      <PreviewCard
+        trigger={<button type="button">View updates</button>}
+        aria-label="Updates preview"
+        pointerActions
+      >
+        <button type="button" tabIndex={-1}>
+          Open update
+        </button>
+      </PreviewCard>,
+    );
+    const trigger = screen.getByRole("button", { name: "View updates" });
+    act(() => trigger.focus());
+    await rest(PREVIEW_REST_MS);
+    expect(screen.queryByText("Open update")).toBeNull();
+    fireEvent.mouseEnter(trigger);
+    fireEvent.mouseMove(trigger);
+    await rest(PREVIEW_REST_MS);
+    expect(screen.getByText("Open update")).toBeInTheDocument();
   });
 });

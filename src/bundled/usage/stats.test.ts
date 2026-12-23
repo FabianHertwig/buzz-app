@@ -4,8 +4,19 @@ import type {
   SessionUsage,
   UsageObservation,
 } from "../../features/agents/service";
+import type { EventData } from "../../features/relay/events";
+import { turnPrompt } from "../claude-code/prompt";
+import { sessionUsage as gooseSessionUsage } from "../goose/usage";
 import { estimateCost, loadPrices } from "./pricing";
-import { dayStart, merge, modelName, since, stats } from "./stats";
+import {
+  dayCount,
+  dayStart,
+  lastDays,
+  merge,
+  modelName,
+  since,
+  stats,
+} from "./stats";
 
 beforeAll(loadPrices);
 
@@ -74,6 +85,30 @@ it("prices cache writes by how long they are kept, and dated snapshots", () => {
   expect(estimateCost("acme-1", full(1e6))).toBeUndefined();
 });
 
+it("prices a gateway's endpoint name at the model it names", () => {
+  const glm = estimateCost("glm-5.3-flash", full(1e6))?.usd;
+  expect(glm).toBeGreaterThan(0);
+  // Dotted namespaces, a leading endpoint segment and dashed versions.
+  expect(
+    estimateCost("example_catalog.serving.gateway-glm-5-3-flash", full(1e6))
+      ?.usd,
+  ).toBe(glm);
+  expect(estimateCost("gateway-gpt-6-luna", full(1e6))?.usd).toBe(
+    estimateCost("gpt-6-luna", full(1e6))?.usd,
+  );
+  // No name of it is listed: unknown, not some other model's price.
+  expect(estimateCost("example.serving.acme-7-1", full(1e6))).toBeUndefined();
+  // An unknown prefix is part of the name, not a gateway's: an alias that
+  // only ends with a listed model's name stays unpriced.
+  for (const alias of [
+    "azure-openai-gpt-6-luna",
+    "custom-endpoint-gpt-6-luna",
+    "example.serving.custom-glm-5-3-flash",
+  ]) {
+    expect(estimateCost(alias, full(1e6))).toBeUndefined();
+  }
+});
+
 it("prices OpenAI models, at their long-prompt rates past 272K tokens", () => {
   // GPT-6.1 Sol: $2 in, $10 out, $0.10 read, $2.50 write per million.
   expect(
@@ -95,6 +130,280 @@ it("prices OpenAI models, at their long-prompt rates past 272K tokens", () => {
   ).toBeCloseTo(0.4 + 15 + 0.04);
   // Codex's coding snapshot is priced as its base model.
   expect(estimateCost("gpt-5.2-codex", full(1e6))?.usd).toBeCloseTo(1.75);
+  // GPT-6.3 Astra: $8 in, $40 out, $0.40 read per million (≤272K prompt),
+  // 2× input/cache and 1.5× output past 272K, plus dated snapshots.
+  expect(
+    estimateCost("gpt-6.3-astra", {
+      input: 1e5,
+      output: 1e5,
+      cacheRead: 1e5,
+      cacheWrite: 0,
+    }),
+  ).toEqual({ usd: expect.closeTo(0.8 + 4 + 0.04), partial: false });
+  expect(
+    estimateCost("gpt-6.3-astra", {
+      input: 1e5,
+      output: 1e5,
+      cacheRead: 2e5,
+      cacheWrite: 0,
+    }),
+  ).toEqual({ usd: expect.closeTo(1.6 + 6 + 0.16), partial: false });
+  expect(
+    estimateCost("gpt-6.3-astra-2026-12-11", {
+      input: 5e4,
+      output: 1e3,
+      cacheRead: 5e4,
+      cacheWrite: 0,
+    }),
+  ).toEqual({ usd: expect.closeTo(0.4 + 0.04 + 0.02), partial: false });
+});
+
+it("attributes GPT-6.3 Astra spend and model alongside mixed and unknown models", () => {
+  const result = stats(
+    [
+      {
+        agent: agent("astra"),
+        harness: "x/codex",
+        sessions: [
+          session("astra-session", [
+            seen(
+              today + 9 * HOUR,
+              { input: 1e5, output: 1e5, cacheRead: 1e5, cacheWrite: 0 },
+              "gpt-6.3-astra",
+            ),
+            seen(
+              today + 10 * HOUR,
+              { input: 1e5, output: 1e5, cacheRead: 2e5, cacheWrite: 0 },
+              "gpt-6.3-astra",
+            ),
+          ]),
+        ],
+      },
+      {
+        agent: agent("mixed"),
+        harness: "x/codex",
+        sessions: [
+          session("mixed-session", [
+            seen(
+              today + 11 * HOUR,
+              { input: 5e4, output: 1e3, cacheRead: 5e4, cacheWrite: 0 },
+              "gpt-6.3-astra",
+            ),
+            seen(today + 12 * HOUR, full(1e4), "acme-unknown"),
+          ]),
+        ],
+      },
+      {
+        agent: agent("unknown"),
+        harness: "x/codex",
+        sessions: [
+          session("unknown-session", [
+            seen(today + 13 * HOUR, full(1e4), "acme-unknown"),
+          ]),
+        ],
+      },
+    ],
+    lastDays(now, 1),
+  );
+  expect(
+    result.agents.map((entry) => [entry.agent.name, entry.model, entry.cost]),
+  ).toEqual([
+    [
+      "astra",
+      "gpt-6.3-astra",
+      { value: expect.closeTo(4.84 + 7.76), partial: false },
+    ],
+    ["mixed", "gpt-6.3-astra", { value: expect.closeTo(0.46), partial: true }],
+    ["unknown", undefined, { partial: true }],
+  ]);
+  expect(result.cost).toEqual({
+    value: expect.closeTo(4.84 + 7.76 + 0.46),
+    partial: true,
+  });
+  expect(result.days.at(-1)?.costs.get("x/codex")).toEqual({
+    value: expect.closeTo(4.84 + 7.76 + 0.46),
+    partial: true,
+  });
+});
+
+it("prices Goose replies without cacheWriteTokens without dropping uncached input, while preserving harness cost precedence and unknown-model controls", () => {
+  const pubkey = "b".repeat(64);
+  const atSec = Math.floor((today + 9 * HOUR) / 1000);
+  const mention = {
+    id: "2".repeat(64),
+    pubkey: "a".repeat(64),
+    kind: 9,
+    created_at: atSec,
+    content: "@Worker check pricing",
+    tags: [["h", "chan"]],
+    sig: "",
+  } as EventData;
+  const userMessage = {
+    role: "user",
+    created: atSec,
+    content: [
+      {
+        type: "text",
+        text: turnPrompt({
+          agent: pubkey,
+          event: mention,
+          channel: { id: "chan", name: "general" },
+          scope: "thread",
+          context: [],
+          total: 1,
+        }),
+      },
+    ],
+    metadata: { userVisible: true },
+  };
+  const gooseReply = (
+    offsetSec: number,
+    model: string,
+    usage: Record<string, unknown>,
+  ) => ({
+    role: "assistant",
+    created: atSec + offsetSec,
+    content: [{ type: "text", text: "Done." }],
+    metadata: {
+      userVisible: true,
+      inference: { requestedModel: model, resolvedModel: model },
+      usage,
+    },
+  });
+  const toSession = (
+    id: string,
+    replies: ReturnType<typeof gooseReply>[],
+  ): SessionUsage => {
+    const read = gooseSessionUsage(id, [userMessage, ...replies]);
+    if (!read) throw new Error("expected Buzz session usage");
+    return { ...read, revision: id };
+  };
+
+  // Model without cache_write_mtok: 200K uncached ($0.06) + 800K cacheRead
+  // ($0.024) + 1M output ($1.20) = $1.284 complete, not $1.224 partial.
+  const deepseek = toSession("deepseek", [
+    gooseReply(1, "system.ai.deepseek-v4-1-flash", {
+      inputTokens: 1e6,
+      outputTokens: 1e6,
+      cacheReadTokens: 8e5,
+    }),
+  ]);
+  // Harness-recorded cost always takes precedence over estimateCost.
+  const actualCost = toSession("actual", [
+    gooseReply(2, "system.ai.deepseek-v4-1-flash", {
+      inputTokens: 1e6,
+      outputTokens: 1e6,
+      cacheReadTokens: 8e5,
+      cost: 2.5,
+      costSource: "provider_reported",
+    }),
+  ]);
+  // Model with cache_write_mtok keeps cost partial when cacheWrite is absent,
+  // without assuming cacheWrite === 0 or losing total tokens / cacheHit.
+  const claudeMissingWrite = toSession("claude-missing-write", [
+    gooseReply(3, "claude-opus-5-5", {
+      inputTokens: 1e6,
+      outputTokens: 1e5,
+      cacheReadTokens: 8e5,
+    }),
+  ]);
+  // Model with no cache pricing at all prices the whole prompt without either
+  // cache count.
+  const uncachedModel = toSession("gemma", [
+    gooseReply(4, "databricks-gemma-3-12b", {
+      inputTokens: 1e6,
+      outputTokens: 1e6,
+    }),
+  ]);
+  // Unknown-model control stays unpriced (partial with no value) while still
+  // reporting total tokens and cacheHit.
+  const unknown = toSession("unknown", [
+    gooseReply(5, "system.ai.example-unknown-flash", {
+      inputTokens: 1e6,
+      outputTokens: 1e6,
+      cacheReadTokens: 8e5,
+    }),
+  ]);
+
+  const knownStats = stats(
+    [{ agent: agent("flash"), harness: "x/goose", sessions: [deepseek] }],
+    lastDays(now, 1),
+  );
+  expect(knownStats.cost).toEqual({
+    value: expect.closeTo(1.284),
+    partial: false,
+  });
+  expect(knownStats.tokens).toEqual({ value: 2e6, partial: false });
+  expect(knownStats.cacheHit).toEqual({ value: 0.8, partial: false });
+
+  const actualStats = stats(
+    [{ agent: agent("actual"), harness: "x/goose", sessions: [actualCost] }],
+    lastDays(now, 1),
+  );
+  expect(actualStats.cost).toEqual({ value: 2.5, partial: false });
+  expect(actualStats.tokens).toEqual({ value: 2e6, partial: false });
+  expect(actualStats.cacheHit).toEqual({ value: 0.8, partial: false });
+
+  const claudeStats = stats(
+    [
+      {
+        agent: agent("claude"),
+        harness: "x/goose",
+        sessions: [claudeMissingWrite],
+      },
+    ],
+    lastDays(now, 1),
+  );
+  expect(claudeStats.cost).toEqual({
+    value: expect.closeTo(0.8 * 0.2 + 0.1 * 20),
+    partial: true,
+  });
+  expect(claudeStats.tokens).toEqual({ value: 1.1e6, partial: false });
+  expect(claudeStats.cacheHit).toEqual({ value: 0.8, partial: false });
+
+  const gemmaStats = stats(
+    [{ agent: agent("gemma"), harness: "x/goose", sessions: [uncachedModel] }],
+    lastDays(now, 1),
+  );
+  expect(gemmaStats.cost).toEqual({
+    value: expect.closeTo(0.15 + 0.5),
+    partial: false,
+  });
+
+  const unknownStats = stats(
+    [{ agent: agent("unknown"), harness: "x/goose", sessions: [unknown] }],
+    lastDays(now, 1),
+  );
+  expect(unknownStats.cost).toEqual({ partial: true });
+  expect(unknownStats.tokens).toEqual({ value: 2e6, partial: false });
+  expect(unknownStats.cacheHit).toEqual({ value: 0.8, partial: false });
+
+  // Missing cacheRead on a model with cache_read_mtok must not overestimate
+  // prompt tokens as uncached input.
+  expect(
+    estimateCost("system.ai.deepseek-v4-1-flash", {
+      prompt: 1e6,
+      output: 1e6,
+    }),
+  ).toEqual({ usd: expect.closeTo(1.2), partial: true });
+
+  // Without an inclusive prompt total, uncached input excludes unknown cache
+  // buckets, so missing cacheWrite still leaves the estimate partial.
+  expect(
+    estimateCost("system.ai.deepseek-v4-1-flash", {
+      input: 2e5,
+      output: 1e6,
+      cacheRead: 8e5,
+    }),
+  ).toEqual({ usd: expect.closeTo(1.284), partial: true });
+
+  // Cache-only counts on a model without a separate cache-read rate keep
+  // their known input-rate subtotal instead of dropping usd.
+  expect(
+    estimateCost("databricks-gemma-3-12b", {
+      cacheRead: 8e5,
+    }),
+  ).toEqual({ usd: expect.closeTo(0.12), partial: true });
 });
 
 it("totals the period, compares the previous one and ranks agents and sessions", () => {
@@ -132,8 +441,7 @@ it("totals the period, compares the previous one and ranks agents and sessions",
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   // Pixel: $4 + $0.60 cache reads + $0.50 cache writes + $1 Sonnet output.
   // Relay: its recorded $1.50, and a reply from a model with no rates, not counted.
@@ -177,10 +485,46 @@ it("totals the period, compares the previous one and ranks agents and sessions",
     value: 1.5,
     partial: true,
   });
-  // Every period reads the same 30 days; only 7 days' previous period is in
-  // them, so 30 days are not compared.
-  expect(since(now)).toBe(dayStart(now, 29));
-  expect(stats([], now, 30).previousCost).toBeUndefined();
+  // A period reads as many days before it too, to compare them.
+  expect(since(lastDays(now, 30))).toBe(dayStart(now, 59));
+  expect(stats([], lastDays(now, 30)).previousCost).toEqual({
+    value: 0,
+    partial: false,
+  });
+});
+
+it("counts only the period's days, its last one included, by week past a month", () => {
+  const sessions = [
+    session("s", [
+      seen(dayStart(now, 20), full(1e6)),
+      seen(dayStart(now, 10), full(1e6)),
+      seen(dayStart(now, 9) - 1, full(1e6)),
+      seen(dayStart(now, 2), full(1e6)),
+    ]),
+  ];
+  const usage = [{ agent: agent("pixel"), harness: "x/claude", sessions }];
+  // Ten days to the end of the day ten days ago.
+  const period = { start: dayStart(now, 19), end: dayStart(now, 9) };
+  const result = stats(usage, period);
+  expect(result.days).toHaveLength(10);
+  expect(result.weekly).toBe(false);
+  expect(result.cost).toEqual({ value: expect.closeTo(8), partial: false });
+  expect(result.previousCost).toEqual({
+    value: expect.closeTo(4),
+    partial: false,
+  });
+  const months = stats(usage, lastDays(now, 90));
+  expect(months.weekly).toBe(true);
+  expect(months.days).toHaveLength(13);
+  expect(months.days[1]?.start).toBe(dayStart(now, 82));
+  expect(months.cost).toEqual({ value: expect.closeTo(16), partial: false });
+});
+
+it("counts a day of a daylight saving change as one day", () => {
+  // Days, not hours: a 23- or 25-hour day is still one.
+  const period = { start: dayStart(now, 400), end: dayStart(now, -1) };
+  expect(dayCount(period)).toBe(401);
+  expect(dayCount(lastDays(now, 1))).toBe(1);
 });
 
 it("keeps unknown usage unknown, and counts sessions without any", () => {
@@ -196,8 +540,7 @@ it("keeps unknown usage unknown, and counts sessions without any", () => {
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.sessions).toBe(2);
   expect(result.agents).toHaveLength(1);
@@ -208,8 +551,7 @@ it("keeps unknown usage unknown, and counts sessions without any", () => {
   // No usage in the period is a true zero, not an unknown.
   const empty = stats(
     [{ agent: agent("sol"), harness: "x/codex", sessions: [] }],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(empty.cost).toEqual({ value: 0, partial: false });
   expect(empty.cacheHit).toBeUndefined();
@@ -230,8 +572,7 @@ it("marks the totals of a session it could not fully read as partial", () => {
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.cost).toEqual({ value: expect.closeTo(8), partial: true });
   expect(result.tokens.partial).toBe(true);
@@ -268,8 +609,7 @@ it("marks the previous period partial when a gapped session began in it", () => 
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.previousCost).toEqual({
     value: expect.closeTo(4),
@@ -286,8 +626,7 @@ it("marks every day of a harness whose read failed as partial", () => {
         sessions: [session("s", [seen(today, full(1e6))])],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
     new Set(["x/codex"]),
   );
   expect(result.cost).toEqual({ value: expect.closeTo(4), partial: true });
@@ -298,6 +637,66 @@ it("marks every day of a harness whose read failed as partial", () => {
   expect(result.days.map((day) => day.costs.get("x/codex"))).toEqual(
     Array(7).fill({ partial: true }),
   );
+});
+
+it("marks what falls before the first day a harness can still read as partial, and only that", () => {
+  const usage = [
+    {
+      agent: agent("pixel"),
+      harness: "x/claude",
+      sessions: [session("s", [seen(today, full(1e6))])],
+    },
+    // Read nothing of what is left, and still counted.
+    { agent: agent("relay"), harness: "x/claude", sessions: [] },
+  ];
+  const readable = new Map([["x/claude", dayStart(today, 29)]]);
+  const month = stats(usage, lastDays(now, 30), new Set(), readable);
+  expect(month.cost.partial).toBe(false);
+  expect(month.previousCost.partial).toBe(true);
+  const quarter = stats(usage, lastDays(now, 90), new Set(), readable);
+  for (const total of [
+    quarter.cost,
+    quarter.tokens,
+    quarter.output,
+    quarter.agents[0]?.cost,
+  ])
+    expect(total?.partial).toBe(true);
+  const days = quarter.days.map(
+    (day) => day.costs.get("x/claude")?.partial ?? false,
+  );
+  expect(days.at(0)).toBe(true);
+  expect(days.at(-1)).toBe(false);
+  // Another harness keeps everything.
+  const other = stats(
+    usage.map((entry) => ({ ...entry, harness: "x/goose" })),
+    lastDays(now, 90),
+    new Set(),
+    readable,
+  );
+  expect(other.cost.partial).toBe(false);
+  expect(other.previousCost.partial).toBe(false);
+});
+
+it("marks Other partial when an agent whose harness lost sessions read none", () => {
+  const priced = (id: string, more: Partial<SessionUsage> = {}) =>
+    session(id, [seen(today + HOUR, full(1), "acme-1", 1)], more);
+  const result = stats(
+    [
+      { agent: agent("pixel"), harness: "x/claude", sessions: [] },
+      {
+        agent: agent("relay"),
+        harness: "x/goose",
+        sessions: [priced("a", { wake: "timer/daily" }), priced("b")],
+      },
+    ],
+    lastDays(now, 90),
+    new Set(),
+    new Map([["x/claude", dayStart(today, 29)]]),
+  );
+  const partial = (wake?: string) =>
+    result.routines.find((routine) => routine.wake === wake)?.cost.partial;
+  expect(partial(undefined)).toBe(true);
+  expect(partial("timer/daily")).toBe(false);
 });
 
 it("replaces a session's snapshot only with a complete one, and keeps sessions a read missed", () => {
@@ -353,8 +752,7 @@ it("keeps costs unknown when nothing priced was known, on each day too", () => {
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.cost).toEqual({ partial: true });
   expect(result.days.at(-1)?.costs.get("x/claude")).toEqual({ partial: true });
@@ -391,8 +789,7 @@ it("groups the period's cost by the timer or watch that started each session, th
         sessions: [priced("f", 3)],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([
     {
@@ -428,8 +825,7 @@ it("counts a watch's catch-up turns under that watch", () => {
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([
     {
@@ -453,8 +849,7 @@ it("keeps each agent's routines apart when two agents name a timer alike", () =>
       { agent: pixel, harness: "x/claude", sessions: [daily("a", 3)] },
       { agent: relay, harness: "x/claude", sessions: [daily("b", 7)] },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([
     {
@@ -492,8 +887,7 @@ it("counts a community-session agent's timers and watches under Other, with the 
         sessions: [session("community", [at(9, 4), at(10, 5), at(11, 1)])],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([
     {
@@ -525,8 +919,7 @@ it("shows no routines when no session says which timer or watch started it", () 
         ],
       },
     ],
-    now,
-    7,
+    lastDays(now, 7),
   );
   expect(result.routines).toEqual([]);
 });
@@ -546,14 +939,17 @@ it("marks a routine's cost partial when its session was not fully read or a read
     },
   ];
   expect(
-    stats(usage, now, 7).routines.map(({ wake, cost }) => [wake, cost.partial]),
+    stats(usage, lastDays(now, 7)).routines.map(({ wake, cost }) => [
+      wake,
+      cost.partial,
+    ]),
   ).toEqual([
     ["timer/daily", true],
     ["timer/hourly", false],
     [undefined, false],
   ]);
   expect(
-    stats(usage, now, 7, new Set(["x/claude"])).routines.map(
+    stats(usage, lastDays(now, 7), new Set(["x/claude"])).routines.map(
       ({ cost }) => cost.partial,
     ),
   ).toEqual([true, true, true]);

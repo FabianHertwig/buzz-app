@@ -8,10 +8,13 @@ import {
   BACKGROUND_UNREAD_LIMIT,
   createCommunityUnreads,
   observeCommunityUnread,
+  relayCommunityUnread,
   type CommunityUnread,
   type UnreadGates,
 } from "./community-unread";
 import { soloConversation } from "../../bundled/focus/status";
+import type { ActivityRow, ActivityTotals } from "../relay/activity-api";
+import type { ActivityState } from "../relay/activity-store";
 
 const viewer = "a".repeat(64);
 const one = "https://one.example";
@@ -62,13 +65,23 @@ function fakeSession() {
   }[] = [];
   let listStatus = "loading";
   const unread = new Map<string, Partial<UnreadSnapshot>>();
+  const snapshots: string[] = [];
   let liveStatus = "connected";
   const ensure = vi.fn(async () => {});
   const prefs = signal(),
     list = signal(),
-    rows = signal(),
     live = signal();
+  const watchers = new Map<string, Set<() => void>>();
+  const rows = {
+    get size() {
+      return [...watchers.values()].reduce((sum, set) => sum + set.size, 0);
+    },
+  };
   const session = {
+    channelLifecycle: {
+      snapshot: () => ({ hidden: [] }),
+      subscribe: signal().subscribe,
+    },
     live: {
       snapshot: () => ({ status: liveStatus, routes: [] }),
       subscribe: live.subscribe,
@@ -82,17 +95,30 @@ function fakeSession() {
       subscribeList: list.subscribe,
     },
     unread: {
-      snapshot: ({ channelId }: { channelId: string }) => ({
-        manual: "none",
-        observedCount: 0,
-        attentionCount: 0,
-        coverage: "observed",
-        freshness: "observed",
-        ...unread.get(channelId),
-      }),
-      // One listener per channel, as the real capability holds them.
-      subscribe: (_target: unknown, listener: () => void) =>
-        rows.subscribe(() => listener()),
+      snapshot: ({ channelId }: { channelId: string }) => {
+        snapshots.push(channelId);
+        return {
+          manual: "none",
+          observedCount: 0,
+          attentionCount: 0,
+          coverage: "observed",
+          freshness: "observed",
+          ...unread.get(channelId),
+        };
+      },
+      // Each channel's listeners hear only that channel's changes, as in the
+      // real capability.
+      subscribe: (
+        { channelId }: { channelId: string },
+        listener: () => void,
+      ) => {
+        const set = watchers.get(channelId) ?? new Set<() => void>();
+        watchers.set(channelId, set);
+        set.add(listener);
+        return () => {
+          set.delete(listener);
+        };
+      },
       ensure,
     },
   } as unknown as RelaySession;
@@ -132,7 +158,11 @@ function fakeSession() {
     },
     set(id: string, snapshot: Partial<UnreadSnapshot>) {
       unread.set(id, snapshot);
-      rows.emit();
+      for (const listener of [...(watchers.get(id) ?? [])]) listener();
+    },
+    /** The channels whose unread was read since the last call. */
+    reads() {
+      return snapshots.splice(0);
     },
     preferences(next: typeof preferences) {
       preferences = next;
@@ -171,6 +201,34 @@ it("counts items that need you and reports ordinary unread as a dot", () => {
   expect(state()).toEqual({ unread: true, attention: 0 });
   fake.set("b", { observedCount: 2, attentionCount: 2 });
   expect(state()).toEqual({ unread: true, attention: 2 });
+});
+
+it("keeps the totals right as channels change, leave and are muted, without rereading the others", () => {
+  const fake = fakeSession();
+  const state = observe(fake);
+  const ids = Array.from({ length: 50 }, (_, i) => `c${i}`);
+  fake.join(...ids);
+  fake.reads();
+  fake.set("c7", { observedCount: 2, attentionCount: 2 });
+  fake.set("c9", { observedCount: 1, attentionCount: 1 });
+  expect(state()).toEqual({ unread: true, attention: 3 });
+  expect(fake.reads()).toEqual(["c7", "c9"]);
+  fake.join(...ids);
+  expect(fake.reads()).toEqual([]);
+  fake.set("c7", { observedCount: 0, attentionCount: 0 });
+  expect(state()).toEqual({ unread: true, attention: 1 });
+  fake.join(...ids.filter((id) => id !== "c9"));
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  fake.set("c9", { observedCount: 4, attentionCount: 4 });
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  fake.set("c3", { observedCount: 5, attentionCount: 0 });
+  expect(state()).toEqual({ unread: true, attention: 0 });
+  fake.preferences({ status: "ready", data: { muted: ["c3"] } });
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  fake.set("c3", { observedCount: 6, attentionCount: 0 });
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  fake.set("c3", { observedCount: 6, attentionCount: 1 });
+  expect(state()).toEqual({ unread: true, attention: 1 });
 });
 
 it("follows the sidebar row a visit quieted, and keeps manual unread", () => {
@@ -236,6 +294,21 @@ it("counts muted channels as their sidebar rows do, and leaves out channels noti
   fake.set("dm", { observedCount: 0 });
   fake.set("open", { observedCount: 1 });
   expect(state()).toEqual({ unread: true, attention: 0 });
+});
+
+it("asks a gate again on each roster publish, even for an unchanged row", () => {
+  const fake = fakeSession();
+  const blocked = new Set<string>();
+  const state = observe(fake, (id) => !blocked.has(id));
+  fake.join("open");
+  fake.set("open", { observedCount: 1, attentionCount: 1 });
+  expect(state()).toEqual({ unread: true, attention: 1 });
+  blocked.add("open");
+  fake.channelType("dm", "dm");
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  blocked.delete("open");
+  fake.channelType("other", "dm");
+  expect(state()).toEqual({ unread: true, attention: 1 });
 });
 
 it("is unknown, never all read, until confirmed mutes are known", () => {
@@ -423,7 +496,9 @@ it("Focus judges each community's conversations in that community, whatever is s
 function observeKnown(fake: ReturnType<typeof fakeSession>) {
   const publish = vi.fn<(state: CommunityUnread | undefined) => void>();
   cleanups.push(
-    observeCommunityUnread(fake.session, viewer, one, publish, undefined, true),
+    observeCommunityUnread(fake.session, viewer, one, publish, undefined, {
+      known: true,
+    }),
   );
   return () => publish.mock.lastCall?.[0];
 }
@@ -487,7 +562,7 @@ it("stops listening to the live connection when disposed", () => {
     one,
     () => {},
     undefined,
-    true,
+    { known: true },
   );
   expect(fake.live.size).toBe(1);
   stop();
@@ -690,4 +765,210 @@ it("cancels a pending admission on leave, viewer change and dispose", () => {
   unreads.dispose();
   vi.advanceTimersByTime(BACKGROUND_JITTER_MS);
   expect(asked()).not.toContain(two);
+});
+
+const relayTotals = (fields: Partial<ActivityTotals> = {}): ActivityTotals => ({
+  channel: 0,
+  dm: 0,
+  solo: 0,
+  thread: 0,
+  mention: 0,
+  ...fields,
+});
+const relayState = (
+  totals: ActivityTotals | null,
+  status: ActivityState["status"] = "ready",
+): ActivityState => ({
+  status,
+  totals,
+  rows: new Map(),
+});
+
+it("on /buzz/v1, attention sums DMs, solo chats, threads and mentions", () => {
+  expect(
+    relayCommunityUnread(
+      relayState(
+        relayTotals({ channel: 4, dm: 1, solo: 2, thread: 3, mention: 5 }),
+      ),
+    ),
+  ).toEqual({ unread: true, attention: 11 });
+});
+
+it("on /buzz/v1, channels alone are a dot, and nothing is nothing", () => {
+  expect(relayCommunityUnread(relayState(relayTotals({ channel: 2 })))).toEqual(
+    {
+      unread: true,
+      attention: 0,
+    },
+  );
+  expect(relayCommunityUnread(relayState(relayTotals()))).toEqual({
+    unread: false,
+    attention: 0,
+  });
+});
+
+it("on /buzz/v1, an unloaded list or no totals leave the NIP-RS count", () => {
+  expect(relayCommunityUnread(relayState(relayTotals(), "empty"))).toBe(
+    undefined,
+  );
+  expect(relayCommunityUnread(relayState(null))).toBe(undefined);
+});
+
+it("a session on /buzz/v1 waits for carryover before publishing relay totals and switches once carried", () => {
+  const fake = fakeSession();
+  const changes = signal();
+  let carried = false;
+  let state = relayState(relayTotals());
+  Object.assign(fake.session, {
+    relayActivity: {
+      mode: "on",
+      get carried() {
+        return carried;
+      },
+      snapshot: () => state,
+      subscribe: changes.subscribe,
+    },
+  });
+  const published = observe(fake);
+  fake.join("a");
+  fake.set("a", { observedCount: 1, attentionCount: 2 });
+  // While carryover is still running (`carried: false`), keep publishing NIP-RS
+  // totals instead of the relay's initial zero totals.
+  expect(published()).toEqual({ unread: true, attention: 2 });
+
+  // Once carryover finishes and notifies subscribers, switch to relay totals.
+  carried = true;
+  state = relayState(relayTotals({ dm: 1 }));
+  changes.emit();
+  expect(published()).toEqual({ unread: true, attention: 1 });
+});
+
+it("a session on /buzz/v1 publishes from its totals and follows their changes", () => {
+  const fake = fakeSession();
+  const changes = signal();
+  let state = relayState(relayTotals({ dm: 1 }));
+  Object.assign(fake.session, {
+    relayActivity: {
+      mode: "on",
+      snapshot: () => state,
+      subscribe: changes.subscribe,
+    },
+  });
+  const published = observe(fake);
+  fake.join("a");
+  // NIP-RS evidence says otherwise; the relay's totals win.
+  fake.set("a", { observedCount: 3, attentionCount: 3 });
+  expect(published()).toEqual({ unread: true, attention: 1 });
+  state = relayState(relayTotals());
+  changes.emit();
+  expect(published()).toEqual({ unread: false, attention: 0 });
+});
+
+it("on /buzz/v1, a gate leaves out the conversations it blocks until it lifts", () => {
+  const fake = fakeSession();
+  const changes = signal();
+  const gate = signal();
+  const row = (kind: ActivityRow["kind"], id: string, channelId = id) =>
+    ({ kind, id, channelId, unread: true }) as ActivityRow;
+  const rows = (...listed: ActivityRow[]) =>
+    new Map(listed.map((item) => [item.id, item]));
+  const team = row("channel", "team");
+  let state: ActivityState = {
+    ...relayState(relayTotals({ channel: 1, mention: 1 })),
+    rows: rows(team),
+  };
+  Object.assign(fake.session, {
+    relayActivity: {
+      mode: "on",
+      snapshot: () => state,
+      subscribe: changes.subscribe,
+    },
+  });
+  let focus = false;
+  const publish = vi.fn<(state: CommunityUnread | undefined) => void>();
+  cleanups.push(
+    observeCommunityUnread(fake.session, viewer, one, publish, {
+      allows: (target) =>
+        !focus ||
+        (target.kind === "conversation" && target.channelId === "solo"),
+      subscribe: gate.subscribe,
+    }),
+  );
+  const published = () => publish.mock.lastCall?.[0];
+  fake.join("team", "solo");
+  expect(published()).toEqual({ unread: true, attention: 1 });
+  focus = true;
+  gate.emit();
+  expect(published()).toEqual({ unread: false, attention: 0 });
+  // A thread reply in an allowed chat still counts.
+  state = {
+    ...relayState(relayTotals({ channel: 1, thread: 2, mention: 1 })),
+    rows: rows(
+      team,
+      row("thread", "reply", "solo"),
+      row("thread", "other", "team"),
+    ),
+  };
+  changes.emit();
+  expect(published()).toEqual({ unread: true, attention: 1 });
+  focus = false;
+  gate.emit();
+  expect(published()).toEqual({ unread: true, attention: 3 });
+});
+
+it("a gate keeps hidden DMs and their threads out of relay badges", () => {
+  const fake = fakeSession();
+  fake.join("team");
+  fake.channelType("dm", "dm");
+  const visibility = signal();
+  const changes = signal();
+  let hidden: string[] = [];
+  const rows = new Map<string, ActivityRow>([
+    ["dm", { kind: "dm", channelId: "dm", unread: true } as ActivityRow],
+    ["reply", { kind: "thread", channelId: "dm", unread: true } as ActivityRow],
+  ]);
+  let state = { ...relayState(relayTotals()), rows };
+  Object.assign(fake.session, {
+    channelLifecycle: {
+      snapshot: () => ({ hidden }),
+      subscribe: visibility.subscribe,
+    },
+    relayActivity: {
+      mode: "on",
+      snapshot: () => state,
+      subscribe: changes.subscribe,
+    },
+  });
+  const published = observe(fake, (id) => id !== "team");
+  // Before visibility loads, the relay already excludes hidden rows.
+  expect.soft(published()).toEqual({ unread: false, attention: 0 });
+  // Positive totals can belong to other conversations outside this page.
+  state = { ...relayState(relayTotals({ dm: 1, thread: 1 })), rows };
+  changes.emit();
+  expect(published()).toEqual({ unread: true, attention: 2 });
+  hidden = ["dm"];
+  visibility.emit();
+  expect.soft(published()).toEqual({ unread: false, attention: 0 });
+  hidden = [];
+  visibility.emit();
+  expect(published()).toEqual({ unread: true, attention: 2 });
+});
+
+it("a session in shadow mode keeps publishing the NIP-RS badge", () => {
+  const fake = fakeSession();
+  const changes = signal();
+  const state = relayState(relayTotals({ dm: 5 }));
+  Object.assign(fake.session, {
+    relayActivity: {
+      mode: "shadow",
+      snapshot: () => state,
+      subscribe: changes.subscribe,
+    },
+  });
+  const published = observe(fake);
+  fake.join("a");
+  fake.set("a", { observedCount: 0, attentionCount: 0 });
+  expect(published()).toEqual({ unread: false, attention: 0 });
+  fake.set("a", { observedCount: 2, attentionCount: 1 });
+  expect(published()).toEqual({ unread: true, attention: 1 });
 });

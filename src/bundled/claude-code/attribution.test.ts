@@ -198,8 +198,15 @@ describe("ClaudeProcess.attribute", () => {
     env: Record<string, string>,
     check: Parameters<typeof fakeSpawn>[2] = {},
   ) {
-    const { spawn, processes } = fakeSpawn(undefined, env, check);
-    const claude = await ClaudeProcess.start(spawn, launch);
+    const { spawn, processes, inheritedHeaders } = fakeSpawn(
+      undefined,
+      env,
+      check,
+    );
+    const claude = await ClaudeProcess.start(spawn, {
+      ...launch,
+      inheritedHeaders,
+    });
     const fake = processes[0];
     if (!fake) throw new Error("no process");
     return { claude, fake };

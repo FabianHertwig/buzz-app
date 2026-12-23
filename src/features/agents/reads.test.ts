@@ -1,6 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { publishStable } from "../../shared/freeze-array";
 import type { RelayData, RelaySnapshot } from "../relay/service";
-import { readyOwnerReads } from "./reads";
+import { ownerReads, readyAgentReads } from "./reads";
 
 const owner = "a".repeat(64);
 const agent = { relay: "wss://relay.example", owner, pubkey: "b".repeat(64) };
@@ -39,12 +40,13 @@ function community(first: RelaySnapshot) {
 
 /** A session listing `channels`, which the test relists. */
 function session(
-  channels: { id: string; channelType?: string }[] = [],
+  channels: readonly { id: string; channelType?: string }[] = [],
   status = "ready",
 ) {
   const listeners = new Set<() => void>();
   return {
     workflowAuthority: "c".repeat(64),
+    searchFrom: true,
     listeners,
     channels: {
       list: () => ({ status, channels }),
@@ -64,7 +66,7 @@ function session(
 const lost =
   "Workflow request could not start: its community is no longer connected.";
 
-describe("readyOwnerReads", () => {
+describe("readyAgentReads", () => {
   it.each([
     ["connecting", connecting],
     ["a cached snapshot", ready(session(), { cached: true })],
@@ -72,7 +74,7 @@ describe("readyOwnerReads", () => {
     "waits through %s for the replacement session's channel list",
     async (_name, first) => {
       const c = community(first);
-      const reads = readyOwnerReads(
+      const reads = readyAgentReads(
         c.relay,
         agent,
         new AbortController().signal,
@@ -86,6 +88,7 @@ describe("readyOwnerReads", () => {
       replacement.relist();
       expect((await reads).connection).toBe(replacement);
       expect((await reads).workflowAuthority()).toBe("c".repeat(64));
+      expect((await reads).searchFrom?.()).toBe(true);
       expect(replacement.listeners.size).toBe(0);
       expect(c.listeners.size).toBe(0);
     },
@@ -105,7 +108,7 @@ describe("readyOwnerReads", () => {
     ],
   ])("rejects after %s", async (_name, next) => {
     const c = community(connecting);
-    const reads = readyOwnerReads(c.relay, agent, new AbortController().signal);
+    const reads = readyAgentReads(c.relay, agent, new AbortController().signal);
     c.publish(next);
     await expect(reads).rejects.toThrow(lost);
     expect(c.listeners.size).toBe(0);
@@ -134,7 +137,7 @@ describe("readyOwnerReads", () => {
       }),
     };
     let reads: unknown = stale;
-    const ready_ = readyOwnerReads(
+    const ready_ = readyAgentReads(
       c.relay,
       agent,
       new AbortController().signal,
@@ -170,7 +173,7 @@ describe("readyOwnerReads", () => {
           }),
       };
       const settled = vi.fn();
-      void readyOwnerReads(
+      void readyAgentReads(
         c.relay,
         agent,
         new AbortController().signal,
@@ -198,7 +201,7 @@ describe("readyOwnerReads", () => {
       const c = community(ready(session()));
       const channel = vi.fn(async () => undefined);
       const deadline = new AbortController();
-      const waiting = readyOwnerReads(
+      const waiting = readyAgentReads(
         c.relay,
         agent,
         deadline.signal,
@@ -225,7 +228,7 @@ describe("readyOwnerReads", () => {
   it("rejects on the deadline and stops listening", async () => {
     const c = community(connecting);
     const deadline = new AbortController();
-    const reads = readyOwnerReads(c.relay, agent, deadline.signal);
+    const reads = readyAgentReads(c.relay, agent, deadline.signal);
     deadline.abort(new DOMException("timed out", "TimeoutError"));
     await expect(reads).rejects.toThrow(
       "Workflow request could not start: its community did not reconnect before the delivery deadline.",
@@ -237,7 +240,7 @@ describe("readyOwnerReads", () => {
     const first = session();
     const c = community(ready(first));
     const settled = vi.fn();
-    const reads = readyOwnerReads(
+    const reads = readyAgentReads(
       c.relay,
       agent,
       new AbortController().signal,
@@ -256,7 +259,7 @@ describe("readyOwnerReads", () => {
     const live = session();
     const get = vi.fn(() => ({ id: "dm", channelType: "dm" }));
     Object.assign(live.channels, { get });
-    const reads = readyOwnerReads(
+    const reads = readyAgentReads(
       community(ready(live)).relay,
       agent,
       new AbortController().signal,
@@ -265,4 +268,41 @@ describe("readyOwnerReads", () => {
     expect((await reads).connection).toBe(live);
     expect(get).toHaveBeenCalledWith("dm");
   });
+});
+
+afterEach(() => vi.unstubAllEnvs());
+
+it("reads each channel id once per published list in a production build", () => {
+  vi.stubEnv("DEV", false);
+  let idReads = 0;
+  const channel = (id: string, name: string) => ({
+    get id() {
+      idReads++;
+      return id;
+    },
+    name,
+  });
+  const source = session(
+    publishStable([
+      channel("a", "first"),
+      channel("b", "second"),
+      channel("a", "repeated"),
+    ]),
+  );
+  const reads = ownerReads(
+    { snapshot: () => ready(source) } as unknown as RelayData,
+    agent.pubkey,
+  );
+  expect(reads?.ownerReadable("b")).toBe(true);
+  expect(reads?.ownerReadable("c")).toBe(false);
+  // As a scan: the first of a repeated id.
+  expect(reads?.channelLabel("a")).toEqual({ name: "first" });
+  expect(idReads).toBe(3);
+  source.relist(
+    publishStable([channel("a", "renamed"), channel("c", "third")]),
+  );
+  expect(reads?.ownerReadable("b")).toBe(false);
+  expect(reads?.channelLabel("a")).toEqual({ name: "renamed" });
+  expect(reads?.channelLabel("c")).toEqual({ name: "third" });
+  expect(idReads).toBe(5);
 });

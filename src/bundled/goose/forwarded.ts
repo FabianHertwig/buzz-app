@@ -1,12 +1,15 @@
 // One goose turn through the agent gateway: a generation of its own, opened at
 // the route the turn was dispatched with, given to a dedicated `goose-acp`
 // started on the generation's URL, never the shared one, and one session in
-// it. Nothing is retried: a turn that can't open, start or load fails. Every
-// exit retires it in order (seal, interrupt, close, stop), and the generation
+// it. Nothing is retried once a generation opens (`GatewayForwarding.open`
+// may reopen at a route that moved on before that): a turn that can't open,
+// start or load fails. Every exit retires it in order (seal, interrupt,
+// close, stop), and the generation
 // is closed only once its process has exited, so nothing of the turn runs on
 // after it, and no other turn's runs on its generation.
 import {
   type Generation,
+  refusedBy,
   UNREACHED,
 } from "../../features/agents/gateway/forwarding";
 import { STOP_TIMEOUT_MS } from "../../features/agent-harness/acp/process";
@@ -20,6 +23,7 @@ import type {
   ToolServer,
 } from "./goose";
 import { abortable } from "./sessions";
+import type { AcpMcp } from "../../features/agent-harness/acp/types";
 
 export const NOT_KEPT =
   "goose couldn't save this conversation's session, so the turn didn't run.";
@@ -35,12 +39,21 @@ export type ForwardedTurn = Readonly<{
    * can't. */
   open(signal: AbortSignal): Promise<Generation>;
   /** Starts the turn's own goose with `env`, handing it to `onProcess` as
-   * soon as it runs, so one whose start fails is retired too. */
+   * soon as it runs, so one whose start fails is retired too. `signal`
+   * aborts once the turn no longer wants it. */
   start(
     env: Readonly<Record<string, string>>,
     onProcess: (goose: GooseProcess) => void,
+    signal: AbortSignal,
   ): Promise<GooseProcess>;
-  launch(): Promise<Readonly<{ cwd: string; systemPrompt: string }>>;
+  launch(): Promise<
+    Readonly<{
+      cwd: string;
+      systemPrompt: string;
+      mcp?: AcpMcp;
+      subagents?: boolean;
+    }>
+  >;
   tools: ToolServer;
   /** The resolved provider, even when ACP inherits the configured choice. */
   provider: GatewayProvider;
@@ -50,8 +63,12 @@ export type ForwardedTurn = Readonly<{
   title?: string;
   /** Keys goose indexes a new session by, so its conversation finds it. */
   tags?: Readonly<Record<string, string>>;
-  /** The saved session to resume; it never falls back to a new one. */
+  /** The saved session to resume; it never falls back to a new one but
+   * when `resumes` says no. */
   load?: string;
+  /** Whether `load` was saved on the MCP servers this goose would start
+   * now; a session started on others is left, and a new one opens. */
+  resumes?(goose: GooseProcess): Promise<boolean>;
   /** The turn's text once its session is open, `fresh` for a new session
    * shown nothing yet; undefined sends nothing. */
   prompt(fresh: boolean): Promise<string | undefined>;
@@ -59,6 +76,10 @@ export type ForwardedTurn = Readonly<{
   keep?(session: string): boolean;
   /** Told of a new session once it is kept, before its first prompt. */
   started?(session: string): void;
+  /** Told the session while its prompt runs, with the route revision its
+   * generation opened at, so a later message can steer it; then `undefined`
+   * once that prompt and every steer have answered. */
+  steerable?(session: AcpSession | undefined, revision?: number): void;
   /** Told the turn's retirement before it ends: `retired` settles once the
    * process has exited and native has closed the generation, `exited` once
    * the process has, and never rejects. */
@@ -72,8 +93,9 @@ export type ForwardedTurn = Readonly<{
 }>;
 
 /** Runs `turn`, and settles once it has retired, or as far as it could:
- * a route change wins (`changed`), then a cancel, then the turn's own
- * error, then a retirement that could not be confirmed. */
+ * a route change wins (`changed`, or the gateway refusal that caused it),
+ * then a cancel, then the turn's own error, then a retirement that could
+ * not be confirmed. */
 export async function forwardedTurn(
   turn: ForwardedTurn,
   changed: string,
@@ -88,7 +110,7 @@ export async function forwardedTurn(
   }
   // Interrupted, or the route moved on, which revokes it natively.
   const halt = new AbortController();
-  const stop = () => halt.abort(new Error(changed));
+  const stop = () => halt.abort(new Error("The turn has ended"));
   if (signal.aborted) stop();
   signal.addEventListener("abort", stop, { once: true });
   void generation.revoked.then(stop);
@@ -102,35 +124,68 @@ export async function forwardedTurn(
   let outcome: Settled;
   try {
     halt.signal.throwIfAborted();
-    starting = turn.start(forwardedEnv(generation, turn), (goose) => {
-      process = goose;
-      exited = false;
-      exit = goose.exited.then(() => {
-        exited = true;
-      });
-      // Ended while it starts, or before: it is stopped at once. Once
-      // started, it is retired in order instead.
-      if (halt.signal.aborted) void goose.kill();
-      else halt.signal.addEventListener("abort", kill, { once: true });
-    });
+    starting = turn.start(
+      forwardedEnv(generation, turn),
+      (goose) => {
+        process = goose;
+        exited = false;
+        exit = goose.exited.then(() => {
+          exited = true;
+        });
+        // Ended while it starts, or before: it is stopped at once. Once
+        // started, it is retired in order instead.
+        if (halt.signal.aborted) void goose.kill();
+        else halt.signal.addEventListener("abort", kill, { once: true });
+      },
+      halt.signal,
+    );
     // Never abandoned: retirement waits for whatever it started.
     void starting.catch(() => undefined);
     const goose = await abortable(starting, halt.signal).finally(() =>
       halt.signal.removeEventListener("abort", kill),
     );
-    const { cwd, systemPrompt } = await abortable(turn.launch(), halt.signal);
+    const load =
+      turn.load !== undefined &&
+      (await abortable(
+        turn.resumes?.(goose) ?? Promise.resolve(true),
+        halt.signal,
+      ))
+        ? turn.load
+        : undefined;
+    const { cwd, systemPrompt, mcp, subagents } = await abortable(
+      turn.launch(),
+      halt.signal,
+    );
+    // Each forwarded turn opens a new loopback Buzz MCP listener, and
+    // `session/load` refreshes only the parent session's extensions. Fresh
+    // delegates spawned in this turn inherit the refreshed listener, whereas
+    // resuming an earlier turn's subagent across forwarded turns is unsupported
+    // for Buzz tools (its saved extensions still point at the closed listener).
     session = await abortable(
       goose.open({
         cwd,
         systemPrompt,
-        tools: turn.tools,
+        ...(mcp ? { mcp } : {}),
+        ...(subagents ? { subagents: true } : {}),
+        tools: (conversation, message, workSignal, context, pinned, reason) =>
+          turn.tools(
+            conversation,
+            message,
+            AbortSignal.any([
+              workSignal ?? AbortSignal.abort(new Error("The turn has ended")),
+              halt.signal,
+            ]),
+            context,
+            pinned,
+            reason,
+          ),
         choice: turn.choice,
-        ...(turn.load === undefined
+        ...(load === undefined
           ? {
               ...(turn.title ? { title: turn.title } : {}),
               ...(turn.tags ? { tags: turn.tags } : {}),
             }
-          : { load: turn.load }),
+          : { load }),
         onSession: (opened) => {
           session = opened;
         },
@@ -141,7 +196,7 @@ export async function forwardedTurn(
     outcome = await (async (open: AcpSession): Promise<Settled> => {
       if (turn.keep && !turn.keep(open.id))
         return { ok: false, error: NOT_KEPT };
-      if (turn.load === undefined) turn.started?.(open.id);
+      if (load === undefined) turn.started?.(open.id);
       await abortable(generation.associate(open.id), halt.signal);
       const children = forwardChildren({
         register: (call, child) => generation.registerChild(call, child),
@@ -150,15 +205,22 @@ export async function forwardedTurn(
       });
       open.observe = children.observe;
       const text = await abortable(
-        turn.prompt(turn.load === undefined),
+        turn.prompt(load === undefined),
         halt.signal,
       );
       if (text === undefined) return { ok: true, undelivered: true };
       sent = true;
+      turn.steerable?.(open, generation.revision);
       const result = await abortable(
         open.send(text, turn.activity, turn.model, turn.effort, turn.kept),
         halt.signal,
-      );
+      ).finally(() => turn.steerable?.(undefined));
+      // A final `send` resolves `open.send()` before goose receives the MCP
+      // response and persists its tool result; wait out `open.idle()` (bounded
+      // so a hung harness still retires) before teardown cancels or kills it.
+      if (result.ok && open.working) {
+        await settleIdle(open.idle(), halt.signal, STOP_TIMEOUT_MS);
+      }
       const failure = await abortable(children.settled(), halt.signal);
       if (!result.ok) return result;
       return failure === undefined ? result : { ok: false, error: failure };
@@ -189,7 +251,10 @@ export async function forwardedTurn(
       console.warn("The agent gateway did not close a generation", error);
       retirement = NOT_CLOSED;
     });
-  if (generation.isRevoked()) return { ok: false, error: changed };
+  if (generation.isRevoked()) {
+    const status = generation.refused();
+    return { ok: false, error: status ? refusedBy(status) : changed };
+  }
   if (signal.aborted)
     return sent ? { ok: true, stopped: true } : { ok: true, undelivered: true };
   // Sent, yet no model request reached the gateway: said before goose's own
@@ -243,4 +308,23 @@ export function forwardedEnv(
 
 function message(error: unknown) {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Waits for a session that resolved early (e.g. on a final `send`) to finish
+ * its turn before teardown, bounded by `timeout` ms and cut short by `signal`. */
+async function settleIdle(
+  idle: Promise<void>,
+  signal: AbortSignal,
+  timeout: number,
+): Promise<void> {
+  if (signal.aborted) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timedOut = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, timeout);
+  });
+  try {
+    await abortable(Promise.race([idle, timedOut]), signal);
+  } finally {
+    clearTimeout(timer);
+  }
 }

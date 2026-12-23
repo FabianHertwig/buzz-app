@@ -31,7 +31,7 @@ export type Project = Readonly<{
  * one it was handed before. */
 export const NO_PROJECT: Project = Object.freeze({
   section:
-    "<workspace-canvas>\nThis conversation has no workspace Canvas from its owner now. Disregard any earlier workspace Canvas, its instructions and its folders.\n</workspace-canvas>",
+    "<workspace-canvas>\nNo workspace Canvas now. Disregard any earlier workspace Canvas.\n</workspace-canvas>",
   directories: [],
 });
 

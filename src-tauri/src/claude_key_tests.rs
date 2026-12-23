@@ -149,15 +149,11 @@ async fn an_unreadable_store_is_an_error_and_is_read_again() {
 
 #[test]
 fn only_buzz_claude_processes_may_have_the_key() {
-    for process in [
-        "claude-sh",
-        "claude-protected-arm64",
-        "claude-protected-x64",
-    ] {
+    for process in ["claude", "claude-protected-arm64", "claude-protected-x64"] {
         assert!(may_have("buzz.claude-code", process), "{process}");
         assert!(!may_have("buzz.codex", process), "{process}");
     }
-    for process in ["claude", "read", "platform", "workspace"] {
+    for process in ["claude-sh", "read", "platform", "workspace"] {
         assert!(!may_have("buzz.claude-code", process), "{process}");
     }
 }

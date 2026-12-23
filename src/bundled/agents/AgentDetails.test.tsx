@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { stubAvatarBrowserApis } from "../../features/agents/avatar-testing";
+import {
+  noAvatarSources,
+  stubAvatarBrowserApis,
+} from "../../features/agents/avatar-testing";
 stubAvatarBrowserApis();
 import {
   act,
@@ -12,7 +15,10 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
+import { agentAvatars } from "../../features/agents/avatar-packs";
+import { stubAnimationPlays } from "../../features/profiles/avatar-animation-testing";
 import { useId, useState, useSyncExternalStore, type ReactNode } from "react";
 import type {
   Agent,
@@ -110,9 +116,11 @@ it("keeps one provider footer across tabs and measures its changing height for t
   } as RegisteredAgentType;
   const agents = {
     subscribe: () => () => {},
+    avatarSources: noAvatarSources.avatarSources,
     snapshot: () => ({ agents: [agent] }),
     configHistory: () => undefined,
     agentSync: () => undefined,
+    memoryEditable: () => false,
     addedTabs: () => [],
     memberships: () => [],
   } as unknown as Agents;
@@ -279,9 +287,11 @@ it.each([
     const agents = {
       save: vi.fn(),
       subscribe: () => () => {},
+      avatarSources: noAvatarSources.avatarSources,
       snapshot: () => ({ agents: [agent] }),
       configHistory: () => undefined,
       agentSync: () => undefined,
+      memoryEditable: () => false,
       addedTabs: () => [],
       memberships: () => [],
     } as unknown as Agents;
@@ -494,7 +504,9 @@ it("shows every affected community with unsaved shared settings and submits the 
     snapshot: () => ({ agents: [agent] }),
     configHistory: () => undefined,
     agentSync: () => undefined,
+    memoryEditable: () => false,
     addedTabs: () => [],
+    avatarSources: noAvatarSources.avatarSources,
     registerTab: () => {},
     controlAttention: () => {},
     memberships: () => [
@@ -740,6 +752,121 @@ it("shows every affected community with unsaved shared settings and submits the 
   ).not.toBeInTheDocument();
   view.unmount();
   expect(listeners.size).toBe(0);
+});
+
+it("plays an uploaded animation once behind the portrait as well as in it, when it opens, and again when pointed at", async () => {
+  const plays = stubAnimationPlays();
+  // The relay serves the animation as a fitting APNG.
+  const apng = readFileSync("tests/fixtures/attachment-media/animated.png");
+  vi.stubGlobal("fetch", async (url: string) =>
+    url.includes(encodeURIComponent("b".repeat(64)))
+      ? new Response(apng)
+      : Response.json({}),
+  );
+  HTMLImageElement.prototype.decode = () => Promise.resolve();
+  try {
+    const origin = "https://current.example";
+    const animation = `${origin}/media/${"b".repeat(64)}.png`;
+    const agent = {
+      key: "a".repeat(64),
+      pubkey: "a".repeat(64),
+      owner: "f".repeat(64),
+      name: "Ada",
+      type: "test/hosted",
+      place: "hosted",
+      relay: "wss://current.example",
+      picture: `${origin}/media/${"a".repeat(64)}.png#buzz-anim=${encodeURIComponent(animation)}`,
+      config: {},
+      attention: {},
+      skipped: {},
+      timers: {},
+      attentionEnabled: true,
+    } satisfies Agent;
+    const type = {
+      key: agent.type,
+      pluginId: "test",
+      revision: "1",
+      id: "hosted",
+      title: "Hosted",
+      defaults: () => ({ config: {} }),
+      tabs: [],
+    } as unknown as RegisteredAgentType;
+    const agents = {
+      subscribe: () => () => {},
+      snapshot: () => ({ agents: [agent] }),
+      configHistory: () => undefined,
+      agentSync: () => undefined,
+      memoryEditable: () => false,
+      addedTabs: () => [],
+      memberships: () => [],
+    } as unknown as Agents;
+    const details = (picture: string) => (
+      <AgentDetails
+        agents={agents}
+        agent={{ ...agent, picture }}
+        type={type}
+        types={[type]}
+        channels={[]}
+        memories={undefined}
+        onRemoved={vi.fn()}
+        messageAction={() => <Button>Message</Button>}
+      />
+    );
+    const { container, rerender } = render(details(agent.picture));
+    // The portrait, and the backdrop artwork behind it, share one play over
+    // the still, so they start and fade together.
+    await waitFor(() => expect(plays).toHaveLength(1));
+    await waitFor(() =>
+      expect(
+        container
+          .querySelector("img[data-avatar-animation]")
+          ?.getAttribute("src"),
+      ).toBe(plays[0]),
+    );
+    expect(
+      [...container.querySelectorAll<HTMLElement>("[style]")].some((node) =>
+        node.style.backgroundImage.includes(plays[0] ?? "-"),
+      ),
+    ).toBe(true);
+    expect(plays).toHaveLength(1);
+    // Pointing at it meanwhile, then leaving, neither restarts it nor cuts it
+    // short: it runs its course.
+    const portrait = container.querySelector("img[data-avatar-animation]");
+    const place = portrait?.parentElement;
+    if (!portrait || !place) throw new Error("Missing play");
+    await userEvent.hover(portrait);
+    await userEvent.unhover(portrait);
+    expect(portrait).toBeInTheDocument();
+    expect(portrait).not.toHaveAttribute("data-ending");
+    expect(plays).toHaveLength(1);
+    await waitFor(() => expect(portrait).not.toBeInTheDocument(), {
+      timeout: 6_000,
+    });
+    // After that, pointing at the portrait plays it again, once.
+    await userEvent.hover(place);
+    await waitFor(() =>
+      expect(
+        container.querySelector(
+          `img[data-avatar-animation][src="${plays[1]}"]`,
+        ),
+      ).not.toBeNull(),
+    );
+    expect(plays).toHaveLength(2);
+    // A built-in one is a video in each place; they start together too.
+    vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    rerender(details(agentAvatars[0]?.url ?? ""));
+    const [backdrop, front] = container.querySelectorAll("video");
+    if (!backdrop || !front) throw new Error("Missing built-in play");
+    fireEvent.playing(backdrop);
+    expect(backdrop).toHaveAttribute("data-phase", "loading");
+    fireEvent.playing(front);
+    expect(backdrop).toHaveAttribute("data-phase", "playing");
+    expect(front).toHaveAttribute("data-phase", "playing");
+  } finally {
+    vi.restoreAllMocks();
+    Reflect.deleteProperty(HTMLImageElement.prototype, "decode");
+  }
 });
 
 it("retains the inline save action outside an agent pane", () => {

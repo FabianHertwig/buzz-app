@@ -1513,28 +1513,6 @@ for (const nextViewer of [undefined, "other"] as const) {
   });
 }
 
-it("registers the Mesh agent type with the desktop host", () => {
-  const register = vi.fn();
-  const cleanups: (() => void)[] = [];
-  native.invoke.mockImplementation(async () => ({
-    lifecycle: { state: "stopped" },
-  }));
-  apply({
-    relay: {
-      snapshot: () => ({ status: "loading" }),
-      subscribe: () => () => {},
-    },
-    host: { spawn: vi.fn(), resolveDirectory: vi.fn(), serveMcp: vi.fn() },
-    agents: { relay: () => undefined, register },
-    effect: (setup: () => () => void) => {
-      cleanups.push(setup());
-    },
-    settingsCards: { register: () => {} },
-  } as unknown as Parameters<PluginModule["apply"]>[0]);
-  expect(register).toHaveBeenCalledTimes(1);
-  for (const cleanup of cleanups) cleanup();
-});
-
 it.each(["chat", "agent"])(
   "prepares a background %s agent against its own membership, not the foreground",
   async (mode) => {
@@ -1640,6 +1618,7 @@ it.each(["chat", "agent"])(
         expect(memoryRead).toHaveBeenCalledWith(
           agent,
           expect.any(AbortSignal),
+          undefined,
           undefined,
         );
         expect(inline).toHaveBeenCalledWith(

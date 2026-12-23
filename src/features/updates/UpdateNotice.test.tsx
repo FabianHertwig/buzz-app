@@ -30,7 +30,7 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
-const READY = "Update ready. Restart Buzz to install";
+const READY = "Update to 1.2.3. Buzz will restart.";
 
 function UpdateSurfaces({ updates }: { updates: Updates }) {
   return (
@@ -50,7 +50,7 @@ async function readyUpdate() {
     install: vi.fn(() => install.promise),
     close: vi.fn(async () => {}),
   };
-  const checks = [update, null, update];
+  const checks = [update, null, null, update];
   const relaunch = vi.fn(async () => {});
   updates = createUpdates({
     desktop: true,
@@ -69,7 +69,7 @@ it("offers restart from the top bar without a toast once the download is ready",
   const { update, install, relaunch } = await readyUpdate();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(screen.getByRole("button", { name: READY })).toHaveTextContent(
-    "Update",
+    "Update to 1.2.3",
   );
 
   fireEvent.click(screen.getByRole("button", { name: READY }));

@@ -1,3 +1,8 @@
+import {
+  pickerCatalog,
+  type EmojiMedia,
+  type PickerCatalog,
+} from "./picker-catalog";
 import { forwardTerminalKey as forwardHostKey } from "../../features/shortcuts/terminal-key-event";
 import scrollbarStyles from "../../shared/design-system/styles/scrollbars.css?raw";
 import searchFieldStyles from "../../shared/design-system/styles/search-field.css?raw";
@@ -7,8 +12,7 @@ import data from "@emoji-mart/data";
 import english from "@emoji-mart/data/i18n/en.json";
 import { Data, FrequentlyUsed, Picker, SearchIndex } from "emoji-mart";
 import type { CustomEmoji } from "../../features/relay/emoji";
-import { rankShortcodes } from "./emoji-search";
-import { addEmojiUsage, customEmojiId, frequentEmoji } from "./emoji-usage";
+import { addEmojiUsage, pickerHistoryKey, frequentEmoji } from "./emoji-usage";
 import { PREVIEW_ACTION_SLOT } from "./add-emoji";
 import {
   SKIN_TONE_SLOT,
@@ -22,8 +26,19 @@ import { rootFontSize, spaciousGrid } from "./picker-layout";
 const martSearch = SearchIndex.search;
 /** Mart 5.6's private Picker component; `dispose` cancels its prop timer. */
 const martComponent = (picker: HTMLElement) =>
-  (picker as { component?: { nextStateTimer?: ReturnType<typeof setTimeout> } })
-    .component;
+  (
+    picker as {
+      component?: {
+        nextStateTimer?: ReturnType<typeof setTimeout>;
+        register?: () => void;
+        scrollTo?: (target: { row: number }) => void;
+        setState?: (
+          state: Record<string, unknown>,
+          callback?: () => void,
+        ) => void;
+      };
+    }
+  ).component;
 /** An emoji-mart upgrade that renames the timer would silently reopen the
  * closed-picker crash; say so wherever a theme write should have armed it. */
 function checkMartPropTimer(picker: HTMLElement) {
@@ -84,6 +99,33 @@ const categoryIcons = {
 // At most one picker is live: each mount disposes `active` first, so dispose()
 // may delete its scope's entries from Mart's shared Data.emojis without a peer.
 let active: (() => void) | undefined;
+
+type PickerLease = {
+  colorMode: "light" | "dark" | undefined;
+  autoFocus: boolean;
+  search: string;
+  searchSelection: { current: EmojiSearchSelection | undefined };
+  searchChange(value: string): void;
+  select(value: string, customEmoji?: string): unknown;
+  close(): void;
+  skinToneChange?: ((tone: number, open: boolean) => void) | undefined;
+  promptedEmoji: string | undefined;
+  chosenTone: number | undefined;
+  pendingSelection: string | undefined;
+  restoringQuery: boolean;
+};
+
+// One detached widget at most. The picker owns its shadow DOM and a prepared
+// catalog but not its last host, callbacks or session while detached.
+let warmCache:
+  | {
+      key: string;
+      doc: Document;
+      catalog: PickerCatalog;
+      attach(host: HTMLDivElement, lease: PickerLease): () => void;
+    }
+  | undefined;
+
 export type EmojiSearchSelection = {
   emoji: string | undefined;
   start: number | null;
@@ -127,7 +169,7 @@ export function mountEmojiMart({
   searchSelection: { current: EmojiSearchSelection | undefined };
   searchChange(value: string): void;
   entries: readonly CustomEmoji[];
-  media(url: string): string | undefined;
+  media: EmojiMedia;
   /** Return false when the host rejects the insertion; it then does not count. */
   select(value: string, customEmoji?: string): unknown;
   close(): void;
@@ -135,32 +177,44 @@ export function mountEmojiMart({
   skinToneChange?(tone: number, open: boolean): void;
 }) {
   active?.();
-  let disposed = false;
-  const values = new Map<string, { literal: string; shortcode: string }>();
-  const emojis = entries.flatMap(({ shortcode, url }) => {
-    const src = media(url);
-    if (!src) return [];
-    const id = customEmojiId(scope, shortcode);
-    const literal = `:${shortcode}:`;
-    values.set(id, { literal, shortcode });
-    // Match Mart's first-hyphen query normalization as well as individual words.
-    const terms = [shortcode, literal].flatMap((name) => [
-      name,
-      ...name.replace(/(\w)-/, "$1 ").split(/[\s|,]+/),
-      ...name.split(/[-_]+/),
-    ]);
-    return [
-      {
-        id,
-        // The preview prints the name over the shortcode; avoid `:x:` twice.
-        name: preview ? shortcode : literal,
-        keywords: [shortcode],
-        // Supplying search/shortcodes prevents Mart from exposing its scoped ID.
-        search: `,${terms.join(",")}`,
-        skins: [{ src, shortcodes: literal }],
-      },
-    ];
-  });
+  const doc = host.ownerDocument;
+  const navPos =
+    (navigation ?? spaciousGrid(perLine * emojiButtonSize, rootFontSize(doc)))
+      ? "bottom"
+      : "none";
+  const catalog = pickerCatalog(entries, media, scope, preview);
+  const skin = savedSkinTone() ?? 1;
+  const key = [
+    scope,
+    preview,
+    perLine,
+    emojiSize,
+    emojiButtonSize,
+    navPos,
+    skin,
+    pickerHistoryKey(),
+  ].join("|");
+  const lease: PickerLease = {
+    colorMode,
+    autoFocus,
+    search,
+    searchSelection,
+    searchChange,
+    select,
+    close,
+    skinToneChange,
+    promptedEmoji: undefined,
+    chosenTone: undefined,
+    pendingSelection: search ? searchSelection.current?.emoji : undefined,
+    restoringQuery: false,
+  };
+  const cached = warmCache;
+  warmCache = undefined;
+  if (cached?.key === key && cached.doc === doc && cached.catalog === catalog)
+    return cached.attach(host, lease);
+
+  let handlers: PickerLease | undefined;
+  const { emojis, values } = catalog;
   const picker = new Picker({
     data,
     custom: emojis.length
@@ -173,11 +227,7 @@ export function mountEmojiMart({
     dynamicWidth: false,
     maxFrequentRows: 2,
     // Ten category tabs overlap in narrow thread panes; search/scroll still work.
-    navPosition:
-      (navigation ??
-      spaciousGrid(perLine * emojiButtonSize, rootFontSize(host.ownerDocument)))
-        ? "bottom"
-        : "none",
+    navPosition: navPos,
     perLine,
     ...(preview
       ? {
@@ -189,31 +239,30 @@ export function mountEmojiMart({
       : { previewPosition: "none" }),
     set: "native",
     // Mart prefers its saved tone; this covers a tone it could not save.
-    skin: savedSkinTone() ?? 1,
+    skin,
     skinTonePosition: "search",
     // Widget mode follows the host, never the OS independently.
-    theme: resolvedTheme(
-      colorMode ?? host.ownerDocument.documentElement.dataset.colorMode,
-    ),
+    theme: resolvedTheme(colorMode ?? doc.documentElement.dataset.colorMode),
     onEmojiSelect: (emoji: { native?: string; id?: string }) => {
-      if (disposed) return;
-      if (!emoji.id) return;
+      if (!handlers || !emoji.id) return;
       if (emoji.native) {
         if (promptSkinTone(emoji.id)) return;
-        if (select(emoji.native) !== false) addEmojiUsage(emoji.id);
+        if (handlers.select(emoji.native) !== false) addEmojiUsage(emoji.id);
         return;
       }
       const custom = values.get(emoji.id);
       if (!custom) return;
-      if (select(custom.literal, custom.shortcode) !== false)
+      if (handlers.select(custom.literal, custom.shortcode) !== false)
         addEmojiUsage(emoji.id);
     },
   }) as unknown as HTMLElement;
   // The documented web-component attribute updates in place: do not recreate the
   // picker/dictionary (or lose search, focus and scroll) just to change appearance.
-  const documentRoot = host.ownerDocument.documentElement;
+  const documentRoot = doc.documentElement;
   const syncAppearance = () => {
-    const theme = resolvedTheme(colorMode ?? documentRoot.dataset.colorMode);
+    const theme = resolvedTheme(
+      handlers?.colorMode ?? documentRoot.dataset.colorMode,
+    );
     // Same-value sets still reach Mart's attributeChangedCallback, which arms a
     // deferred re-render. Keyboard-navigation marks must not arm one per key.
     if (picker.getAttribute("theme") !== theme) {
@@ -225,15 +274,20 @@ export function mountEmojiMart({
       documentRoot.hasAttribute("data-keyboard-navigation"),
     );
   };
-  syncAppearance();
   const themeObserver = new MutationObserver(syncAppearance);
-  themeObserver.observe(documentRoot, {
-    attributes: true,
-    attributeFilter: ["data-color-mode", "data-keyboard-navigation"],
-  });
   // Like the legacy picker, own search focus/corrections after async shadow render.
   const root = picker.shadowRoot;
-  const navigationStyle = host.ownerDocument.createElement("style");
+  // A failed thumbnail can stay mounted across opens, even if the request
+  // finishes while the picker is detached. Retry only on the next open.
+  let failedThumbnail = false;
+  root?.addEventListener(
+    "error",
+    (event) => {
+      if (event.target instanceof HTMLImageElement) failedThumbnail = true;
+    },
+    true,
+  );
+  const navigationStyle = doc.createElement("style");
   navigationStyle.textContent = `
     :host {
       --font-family: var(--font-sans);
@@ -383,6 +437,11 @@ export function mountEmojiMart({
       overflow: hidden;
       visibility: hidden;
     }
+    /* Each custom image loads into a fixed-size row. Keep a late decode from
+       laying out the rest of the picker. */
+    .category[data-id="buzz-custom"] .row {
+      contain: layout paint;
+    }
     .category .emoji-mart-emoji img {
       max-width: 2rem !important;
       max-height: 2rem !important;
@@ -526,6 +585,7 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
   `;
   root?.appendChild(navigationStyle);
   let skinToneObserver: MutationObserver | undefined;
+  let reconnectSkinTone: (() => void) | undefined;
   /** Hide Mart's skin-tone button behind our own trigger, mirroring its state. */
   const proxySkinTone = (
     source: HTMLButtonElement,
@@ -550,14 +610,20 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
       event.stopPropagation();
       source.click();
     });
-    sync();
-    skinToneObserver?.disconnect();
-    skinToneObserver = new MutationObserver(sync);
-    skinToneObserver.observe(source, {
-      attributes: true,
-      childList: true,
-      subtree: true,
-    });
+    const observe = () => {
+      if (!source.isConnected) return;
+      skinToneObserver?.disconnect();
+      menuOpen = source.hasAttribute("aria-selected");
+      skinToneObserver = new MutationObserver(sync);
+      skinToneObserver.observe(source, {
+        attributes: true,
+        childList: true,
+        subtree: true,
+      });
+      sync();
+    };
+    reconnectSkinTone = observe;
+    observe();
   };
   const placeSkinToneInNavigation = (source: HTMLButtonElement) => {
     const navigation = root?.querySelector<HTMLElement>(
@@ -566,7 +632,7 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
     const bar = navigation?.querySelector<HTMLElement>(":scope > .bar");
     if (!navigation || !bar) return;
     if (navigation.querySelector(".buzz-skin-tone-nav-button")) return;
-    const button = host.ownerDocument.createElement("button");
+    const button = doc.createElement("button");
     button.type = "button";
     button.className = "buzz-skin-tone-nav-button flex flex-center flex-middle";
     button.setAttribute(
@@ -574,7 +640,7 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
       source.getAttribute("aria-label") ?? "Choose skin tone",
     );
     button.title = source.title;
-    const tone = host.ownerDocument.createElement("span");
+    const tone = doc.createElement("span");
     button.appendChild(tone);
     button.addEventListener("mousedown", (event) => event.preventDefault());
     navigation.insertBefore(button, bar);
@@ -597,7 +663,7 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
         `slot[name="${name}"]`,
       );
       if (existing) return { element: existing, created: false };
-      const element = host.ownerDocument.createElement("slot");
+      const element = doc.createElement("slot");
       element.name = name;
       row.appendChild(element);
       return { element, created: true };
@@ -614,7 +680,7 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
     proxySkinTone(
       source,
       tone.element,
-      (selected, open) => skinToneChange?.(selected, open),
+      (selected, open) => handlers?.skinToneChange?.(selected, open),
       () =>
         finishSkinTonePrompt() ||
         root
@@ -626,11 +692,10 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
   };
   // Until a default tone is saved, the first pick of an emoji that has tones
   // opens the tone menu showing that emoji; the choice becomes the default.
-  let promptedEmoji: string | undefined;
-  let chosenTone: number | undefined;
   // Mart chooses a tone on an option click, or Enter, Space or Tab on its radio.
   const recordTone = (tone: number) => {
-    chosenTone = tone;
+    if (!handlers) return;
+    handlers.chosenTone = tone;
     rememberSkinTone(tone);
   };
   root?.addEventListener(
@@ -661,7 +726,7 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
   );
   const toneOptions = [1, 2, 3, 4, 5, 6].map((tone) => `--buzz-tone-${tone}`);
   const promptSkinTone = (id: string | undefined) => {
-    if (!preview || !skinToneUnchosen()) return false;
+    if (!handlers || !preview || !skinToneUnchosen()) return false;
     const skins = Data?.emojis[id ?? ""]?.skins;
     const source = root?.querySelector<HTMLButtonElement>(".skin-tone-button");
     const menuRoot = root?.querySelector<HTMLElement>("#root");
@@ -671,23 +736,24 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
         name,
         JSON.stringify(skins[index]?.native ?? skins[0].native),
       );
-    promptedEmoji = id;
-    chosenTone = undefined;
+    handlers.promptedEmoji = id;
+    handlers.chosenTone = undefined;
     source.click();
     return true;
   };
   /** Insert the prompted emoji in the chosen tone; dismissing inserts nothing. */
   const finishSkinTonePrompt = () => {
-    const id = promptedEmoji;
+    if (!handlers) return false;
+    const id = handlers.promptedEmoji;
     if (!id) return false;
-    promptedEmoji = undefined;
+    handlers.promptedEmoji = undefined;
     const menuRoot = root?.querySelector<HTMLElement>("#root");
     for (const name of toneOptions) menuRoot?.style.removeProperty(name);
     // The choice itself, not whether it saved, separates choosing from dismissing.
-    const tone = chosenTone;
+    const tone = handlers.chosenTone;
     const native = tone && Data?.emojis[id]?.skins[tone - 1]?.native;
-    if (!native || disposed) return false;
-    if (select(native) !== false) addEmojiUsage(id);
+    if (!native) return false;
+    if (handlers.select(native) !== false) addEmojiUsage(id);
     return true;
   };
   // Mart clears the preview whenever the pointer leaves an emoji, so crossing
@@ -748,12 +814,11 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
     else placeSkinToneInNavigation(source);
   };
   const installSearchIcon = (
-    selector: string,
+    icon: SVGSVGElement | null | undefined,
     name: "x" | "magnifying-glass",
   ) => {
-    const icon = root?.querySelector<SVGSVGElement>(selector);
     if (!icon || icon.dataset.buzzSearchIcon) return;
-    const template = document.createElement("template");
+    const template = doc.createElement("template");
     template.innerHTML = pickerIcons[name];
     const replacement = template.content.firstElementChild;
     if (!replacement) return;
@@ -766,75 +831,76 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
     icon.dataset.buzzSearchIcon = name;
     icon.setAttribute("aria-hidden", "true");
   };
-  // A geometry remount must keep the chosen result, not just its query. Restore
-  // through Mart's keyboard navigation, which also updates its internal grid.
-  let pendingSelection = search ? searchSelection.current?.emoji : undefined;
-  let restoringQuery = false;
-  const visited = new Set<string>();
-  const resultButtons = () => [
-    ...(root?.querySelectorAll<HTMLButtonElement>(
-      ".category:not([data-id]) button[aria-posinset]",
-    ) ?? []),
-  ];
   const selectedResult = () =>
-    resultButtons().find(
-      (button) => button.getAttribute("aria-selected") === "true",
-    );
-  const restoreSelection = (input: HTMLInputElement) => {
-    if (!pendingSelection) return;
-    const results = resultButtons();
+    root?.querySelector<HTMLButtonElement>(
+      '.category:not([data-id]) button[aria-selected="true"]',
+    ) ?? undefined;
+  // Set the restored grid position in one render. Walking there by dispatching
+  // ArrowRight could repaint the widget 89 times on a resize or reopen.
+  const selectionObserver = new MutationObserver(() => {
+    const owner = handlers;
+    if (!root?.querySelector(".category:not([data-id])")) return;
+    selectionObserver.disconnect();
+    if (!owner?.pendingSelection) return;
+    const target = owner.pendingSelection;
+    owner.pendingSelection = undefined;
     const selected = selectedResult();
-    if (!selected) return; // Wait for the async search result render.
-    if (
-      resultKey(selected) === pendingSelection ||
-      !results.some((button) => resultKey(button) === pendingSelection) ||
-      visited.has(resultKey(selected))
-    ) {
-      pendingSelection = undefined;
-      return;
-    }
-    visited.add(resultKey(selected));
-    input.dispatchEvent(
-      new KeyboardEvent("keydown", {
-        key: "ArrowRight",
-        bubbles: true,
-        cancelable: true,
-      }),
+    if (!selected || resultKey(selected) === target) return;
+    const results = root.querySelectorAll<HTMLButtonElement>(
+      ".category:not([data-id]) button[aria-posinset]",
     );
-    // The existing observer resumes after the selected-state DOM commit.
-  };
-  const focusSearch = () => {
-    const input = root?.querySelector<HTMLInputElement>('input[type="search"]');
-    if (!root || !input || disposed) return;
+    const index = [...results].findIndex(
+      (button) => resultKey(button) === target,
+    );
+    if (index < 0) return;
+    const row = Math.floor(index / perLine);
+    const component = martComponent(picker);
+    component?.setState?.(
+      { pos: [row, index % perLine], keyboard: true },
+      () => {
+        if (handlers === owner) component.scrollTo?.({ row });
+      },
+    );
+  });
+  const searchInput = () =>
+    root?.querySelector<HTMLInputElement>('input[type="search"]');
+  let scroll: HTMLElement | null | undefined;
+  const syncControls = () => {
+    if (!handlers) return;
     placeSkinTone();
-    root.querySelector(".scroll")?.classList.add("buzz-thin-scrollbar");
+    const field = searchInput()?.parentElement;
+    field?.querySelector(".delete")?.setAttribute("data-search-clear", "");
+    installSearchIcon(field?.querySelector(".loupe svg"), "magnifying-glass");
+    installSearchIcon(field?.querySelector(".delete svg"), "x");
+  };
+  const controlsObserver = new MutationObserver(syncControls);
+  // Only the first connection creates the shadow controls. After that,
+  // observe the search field and preview, not hundreds of virtualized cells.
+  const initialRender = new MutationObserver(() => {
+    const input = searchInput();
+    if (!root || !input || !handlers) return;
+    initialRender.disconnect();
+    scroll = root.querySelector<HTMLElement>(".scroll");
+    scroll?.classList.add("buzz-thin-scrollbar");
     input.parentElement?.classList.add("search-field");
-    root
-      .querySelector(".search .delete")
-      ?.setAttribute("data-search-clear", "");
-    installSearchIcon(".search .loupe svg", "magnifying-glass");
-    installSearchIcon(".search .delete svg", "x");
-    if (input.dataset.buzzSearchReady) {
-      restoreSelection(input);
-      return;
-    }
     input.dataset.buzzSearchReady = "true";
     input.addEventListener("input", () => {
-      if (!restoringQuery) {
-        pendingSelection = undefined;
-        searchSelection.current = undefined;
+      if (!handlers) return;
+      if (!handlers.restoringQuery) {
+        handlers.pendingSelection = undefined;
+        handlers.searchSelection.current = undefined;
       }
-      searchChange(input.value);
+      handlers.searchChange(input.value);
     });
     // Mart swallows every search key. Reuse the host's original-event handoff
     // (named for xterm) for keys the widget does not own; keep its navigation local.
     input.addEventListener(
       "keydown",
       (event) => {
+        if (!handlers) return;
         if (event.isTrusted && event.key.startsWith("Arrow"))
-          pendingSelection = undefined;
+          handlers.pendingSelection = undefined;
         if (
-          disposed ||
           [
             "ArrowLeft",
             "ArrowRight",
@@ -845,7 +911,7 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
           ].includes(event.key)
         )
           return;
-        const hostWindow = host.ownerDocument.defaultView;
+        const hostWindow = doc.defaultView;
         if (hostWindow && !forwardHostKey(hostWindow, event))
           event.stopImmediatePropagation();
       },
@@ -856,10 +922,22 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
     input.setAttribute("aria-label", "Search emoji");
     input.setAttribute("autocorrect", "off");
     input.setAttribute("autocapitalize", "off");
-    if (search) {
-      restoringQuery = true;
-      input.value = search;
-      const range = searchSelection.current;
+    restoreQuery(input, handlers);
+  });
+  function restoreQuery(input: HTMLInputElement, handlers: PickerLease) {
+    syncControls();
+    for (const control of [
+      input.parentElement,
+      root?.querySelector("#preview"),
+    ])
+      if (control)
+        controlsObserver.observe(control, { childList: true, subtree: true });
+    if (handlers.search) {
+      if (scroll && handlers.pendingSelection)
+        selectionObserver.observe(scroll, { childList: true, subtree: true });
+      handlers.restoringQuery = true;
+      input.value = handlers.search;
+      const range = handlers.searchSelection.current;
       if (range?.start != null && range.end != null)
         input.setSelectionRange(
           range.start,
@@ -867,94 +945,124 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
           range.direction ?? undefined,
         );
       input.dispatchEvent(new Event("input", { bubbles: true }));
-      restoringQuery = false;
+      handlers.restoringQuery = false;
     }
-    if (autoFocus) input.focus();
-  };
-  const observer = new MutationObserver(focusSearch);
-  if (root)
-    observer.observe(root, {
-      childList: true,
-      subtree: true,
+    if (handlers.autoFocus) input.focus();
+  }
+
+  function attach(container: HTMLDivElement, owner: PickerLease) {
+    handlers = owner;
+    previewHeld = false;
+    syncAppearance();
+    themeObserver.observe(documentRoot, {
       attributes: true,
-      attributeFilter: ["aria-selected"],
+      attributeFilter: ["data-color-mode", "data-keyboard-navigation"],
     });
-  host.appendChild(picker);
-  focusSearch();
-  function dispose() {
-    if (disposed) return;
-    const input = root?.querySelector<HTMLInputElement>('input[type="search"]');
-    if (input) searchChange(input.value);
-    if (input)
-      searchSelection.current = {
-        emoji: pendingSelection ?? (resultKey(selectedResult()) || undefined),
-        start: input.selectionStart,
-        end: input.selectionEnd,
-        direction: input.selectionDirection,
-      };
-    disposed = true;
-    observer.disconnect();
-    skinToneObserver?.disconnect();
-    themeObserver.disconnect();
-    // Keep focus inside the popup while its shadow search is replaced. Otherwise
-    // Base UI's removal recovery can reclaim it after the new picker mounts.
-    if (root?.activeElement) host.focus({ preventScroll: true });
-    picker.remove(); // unregisters Mart's document listeners and observers
-    // Mart applies attribute changes, such as a color-mode `theme` change, on
-    // a timer. If that timer fired now, the detached picker would re-render a
-    // Frequent row that names custom emoji deleted below, and the render would
-    // throw. The timer is private: emoji-mart.test.ts fails if it is renamed.
-    clearTimeout(martComponent(picker)?.nextStateTimer);
-    for (const id of values.keys()) delete Data?.emojis[id];
-    if (Data) {
-      Data.categories = Data.categories.filter(
-        (c: { id: string }) => c.id !== "buzz-custom",
-      );
-      Data.originalCategories = Data.originalCategories.filter(
-        (c: { id: string }) => c.id !== "buzz-custom",
+    SearchIndex.search = catalog.search;
+    SearchIndex.reset();
+    const component = martComponent(picker);
+    if (root && !component) initialRender.observe(root, { childList: true });
+    // Mart 5.6 runs init() again on connection, then skips rendering when
+    // its disconnected flag is set. Keep that flag: a second render would
+    // reprocess the catalog and schedule another grid reset on a timer.
+    container.appendChild(picker);
+    const input = searchInput();
+    if (component && input) {
+      const menuRoot = root?.querySelector<HTMLElement>("#root");
+      for (const name of toneOptions) menuRoot?.style.removeProperty(name);
+      input.value = "";
+      component.setState?.(
+        {
+          theme: resolvedTheme(
+            owner.colorMode ?? documentRoot.dataset.colorMode,
+          ),
+          skin,
+          pos: [-1, -1],
+          keyboard: false,
+          visibleRows: { 0: true },
+          searchResults: null,
+          showSkins: null,
+          tempSkin: null,
+        },
+        () => {
+          if (handlers !== owner) return;
+          component.register?.();
+          if (scroll) scroll.scrollTop = 0;
+          reconnectSkinTone?.();
+          // Only now: the reset above drops old results and scrolled rows.
+          if (failedThumbnail) {
+            failedThumbnail = false;
+            for (const image of root?.querySelectorAll("img") ?? []) {
+              const src = image.getAttribute("src");
+              if (src && image.complete && !image.naturalWidth) {
+                // WebKit ignores a direct reassignment of the same URL.
+                image.removeAttribute("src");
+                image.src = src;
+              }
+            }
+          }
+          restoreQuery(input, owner);
+        },
       );
     }
-    SearchIndex.search = martSearch;
-    SearchIndex.reset();
-    if (active === dismiss) active = undefined;
+
+    const detach = () => {
+      if (handlers !== owner) return;
+      const input = searchInput();
+      if (input) {
+        owner.searchChange(input.value);
+        owner.searchSelection.current = {
+          emoji:
+            owner.pendingSelection ??
+            (resultKey(selectedResult()) || undefined),
+          start: input.selectionStart,
+          end: input.selectionEnd,
+          direction: input.selectionDirection,
+        };
+      }
+      handlers = undefined;
+      active = undefined;
+      initialRender.disconnect();
+      controlsObserver.disconnect();
+      selectionObserver.disconnect();
+      skinToneObserver?.disconnect();
+      skinToneObserver = undefined;
+      themeObserver.disconnect();
+      if (root?.activeElement) container.focus({ preventScroll: true });
+      picker.remove();
+      clearTimeout(martComponent(picker)?.nextStateTimer);
+      // Even a cached DOM node never owns the shared dictionary while
+      // closed. Mart's connectedCallback installs its custom data again.
+      for (const id of values.keys()) delete Data?.emojis[id];
+      if (Data && values.size) {
+        const native = (category: { id: string }) =>
+          category.id !== "buzz-custom";
+        Data.categories = Data.categories.filter(native);
+        Data.originalCategories = Data.originalCategories.filter(native);
+        const frequent = Data.categories.find(
+          (category: { id: string }) => category.id === "frequent",
+        );
+        if (frequent)
+          frequent.emojis = frequent.emojis.filter(
+            (id: string) => !values.has(id),
+          );
+      }
+      SearchIndex.search = martSearch;
+      SearchIndex.reset();
+      const component = martComponent(picker);
+      if (
+        catalog.reusable &&
+        input?.dataset.buzzSearchReady &&
+        component?.register &&
+        component.setState
+      )
+        warmCache = { key, doc, catalog, attach };
+    };
+    active = () => {
+      detach();
+      owner.close();
+    };
+    return detach;
   }
-  function dismiss() {
-    dispose();
-    close();
-  }
-  active = dismiss;
-  // Keep Mart's word-prefix results first, then fill its result limit with the
-  // composer's fuzzy shortcode matches (`pointup`, `bufo_pray`, `bfpray`).
-  SearchIndex.search = async (value, options) => {
-    const results: { id: string }[] | null | undefined = await martSearch(
-      value,
-      options,
-    );
-    const limit = options?.maxResults || 90; // Mart's own default limit
-    if (!results || results.length >= limit) return results;
-    const found = new Set(results.map(({ id }) => id));
-    const emojis: Record<string, { id: string; search?: string }> = Data.emojis;
-    const candidates = [
-      ...Object.values(emojis).map((emoji) => ({
-        emoji,
-        shortcode: values.get(emoji.id)?.shortcode ?? emoji.id,
-      })),
-      // Mart does not index alias shortcodes such as `open_book`.
-      ...Object.entries<string>(Data.aliases).flatMap(([shortcode, id]) => {
-        const emoji = emojis[id];
-        return emoji ? [{ emoji, shortcode }] : [];
-      }),
-      // Mart leaves unsupported emoji in its dictionary without search terms.
-    ].filter(({ emoji }) => emoji.search && !found.has(emoji.id));
-    const fuzzy = rankShortcodes(
-      String(value).replaceAll(":", ""),
-      candidates,
-      ({ shortcode }) => shortcode,
-    );
-    const extra = new Set(fuzzy.map(({ item }) => item.emoji));
-    return [...results, ...extra].slice(0, limit);
-  };
-  // Search also caches results after deletion/replacement; recreate rather than update.
-  SearchIndex.reset();
-  return dispose;
+  return attach(host, lease);
 }

@@ -19,8 +19,6 @@ import {
   contributionKey,
 } from "../../features/conversation/ContributionBoundary";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
-import { Tabs } from "../../shared/design-system/ui/Tabs";
-import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import { PageIcon } from "./PageIcon";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { BestieUnreadBadge, usePagePresentation } from "./BestieNavigation";
@@ -34,18 +32,12 @@ import { EmptyBestieAvatar } from "../../bundled/bestie/EmptyBestieAvatar";
 export function PageNavigation({
   pages,
   selected,
-  currentPage = selected,
   onSelect,
-  placement = "sidebar",
   previews = false,
 }: {
   pages: readonly RegisteredPage[];
   selected: string;
-  /** The open destination when `selected` is the app that lists it. */
-  currentPage?: string;
   onSelect(key: string, options?: Pick<NavigationOpenOptions, "focus">): void;
-  /** The app dock is a vertical icon tablist; the sidebar lists rows. */
-  placement?: "sidebar" | "dock";
   /** Show inactive page previews in this navigation surface on hover-capable devices. */
   previews?: boolean;
 }) {
@@ -53,71 +45,6 @@ export function PageNavigation({
   const hover = useHoverPointer();
   const previewed = (page: RegisteredPage) =>
     previews && hover && page.key !== selected;
-  if (placement === "dock") {
-    return (
-      <Tabs
-        label="Apps"
-        variant="dock"
-        orientation="vertical"
-        value={pages.some((page) => page.key === selected) ? selected : null}
-        onValueChange={(key) => onSelect(key, { focus: "preserve" })}
-        // The selected app returns from a page opened in its navigation.
-        onReselect={(key) => {
-          if (key !== currentPage) onSelect(key, { focus: "preserve" });
-        }}
-        items={pages.map((page) => {
-          const Badge = page.badge;
-          const Preview = page.preview;
-          const { icon, image, avatar, label, placeholder } =
-            presentation(page);
-          return {
-            value: page.key,
-            label,
-            icon: placeholder ? (
-              <EmptyBestieAvatar key={page.key} compact />
-            ) : avatar ? (
-              <Avatar
-                src={avatar.src}
-                alt=""
-                fallback={label}
-                shape={avatar.shape}
-                size="small"
-              />
-            ) : (
-              <PageIcon icon={icon} image={image} size={20} strokeWidth={2.5} />
-            ),
-            panelId: `shell-page-${page.key}`,
-            renderTab: Preview
-              ? (tab: ReactElement<ComponentProps<"button">>) => (
-                  <PagePreview
-                    page={page}
-                    preview={Preview}
-                    label={label}
-                    enabled={previewed(page)}
-                    dockHint
-                  >
-                    {tab}
-                  </PagePreview>
-                )
-              : undefined,
-            trailing: (
-              <>
-                {Badge && (
-                  <ContributionBoundary
-                    key={contributionKey(page)}
-                    fallback={null}
-                  >
-                    <Badge />
-                  </ContributionBoundary>
-                )}
-                <BestieUnreadBadge pageKey={page.key} />
-              </>
-            ),
-          };
-        })}
-      />
-    );
-  }
   return pages.map((page) => {
     const { label, icon, image, avatar, placeholder } = presentation(page);
     const Badge = page.badge;
@@ -160,9 +87,13 @@ export function PageNavigation({
         onClick={select}
         selected={selected === page.key}
         label={label}
-        title={page.preview && previewed(page) ? undefined : label}
         variant="row"
-        trailing={badge}
+        trailing={
+          <>
+            {badge}
+            <BestieUnreadBadge pageKey={page.key} />
+          </>
+        }
         icon={<span className="shell-page-icon">{pageIcon}</span>}
       />
     );
@@ -205,27 +136,28 @@ function PagePreview({
   preview: Preview,
   label,
   enabled,
-  dockHint = false,
   children,
 }: {
   page: RegisteredPage;
   preview: ComponentType<PagePreviewProps>;
   label: string;
   enabled: boolean;
-  /** Dock tabs show their label as an instant hint beside the dock. */
-  dockHint?: boolean;
   children: ReactElement<ComponentProps<"button">>;
 }) {
   const [open, setOpen] = useState(false);
   // Previews stay below the window header, in the workspace that holds the row.
   const [boundary, setBoundary] = useState<Element | null>(null);
-  useEffect(() => {
-    if (!enabled) setOpen(false);
-  }, [enabled]);
   const actions =
     useRef<
       NonNullable<ComponentProps<typeof PopoverRoot>["actionsRef"]>["current"]
     >(null);
+  useEffect(() => {
+    if (enabled) return;
+    if (open && actions.current) {
+      handoff.current = true;
+      actions.current.close();
+    } else setOpen(false);
+  }, [enabled, open]);
   // Content that opens something hands focus to it; Base UI would otherwise
   // return focus to this row after closing.
   const handoff = useRef(false);
@@ -235,14 +167,13 @@ function PagePreview({
     if (actions.current) actions.current.close();
     else setOpen(false);
   };
-  // Keep both trigger wrappers mounted while selection switches between a
-  // rich preview and the dock's instant label, preserving the focused tab.
   const trigger = (
     <PopoverTrigger
       openOnHover={enabled ? "preview" : false}
       data-popup-preview={enabled ? "" : undefined}
       render={cloneElement(children, {
-        title: enabled || dockHint ? undefined : label,
+        // The row's own name is visible, so no system hint repeats it.
+        title: undefined,
         "aria-haspopup": enabled ? "dialog" : undefined,
         "aria-expanded": enabled ? open : undefined,
       })}
@@ -254,29 +185,30 @@ function PagePreview({
       open={enabled && open}
       actionsRef={actions}
       onOpenChange={(next, details) => {
-        // Hover only: pressing the row selects the page instead.
+        // Hover only: pressing the row selects the page instead, and Base UI's
+        // useClick would otherwise mark openEvent as "click" on a closed
+        // controlled popover and block subsequent hover previews. Closing
+        // through actionsRef also clears any pending hover-rest timer and
+        // blocks mousemove reopening until the pointer leaves and re-enters.
+        if (next && (!enabled || details.reason === "trigger-press")) {
+          details.cancel();
+          if (details.reason === "trigger-press") {
+            handoff.current = true;
+            actions.current?.close();
+          }
+          return;
+        }
         if (next) {
           handoff.current = false;
           setBoundary(details.trigger?.closest(".shell-workspace") ?? null);
+        } else if (details.reason === "trigger-press") {
+          handoff.current = true;
         }
-        setOpen(enabled && next && details.reason !== "trigger-press");
+        setOpen(next);
       }}
     >
       {/* Marked transient, so a conversation's default focus is not held back. */}
-      {dockHint ? (
-        <Tooltip
-          content={label}
-          hint="dock"
-          side="right"
-          // Keyboard focus opens only the label; the preview replaces it once
-          // a resting pointer opens it.
-          {...(enabled && open ? { open: false } : {})}
-        >
-          {trigger}
-        </Tooltip>
-      ) : (
-        trigger
-      )}
+      {trigger}
       <PopoverPopup
         size="wide"
         padding="list"

@@ -9,7 +9,8 @@ import type { PluginManager } from "../plugins/manager";
 import type { PluginRequest } from "../plugins/requests";
 import type { Catalog } from "../plugins/types";
 import { ManagedPluginReview } from "./ManagedPlugins";
-import { PluginAccessReview } from "./PluginAccessReview";
+import { PluginAccessReview, useAgentEnvReview } from "./PluginAccessReview";
+import { useProtectionNotice } from "./plugin-protection";
 import styles from "./Settings.module.css";
 
 type Authorize = NonNullable<
@@ -67,9 +68,13 @@ export function AgentPluginRequests({
       request={reviewing}
       authorizeGit={authorizeGit}
       holdReview={holdReview}
-      returnFocus={() =>
-        requests.pending().includes(reviewing) ? trigger.current : survivor()
-      }
+      returnFocus={() => {
+        if (requests.pending().includes(reviewing)) return trigger.current;
+        // Base UI would move focus on to the region's first button, so focus
+        // what survives here, unless focus has already gone somewhere else.
+        if (document.activeElement === document.body) survivor()?.focus();
+        return false;
+      }}
       onClose={() => setReviewing(undefined)}
     />
   );
@@ -149,7 +154,7 @@ export function RequestReview({
   authorizeGit?: Authorize | undefined;
   /** Refuses plugin install requests while a review is open. */
   holdReview?: (() => () => void) | undefined;
-  returnFocus: () => HTMLElement | null;
+  returnFocus: () => HTMLElement | false | null;
   onClose: () => void;
 }) {
   return !request.source ? (
@@ -170,6 +175,7 @@ export function RequestReview({
       entry={{
         id: request.pluginId,
         ...request.source,
+        ...("pin" in request.source && { follow: !request.source.pin }),
         state: request.action === "install" ? "missing" : "outdated",
       }}
       authorizeGit={authorizeGit}
@@ -200,7 +206,7 @@ function ChangeReview({
   catalog: Catalog;
   request: PluginRequest;
   holdReview?: (() => () => void) | undefined;
-  returnFocus: () => HTMLElement | null;
+  returnFocus: () => HTMLElement | false | null;
   onClose: () => void;
 }) {
   useEffect(() => holdReview?.(), [holdReview]);
@@ -212,6 +218,15 @@ function ChangeReview({
   );
   const name = plugin?.manifest.name ?? request.pluginName;
   const { action } = request;
+  const protection = useProtectionNotice(
+    plugins,
+    request.pluginId,
+    action === "remove" && !!plugin,
+  );
+  const { deviceEnv, onRetryDeviceEnv, awaitingDeviceEnv } = useAgentEnvReview(
+    action === "enable",
+    [[plugin?.manifest, undefined]],
+  );
   async function confirm() {
     if (working || (action !== "enable" && action !== "remove")) return;
     setWorking(true);
@@ -245,7 +260,7 @@ function ChangeReview({
     return (
       <AlertDialog
         title={`Delete ${name}?`}
-        description={`Requested by ${request.requester.name}. Removes this plugin and its rollback history from Buzz. You can install it again later.`}
+        description={`Requested by ${request.requester.name}. Removes this plugin and its rollback history from Buzz. You can install it again later.${protection ?? ""}`}
         pending={working}
         initialFocus={cancel}
         finalFocus={returnFocus}
@@ -257,7 +272,7 @@ function ChangeReview({
             </Button>
             <Button
               variant="destructive"
-              disabled={working || !plugin}
+              disabled={working || !plugin || protection === undefined}
               onClick={() => void confirm()}
             >
               Delete plugin
@@ -287,7 +302,7 @@ function ChangeReview({
           </Button>
           <Button
             variant="prominent"
-            disabled={working || !plugin}
+            disabled={working || !plugin || awaitingDeviceEnv}
             loading={working}
             onClick={() => void confirm()}
           >
@@ -297,7 +312,13 @@ function ChangeReview({
       }
     >
       {body}
-      {plugin && <PluginAccessReview manifest={plugin.manifest} />}
+      {plugin && (
+        <PluginAccessReview
+          manifest={plugin.manifest}
+          deviceEnv={deviceEnv}
+          onRetryDeviceEnv={onRetryDeviceEnv}
+        />
+      )}
     </Dialog>
   );
 }

@@ -78,6 +78,25 @@ export function emojiUsage(scope: string): (id: string) => number {
   };
 }
 
+/** The detached picker's Frequent grid is valid only for the history it saw.
+ * Changes can come from colon suggestions and other windows, not just a pick. */
+export function pickerHistoryKey() {
+  try {
+    const counts =
+      localStorage.getItem(STORE) ??
+      `legacy:${localStorage.getItem(MART_STORE)}`;
+    return `${counts}\0${localStorage.getItem(LAST)}`;
+  } catch {
+    return "";
+  }
+}
+
+/** How many times each picker emoji was chosen, by its picker ID. */
+export function pickerEmojiUsage(): (key: string) => number {
+  const counts = readCounts();
+  return (key) => uses(counts, key);
+}
+
 /** Count one inserted emoji by its picker ID. */
 export function addEmojiUsage(key: string) {
   try {

@@ -1,11 +1,12 @@
 import { npubEncode } from "nostr-tools/nip19";
-import { useId, useRef, useState } from "react";
+import { type ComponentProps, useId, useRef, useState } from "react";
 import { CheckIcon, CopyIcon } from "../design-system/icons";
 import { IconButton } from "../design-system/ui/IconButton";
 import { useToastNotification } from "../design-system/ui/Toast";
 import { Avatar } from "../design-system/ui/Avatar";
 import { ChoiceRow } from "../design-system/ui/ChoiceRow";
 import { PreviewCard } from "../design-system/ui/PreviewCard";
+import { bool, pluginProps, pubkey, str } from "../design-system/plugin-props";
 import { formatPublicKey } from "./public-key";
 import { writeClipboardText } from "../clipboard";
 import { useCopyFeedback } from "../CopyFeedback";
@@ -135,3 +136,12 @@ export function IdentityRow({
     </>
   );
 }
+
+/** Without a valid `pubkey` there is no identity to show; the control renders nothing. */
+export const plugin = pluginProps<ComponentProps<typeof IdentityRow>>()({
+  pubkey: pubkey.or(""),
+  name: str.or(""),
+  picture: str,
+  isAgent: bool.or(false),
+  detail: str,
+});

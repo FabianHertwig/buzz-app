@@ -4,14 +4,15 @@ import { useSidebarView } from "../../src/bundled/channels/useSidebarView";
 import { ChannelSidebarRow } from "../../src/bundled/channels/ChannelSidebarRow";
 import { SidebarSection } from "../../src/bundled/channels/SidebarSection";
 import { SidebarUnread } from "../../src/bundled/channels/SidebarUnread";
-import { SidebarContributionSection } from "../../src/features/channel-navigation/SidebarContributionSection";
+import { SidebarCard } from "../../src/features/channel-navigation/SidebarCard";
+import { sidebarRowsCard } from "../../src/features/channel-navigation/SidebarRowsCard";
 import { SidebarList } from "../../src/features/channel-navigation/SidebarList";
 import { ChannelSidebarDnd } from "../../src/features/channel-navigation/ChannelSidebarDnd";
 import { ChannelSidebarRows } from "../../src/features/channel-navigation/ChannelSidebarRows";
 import type { Navigation } from "../../src/features/navigation/controller";
 import type { OpenTarget } from "../../src/features/navigation/targets";
 import type {
-  RegisteredSidebarSection,
+  RegisteredSidebarCard,
   SidebarSectionRow,
   SidebarSections,
 } from "../../src/features/channel-navigation/sidebar-sections-service";
@@ -39,19 +40,21 @@ const contributionTarget: OpenTarget = {
 };
 let contributionRows: readonly SidebarSectionRow[] = [];
 const contributionListeners = new Set<() => void>();
-const contribution: RegisteredSidebarSection = {
-  version: 1,
-  id: "late",
-  title: "Late rows",
-  icon: "★",
-  rows: {
-    snapshot: () => contributionRows,
-    subscribe(listener) {
-      contributionListeners.add(listener);
-      return () => contributionListeners.delete(listener);
+const contribution: RegisteredSidebarCard = {
+  ...sidebarRowsCard({
+    version: 1,
+    id: "late",
+    title: "Late rows",
+    icon: "★",
+    rows: {
+      snapshot: () => contributionRows,
+      subscribe(listener) {
+        contributionListeners.add(listener);
+        return () => contributionListeners.delete(listener);
+      },
     },
-  },
-  select: () => contributionTarget,
+    select: () => contributionTarget,
+  }),
   key: "fixture.sidebar/late",
   pluginId: "fixture.sidebar",
   revision: "one",
@@ -107,7 +110,7 @@ function Sidebar({ at, rows, anchored, animated }: Omit<State, "mounted">) {
         onReorder={() => {}}
         overlay={() => null}
       >
-        <SidebarContributionSection
+        <SidebarCard
           entry={contribution}
           registry={registry}
           navigator={navigator}

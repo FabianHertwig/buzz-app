@@ -7,9 +7,6 @@ test("searching this device shows its rows on the key and the relay's below them
   page,
   app,
 }) => {
-  await page.addInitScript(() =>
-    localStorage.setItem("buzz-search-device.v1", "on"),
-  );
   await page.goto(app.origin);
   await expect(page.locator("[data-message-id]").first()).toBeVisible();
   app.append("primary", "alpha", "deploy rollback quartz");

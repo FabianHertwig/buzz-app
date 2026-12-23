@@ -4,9 +4,17 @@ import {
   useReducedMotion,
   type HTMLMotionProps,
 } from "motion/react";
-import type { ReactNode } from "react";
+import {
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type ComponentProps,
+} from "react";
+import { flushSync } from "react-dom";
 import { Avatar } from "./Avatar";
 import styles from "./AvatarStack.module.css";
+import { oneOf, pluginProps, records, str, validator } from "../plugin-props";
 
 type StackAvatar = {
   id: string;
@@ -24,10 +32,18 @@ export function AvatarStack({
   max = 3,
   animateEntrance = false,
   animateChanges = false,
+  fit = false,
 }: {
   items: readonly StackAvatar[];
   /** badge: small enough to sit on another avatar's corner. */
-  size?: "compact" | "small" | "mini" | "badge" | "hero" | "hero-large";
+  size?:
+    | "compact"
+    | "small"
+    | "mini"
+    | "badge"
+    | "hero"
+    | "hero-large"
+    | "cluster";
   /** How many avatars show before the overflow count. */
   max?: number;
   /** Playful hero entry, matching the huddle avatar spring. */
@@ -36,6 +52,8 @@ export function AvatarStack({
    * leaving ones slide back behind it. The stack stays mounted while empty,
    * so the last ones can leave too. */
   animateChanges?: boolean;
+  /** Allow the stack to shrink while keeping only whole avatars visible. */
+  fit?: boolean;
 }) {
   const reduced = useReducedMotion();
   const Item = animateEntrance
@@ -43,14 +61,60 @@ export function AvatarStack({
     : animateChanges
       ? motion.span
       : "span";
-  if (!items.length && !animateChanges) return null;
   const shown = Math.min(items.length, max);
+  const stack = useRef<HTMLSpanElement | null>(null);
+  const [hidden, setHidden] = useState(0);
+  const [countFits, setCountFits] = useState(true);
+  const extra = items.length - shown;
+  const overflow = extra > 0 ? extra + (fit ? hidden : 0) : 0;
+  useLayoutEffect(() => {
+    const element = stack.current;
+    if (!fit) {
+      // Fitting resumes with nothing hidden, so its flushed first measure
+      // only hides avatars and never shrinks the observed stack.
+      setHidden(0);
+      return;
+    }
+    if (!element || !shown) return;
+    const badge = extra > 0 ? element.children[shown] : undefined;
+    const measure = () => {
+      // Hidden items keep their dimensions so widening can reveal them again.
+      const avatars = Array.from(element.children).slice(0, shown);
+      const { left, right } = element.getBoundingClientRect();
+      const fits = (item: Element) => {
+        const bounds = item.getBoundingClientRect();
+        return bounds.left >= left - 0.5 && bounds.right <= right + 0.5;
+      };
+      setHidden(avatars.filter((avatar) => !fits(avatar)).length);
+      setCountFits(!badge || fits(badge));
+    };
+    if (typeof ResizeObserver === "undefined") {
+      measure();
+      return;
+    }
+    // Its first callback comes after layout and before paint, but React
+    // renders state set there after paint. Flush that first measure so the
+    // stack paints measured; flushing later ones would loop the observer.
+    let first = true;
+    const observer = new ResizeObserver(() => {
+      if (first) flushSync(measure);
+      else measure();
+      first = false;
+    });
+    observer.observe(element);
+    if (badge) observer.observe(badge);
+    return () => observer.disconnect();
+  }, [fit, shown, extra]);
+  if (!items.length && !animateChanges) return null;
   const avatars = items.slice(0, max).map((item, index) => (
     <Item
       key={item.id}
       className={styles.item}
       // Each overlaps the one before it.
-      style={{ zIndex: index + 1 }}
+      style={{
+        zIndex: index + 1,
+        visibility: fit && index < hidden ? "hidden" : undefined,
+      }}
       {...(animateChanges && change(index, shown, reduced))}
       data-avatar-shape={item.shape}
       title={item.name}
@@ -75,10 +139,12 @@ export function AvatarStack({
   const Root = animateChanges ? motion.span : "span";
   return (
     <Root
+      ref={fit ? stack : undefined}
       className={`${styles.root} text-caption`}
       aria-hidden="true"
       data-avatar-stack=""
       data-size={size}
+      data-fit={fit || undefined}
       // Faces slide within the stack, never with a row that moves.
       {...(animateChanges && { layoutRoot: true })}
     >
@@ -103,7 +169,12 @@ export function AvatarStack({
             </span>
           </span>
         ) : (
-          <span className={styles.count}>+{items.length - max}</span>
+          <span
+            className={styles.count}
+            style={{ visibility: fit && !countFits ? "hidden" : undefined }}
+          >
+            +{overflow}
+          </span>
         ))}
     </Root>
   );
@@ -152,3 +223,27 @@ function EntranceItem(props: HTMLMotionProps<"span">) {
     />
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof AvatarStack>>()({
+  items: validator((items) =>
+    records(items).flatMap((item) => {
+      const id = str(item.id);
+      const name = str(item.name);
+      if (id === undefined || name === undefined) return [];
+      return [
+        {
+          id,
+          name,
+          src: str(item.src),
+          shape: oneOf("circle", "squircle")(item.shape) ?? "circle",
+        },
+      ];
+    }),
+  ),
+  size: oneOf("compact", "small", "mini", "hero", "hero-large").or("compact"),
+  max: validator((max) =>
+    typeof max === "number" && Number.isInteger(max) && max > 0
+      ? max
+      : undefined,
+  ).or(3),
+});

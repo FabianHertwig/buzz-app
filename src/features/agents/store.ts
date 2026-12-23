@@ -1,4 +1,5 @@
 import { sourceCompleted, sourceSignature } from "./attention";
+import { sameSchedule } from "./calendar";
 // Device-local settings for agents: the attention objects of each agent's
 // membership in a community, in the `agent-attention/v1` shape, with its
 // timers' run state, and one JSON blob the agent's plugin type owns. Which
@@ -7,6 +8,7 @@ import { sourceCompleted, sourceSignature } from "./attention";
 // relay-backed store can replace this later without changing the record shape.
 import {
   OBJECT_LIMIT,
+  nextOccurrence,
   timerState,
   validateObject,
   type AttentionObject,
@@ -22,19 +24,76 @@ import { loadedRoute, savedRoute } from "./synced-route";
  * copy at once and returns a promise that settles once the write is saved.
  * It rejects when the write was not saved, and the copy then holds the saved
  * value again. A caller that must know a value is saved awaits the write. */
+export type AgentStateEntry = Readonly<{
+  value: string;
+  version: string | null;
+}>;
+/** Display reads can reuse a snapshot while native storage is unchanged. */
+export type AgentScanOptions = Readonly<{ cache?: boolean }>;
 export type AgentStore = Readonly<{
+  /** Stores timer progress durably across desktop restarts. */
+  durableTimerHandoff?: true;
   keys(): readonly string[];
   get(key: string): string | null;
   /** Reads saved state after this program's pending writes to the key. */
   read(key: string): Promise<string | null>;
+  /** A saved value and the identity of the write that put it there. */
+  readEntry?(key: string): Promise<AgentStateEntry | null>;
+  /** Adds the history marker to an existing localStorage record. This adapter
+   * reads saved values directly in get() and saves immediately in set(). */
+  ensureLocalAttentionGeneration?(agent: AgentKey): Promise<string | undefined>;
   /** Reads saved entries under a prefix without changing this program's copy. */
-  scan(prefix: string): Promise<Record<string, string>>;
-  /** Saves `value` under `key`; null removes the key. */
-  set(key: string, value: string | null): Promise<void>;
+  scan(
+    prefix: string,
+    options?: AgentScanOptions,
+  ): Promise<Record<string, string>>;
+  /** Saves `value` under `key`; null removes the key. With `until`, once
+   * this program's earlier writes are done the key is read as saved, and
+   * what `until` makes of that and `value` is saved instead; when it gives
+   * false the write is dropped, rejecting with `StaleWrite`. */
+  set(key: string, value: string | null, until?: SaveOnto): Promise<void>;
   /** Saves `value` only if no program saved a value under `key`. Resolves
    * with the value then kept: `value`, or what another program saved first. */
   add(key: string, value: string): Promise<string>;
+  /** Counts changes to this program's copy. A store without it can change
+   * unseen, as localStorage does from another window. */
+  revision?(): number;
 }>;
+
+/** What a write saves onto its key as saved now: `value`, another value, or
+ * false when it no longer applies. */
+export type SaveOnto = (
+  saved: string | null,
+  value: string | null,
+  /** The file that holds `saved`, when the files tell; null when there is
+   * none, and empty when it isn't known. */
+  version?: string | null,
+) => string | null | false;
+/** A write that failed before anything was saved. */
+export class UnsavedWrite extends Error {}
+/** A write dropped because what it was for no longer held when it reached
+ * storage. */
+export class StaleWrite extends UnsavedWrite {
+  constructor() {
+    super("The write was dropped as it no longer applies");
+  }
+}
+
+/** A reader that keeps `compute`'s result for each key while `store` is
+ * unchanged. A store without a revision is read on every call. `compute`
+ * must read only `store`, and callers must not change what it returns. */
+export function storeMemo<T>(store: AgentStore) {
+  const kept = new Map<string, { revision: number; value: T }>();
+  return (key: string, compute: () => T): T => {
+    const revision = store.revision?.();
+    if (revision === undefined) return compute();
+    const hit = kept.get(key);
+    if (hit?.revision === revision) return hit.value;
+    const value = compute();
+    kept.set(key, { revision, value });
+    return value;
+  };
+}
 
 /** `storage` as agent storage. Its writes save as they are made, so each
  * settles at once, or rejects when `storage` refused it. */
@@ -48,6 +107,18 @@ export function localStore(
       ).filter((key): key is string => key !== null),
     get: (key: string) => storage.getItem(key),
     read: async (key: string) => storage.getItem(key),
+    ensureLocalAttentionGeneration: async (agent: AgentKey) => {
+      const key = recordKey(agent);
+      // Read the current settings and add only the marker in the same
+      // synchronous operation, without saving a cached membership snapshot.
+      const record = parsed(storage.getItem(key)) as AgentRecord | null;
+      if (!AGENT_KEY.test(agent) || record?.pubkey !== agent) return undefined;
+      const saved = savedActivityGeneration(record);
+      if (saved !== undefined) return saved;
+      const activityGeneration = crypto.randomUUID();
+      storage.setItem(key, JSON.stringify({ ...record, activityGeneration }));
+      return activityGeneration;
+    },
     scan: async (prefix: string) =>
       Object.fromEntries(
         Array.from({ length: storage.length }, (_, index) => storage.key(index))
@@ -57,9 +128,11 @@ export function localStore(
             return value === null ? [] : [[key, value]];
           }),
       ),
-    set: async (key: string, value: string | null) => {
-      if (value === null) storage.removeItem(key);
-      else storage.setItem(key, value);
+    set: async (key: string, value: string | null, until?: SaveOnto) => {
+      const saved = until ? until(storage.getItem(key), value) : value;
+      if (saved === false) throw new StaleWrite();
+      if (saved === null) storage.removeItem(key);
+      else storage.setItem(key, saved);
     },
     add: async (key: string, value: string) => {
       const held = storage.getItem(key);
@@ -163,6 +236,9 @@ export type AgentRecord = Readonly<{
   /** Terminal source runs, matched to the exact registration. */
   sourceRuns?: Readonly<Record<string, string>>;
   attentionHistory?: Readonly<Record<string, AttentionHistory>>;
+  /** Where its attention is stored: absent for this record, "relay" for its
+   * attention channel, whose set `attention` and `skipped` then mirror. */
+  attentionStorage?: "relay";
 }>;
 type Stored = { version: 1; agents: Record<string, AgentRecord> };
 
@@ -171,7 +247,27 @@ export const STORAGE_KEY = "buzz.agents.v1";
 /** Each agent's record has its own key, so programs that run different
  * agents and share this storage never write over each other's records. */
 export const RECORD_PREFIX = "buzz.agent.v1:";
+export const WAKES_PREFIX = "buzz.attention-wakes.v1:";
 export const recordKey = (key: AgentKey) => `${RECORD_PREFIX}${key}`;
+export const attentionActivityPrefix = (agent: AgentKey) =>
+  `${WAKES_PREFIX}${agent}:activity:`;
+export const attentionActivityKey = (
+  agent: AgentKey,
+  day: number,
+  writer: string,
+  generation: string,
+) => `${attentionActivityPrefix(agent)}${day}:${writer}:${generation}`;
+const activityFile =
+  /^[^:]+:activity:(\d{1,9})(?::([0-9a-f-]+))?(?::([0-9a-f-]+))?$/;
+export function attentionActivityFile(key: string) {
+  const match = activityFile.exec(key.slice(WAKES_PREFIX.length));
+  if (match)
+    return {
+      day: Number(match[1]),
+      writer: match[2],
+      generation: match[3],
+    };
+}
 const PUBKEY = /^[0-9a-f]{64}$/;
 /** Whether an older reader cannot apply this Interest: it is paused, or has a
  * title or summary its validator rejects. Its watches are saved in an envelope
@@ -225,9 +321,13 @@ function legacyRecords(storage: AgentStore): Record<string, AgentRecord> {
   return (stored as Stored).agents;
 }
 
+/** `live` keeps a saved handoff as handing-off, for a record a running
+ * program writes back; read at start, it is uncertain, as no turn here is
+ * still running it. */
 function readRecord(
   key: AgentKey,
   record: AgentRecord | undefined,
+  live = false,
 ): AgentRecord | undefined {
   if (!AGENT_KEY.test(key) || record?.pubkey !== key) return undefined;
   const attention: Record<string, AttentionObject> = {};
@@ -283,6 +383,15 @@ function readRecord(
       };
       object = { ...stored, value: watch };
     }
+    // A scheduled timer carries its run state, which an older writer keeps
+    // with the timer it cannot read while dropping the record's timers.
+    if (object?.value?.type === "timer" && "timer_state" in object.value) {
+      const { timer_state, ...timer } = object.value as typeof object.value & {
+        timer_state: TimerState;
+      };
+      record = { ...record, timers: { [slug]: timer_state, ...record.timers } };
+      object = { ...object, value: timer };
+    }
     const modifiedAt = Number.isSafeInteger(object?.modifiedAt)
       ? object.modifiedAt
       : 0;
@@ -290,6 +399,14 @@ function readRecord(
       object?.slug === slug
         ? validateObject(slug, object.value)
         : "Stored under another slug";
+    // As a relay reader rules (Interests sort first): a skipped Interest
+    // could be paused, so its watches do not run either.
+    const parent =
+      !problem && object.value.type !== "interest"
+        ? `interest/${object.value.interest_id}`
+        : undefined;
+    if (parent && skipped[parent])
+      problem = `Its Interest ${parent} is skipped`;
     if (!problem) {
       const kind = group(object.value);
       if (++counts[kind] > OBJECT_LIMIT)
@@ -305,7 +422,10 @@ function readRecord(
       attention[slug]?.value.type === "timer" &&
       [state?.armedAt, state?.nextDue, state?.used].every(Number.isSafeInteger)
     )
-      timers[slug] = state;
+      timers[slug] =
+        state.delivery === "handing-off" && !live
+          ? { ...state, delivery: "uncertain" }
+          : state;
   return {
     pubkey: key,
     attention,
@@ -370,6 +490,9 @@ function readRecord(
       : {}),
     timers,
     ...(record.attentionEnabled === true ? { attentionEnabled: true } : {}),
+    ...(record.attentionStorage === "relay"
+      ? { attentionStorage: "relay" as const }
+      : {}),
   };
 }
 
@@ -408,7 +531,10 @@ export function removeRecord(storage: AgentStore, key: AgentKey) {
 }
 
 /** A record as it is saved. */
-export function recordText({ skipped, ...record }: AgentRecord) {
+export function recordText(
+  { skipped, ...record }: AgentRecord,
+  activityGeneration?: string,
+) {
   // A sealed Interest's watches are saved in an envelope older readers reject.
   // Their history moves into the envelope rather than being saved twice.
   const enveloped = new Set(
@@ -424,6 +550,7 @@ export function recordText({ skipped, ...record }: AgentRecord) {
   const { config, modelRoute } = savedRoute(record.config);
   return JSON.stringify({
     ...record,
+    ...(activityGeneration !== undefined && { activityGeneration }),
     config,
     ...(modelRoute && { modelRoute }),
     ...(record.attentionHistory && {
@@ -451,13 +578,18 @@ export function recordText({ skipped, ...record }: AgentRecord) {
             const { paused, ...interest } = value;
             return [slug, paused ? object : { ...object, value: interest }];
           }
+          const state = record.timers?.[slug];
+          const carried =
+            value.type === "timer" && value.schedule && state
+              ? { ...value, timer_state: state }
+              : value;
           return [
             slug,
             enveloped.has(slug)
               ? {
                   ...object,
                   value: {
-                    ...value,
+                    ...carried,
                     interest_paused: {
                       ...(record.timers?.[slug] && {
                         timer: record.timers[slug],
@@ -471,7 +603,7 @@ export function recordText({ skipped, ...record }: AgentRecord) {
                     },
                   },
                 }
-              : object,
+              : { ...object, value: carried },
           ];
         }),
       ),
@@ -496,11 +628,77 @@ function skippedValue(
   return watch;
 }
 
-/** Saves one record, when it changed. */
-export async function writeRecord(storage: AgentStore, record: AgentRecord) {
-  const text = recordText(record);
+/** Saves one record, when it changed. A conditional write is saved onto the
+ * file as it is, so it goes ahead even when this program's copy already
+ * matches, as after a write that saved but reported failure; it keeps the
+ * activity generation the file holds as it saves onto it. */
+export async function writeRecord(
+  storage: AgentStore,
+  record: AgentRecord,
+  until?: SaveOnto,
+) {
   const key = recordKey(record.pubkey);
-  if (storage.get(key) !== text) await storage.set(key, text);
+  const cached = storage.get(key);
+  const cachedGeneration = savedActivityGeneration(parsed(cached));
+  // Compare using this copy's marker. A no-op must leave another copy's
+  // newer settings or deletion alone, even if its marker has changed.
+  if (!until && cached === recordText(record, cachedGeneration)) return;
+  if (until) {
+    // Saved onto the file as it is then, with the generation it holds, or,
+    // where the file has none, as Stable's leave it, the file's own, which
+    // only that file has. Without one, a new generation leaves history no
+    // file can vouch for behind.
+    await storage.set(
+      key,
+      recordText(record, cachedGeneration),
+      (saved, value, version) => {
+        const merged = until(saved, value, version);
+        if (typeof merged !== "string") return merged;
+        const kept = readRecord(
+          record.pubkey,
+          parsed(merged) as AgentRecord | undefined,
+          true,
+        );
+        if (!kept) return merged;
+        const generation =
+          savedActivityGeneration(parsed(saved)) ??
+          (saved !== null && version ? version : undefined) ??
+          crypto.randomUUID();
+        return recordText(kept, generation);
+      },
+    );
+    return;
+  }
+  // Keep local reads and writes together so a lifecycle event cannot install
+  // a marker between them and have this save replace it.
+  const generation =
+    !storage.readEntry && storage.ensureLocalAttentionGeneration
+      ? cachedGeneration
+      : await readAttentionGeneration(storage, record.pubkey);
+  await storage.set(key, recordText(record, generation ?? crypto.randomUUID()));
+}
+
+function savedActivityGeneration(record: unknown): string | undefined {
+  const generation = (record as { activityGeneration?: unknown } | null)
+    ?.activityGeneration;
+  return typeof generation === "string" && /^[0-9a-f-]{1,64}$/.test(generation)
+    ? generation
+    : undefined;
+}
+
+/** Stable drops this field when it rewrites the membership. That invalidates
+ * its old history on leave/rejoin and also on an ordinary Stable write. */
+export async function readAttentionGeneration(
+  storage: AgentStore,
+  agent: AgentKey,
+) {
+  const key = recordKey(agent);
+  const entry = storage.readEntry ? await storage.readEntry(key) : undefined;
+  const saved =
+    entry === undefined ? await storage.read(key) : (entry?.value ?? null);
+  // Before Beta's next settings save, label new entries by the file that
+  // Stable left. Beta's save carries that generation through its replacement.
+  return savedActivityGeneration(parsed(saved)) ?? entry?.version ?? undefined;
 }
 
 /** Replaces or deletes (`value: null`) one attention object, after validating it
@@ -520,6 +718,9 @@ export function setAttention(
   schedule?: "rearm" | "restart",
 ): AgentRecord {
   const prior = record.attention[slug]?.value;
+  // Removing one that isn't there changes nothing, so it saves nothing over
+  // what another copy saved since.
+  if (value === null && !prior && !record.skipped?.[slug]) return record;
   const { [slug]: history, ...attentionHistory } =
     record.attentionHistory ?? {};
   if (history !== undefined) record = { ...record, attentionHistory };
@@ -544,7 +745,7 @@ export function setAttention(
           ...timers,
           [slug]:
             state && prior?.type === "timer"
-              ? rearmed(value, state, schedule)
+              ? rearmed(value, state, now, schedule, prior)
               : timerState(value, undefined, now),
         }
       : timers;
@@ -562,13 +763,294 @@ export type TimerProgress = Readonly<
   Record<string, Readonly<{ seen?: TimerState | undefined; next: TimerState }>>
 >;
 
-const sameState = (a: TimerState | undefined, b: TimerState | undefined) =>
+export const sameTimerState = (
+  a: TimerState | undefined,
+  b: TimerState | undefined,
+) =>
   a === b ||
   (!!a &&
     !!b &&
     a.armedAt === b.armedAt &&
     a.nextDue === b.nextDue &&
-    a.used === b.used);
+    a.used === b.used &&
+    a.delivery === b.delivery);
+
+/** A timer as a record has it: its object, the Interest that object names
+ * and its run state, each absent when the record has none. */
+export type SavedTimer = Readonly<{
+  object: AttentionObject | undefined;
+  interest: AttentionObject | undefined;
+  state: TimerState | undefined;
+}>;
+export function timerIn(
+  record: AgentRecord | undefined,
+  slug: string,
+): SavedTimer {
+  const object = record?.attention[slug];
+  const timer = object?.value.type === "timer" ? object.value : undefined;
+  return {
+    object: timer && object,
+    interest: timer && record?.attention[`interest/${timer.interest_id}`],
+    state: timer && record?.timers?.[slug],
+  };
+}
+/** The timer as saved now, when another program changed it from `seen`
+ * since this one read the record: added, removed or edited it, as by a
+ * rearm, a schedule edit or turning it off, edited or removed its Interest,
+ * or moved its run state either way. Undefined when nothing is saved or it
+ * is unchanged. Delivery is not compared, as a restart reads a handoff as
+ * uncertain. */
+export async function savedTimerMoved(
+  storage: AgentStore,
+  key: AgentKey,
+  slug: string,
+  seen: SavedTimer,
+) {
+  return timerMoved(await storage.read(recordKey(key)), key, slug, seen);
+}
+/** The timer at `slug` in the record saved as `text`, as read at start but
+ * for its handoff. */
+export function timerSavedIn(text: string | null, key: AgentKey, slug: string) {
+  return timerIn(
+    readRecord(key, parsed(text) as AgentRecord | undefined, true),
+    slug,
+  );
+}
+/** The record as saving it and reading it back gives it, as `timerMoved`
+ * compares: an active Interest, for one, is saved without `paused`. */
+export function asSaved(record: AgentRecord) {
+  return readRecord(record.pubkey, JSON.parse(recordText(record))) ?? record;
+}
+/** The timer at `slug` as the record `value` has it, its object and run
+ * state, saved onto the record saved as `text`, keeping everything else as
+ * saved there. Undefined when either can't be read. */
+export function withTimerOnto(
+  text: string | null,
+  key: AgentKey,
+  slug: string,
+  value: string | null,
+): string | undefined {
+  // Another timer's handoff, perhaps running here, is written back as it is.
+  const saved = readRecord(key, parsed(text) as AgentRecord | undefined, true);
+  const ours = readRecord(key, parsed(value) as AgentRecord | undefined, true);
+  if (!saved || !ours) return undefined;
+  const { [slug]: _object, ...attention } = saved.attention;
+  const { [slug]: _state, ...timers } = saved.timers ?? {};
+  const object = ours.attention[slug];
+  const state = ours.timers?.[slug];
+  return recordText({
+    ...saved,
+    attention: object ? { ...attention, [slug]: object } : attention,
+    timers: state ? { ...timers, [slug]: state } : timers,
+  });
+}
+/** `value`, the record this program saves, with each reminder it didn't
+ * change, as `untouched` says, taken from the record saved as `text`: its
+ * run state, and in a file that holds attention its timer too, or neither
+ * when that was removed, as the copy holding the agent may have run, spent
+ * or removed it since. A reminder this program edited, as `edit.base` was,
+ * keeps the run state another copy saved since: all of it when the edit
+ * left the run state as it was, its occurrences used when it rearmed it,
+ * none when it `restarted` it; false when it edits one another copy removed,
+ * as the edit no longer applies. In a file that holds attention, a reminder
+ * keeps its Interest as saved, unless this program changed that Interest;
+ * false when it removed it, as the reminder would then run without it, or
+ * when this program changed a reminder or its Interest another copy changed
+ * too since `edit.base`, as rearming or pausing it, which the edit would
+ * undo. One saved again just as this program had it is kept as saved, as
+ * one it didn't touch is. Undefined when either can't be read. */
+export function withSavedRuns(
+  text: string | null,
+  key: AgentKey,
+  value: string | null,
+  untouched: (slug: string) => boolean,
+  edit: Readonly<{ base?: AgentRecord; restarted?: readonly string[] }> = {},
+): string | false | undefined {
+  const { base, restarted = [] } = edit;
+  const saved = readRecord(key, parsed(text) as AgentRecord | undefined, true);
+  const ours = readRecord(key, parsed(value) as AgentRecord | undefined, true);
+  if (!saved || !ours) return undefined;
+  const local = ours.attentionStorage !== "relay";
+  const isTimer = (record: AgentRecord, slug: string) =>
+    record.attention[slug]?.value.type === "timer";
+  const definition = (record: AgentRecord | undefined, slug: string) =>
+    JSON.stringify(record?.attention[slug]?.value);
+  // As saved, read live as `saved` and `ours` are, so a handoff still
+  // running stays one.
+  const before =
+    (base && readRecord(key, JSON.parse(recordText(base)), true)) ?? base;
+  const conflicts = (slug: string) =>
+    local &&
+    !!before &&
+    definition(saved, slug) !== definition(before, slug) &&
+    definition(ours, slug) !== definition(before, slug) &&
+    definition(ours, slug) !== definition(saved, slug);
+  // Saved again just as this program had it, which changes nothing, so it
+  // stays as saved, like one it didn't touch.
+  const unchanged = (slug: string) =>
+    untouched(slug) ||
+    (local &&
+      !!before &&
+      !!saved.attention[slug] &&
+      definition(ours, slug) === definition(before, slug) &&
+      JSON.stringify(ours.timers?.[slug]) ===
+        JSON.stringify(before.timers?.[slug]));
+  const attention = { ...ours.attention };
+  const timers = { ...ours.timers };
+  const slugs = new Set([
+    ...Object.keys(saved.timers ?? {}),
+    ...Object.keys(timers),
+    ...Object.keys(saved.attention).filter((slug) => isTimer(saved, slug)),
+    ...Object.keys(attention).filter((slug) => isTimer(ours, slug)),
+  ]);
+  for (const slug of slugs) {
+    if (!unchanged(slug)) {
+      if (!isTimer(ours, slug)) continue;
+      if (conflicts(slug)) return false;
+      if (restarted.includes(slug)) continue;
+      const seen = base?.timers?.[slug];
+      const state = saved.timers?.[slug];
+      const mine = ours.timers?.[slug];
+      // Another copy moved it on since this program last saw it, or removed
+      // it.
+      const moved =
+        !!seen &&
+        (state
+          ? runMoved(state, seen)
+          : !!base?.attention[slug] && (!local || !saved.attention[slug]));
+      if (!moved || !mine) continue;
+      if (!state) return false;
+      timers[slug] = sameTimerState(mine, seen)
+        ? state
+        : mine.armedAt === seen.armedAt
+          ? { ...state, nextDue: mine.nextDue }
+          : { ...mine, used: state.used };
+      continue;
+    }
+    if (local) {
+      if (!isTimer(saved, slug) && saved.attention[slug]) continue;
+      const object = saved.attention[slug];
+      if (object?.value.type === "timer") attention[slug] = object;
+      else delete attention[slug];
+    } else if (!ours.attention[slug]) continue;
+    const state = saved.timers?.[slug];
+    if (state) timers[slug] = state;
+    else delete timers[slug];
+  }
+  if (local)
+    for (const object of Object.values(attention)) {
+      if (object.value.type !== "timer") continue;
+      const parent = `interest/${object.value.interest_id}`;
+      const interest = saved.attention[parent];
+      if (!interest) continue;
+      if (unchanged(parent)) attention[parent] = interest;
+      else if (!attention[parent] || conflicts(parent)) return false;
+    }
+  return recordText({ ...ours, attention, timers });
+}
+/** `value` with each watch's history as saved as `text`, and `slug`'s
+ * made by `entry` from the one saved, so history another copy saved since
+ * stays. Undefined when either can't be read. */
+export function withSavedHistory(
+  text: string | null,
+  key: AgentKey,
+  value: string | null,
+  slug: string,
+  entry: (saved: AttentionHistory | undefined) => AttentionHistory,
+): string | undefined {
+  const saved = readRecord(key, parsed(text) as AgentRecord | undefined, true);
+  const ours = readRecord(key, parsed(value) as AgentRecord | undefined, true);
+  if (!saved || !ours) return undefined;
+  return recordText({
+    ...ours,
+    attentionHistory: {
+      ...saved.attentionHistory,
+      [slug]: entry(saved.attentionHistory?.[slug]),
+    },
+  });
+}
+/** The record saved as `text`, as this program keeps it while running:
+ * what saving `ours` left unchanged stays `ours`'s, the same objects, so a
+ * reminder's handoff in progress is still found by identity. */
+export function keptRecord(
+  text: string | null,
+  key: AgentKey,
+  ours: AgentRecord,
+): AgentRecord {
+  if (text === recordText(ours)) return ours;
+  const saved = readRecord(key, parsed(text) as AgentRecord | undefined, true);
+  const shown = readRecord(key, JSON.parse(recordText(ours)), true);
+  if (!saved || !shown) return ours;
+  const same = (a: unknown, b: unknown) =>
+    JSON.stringify(a) === JSON.stringify(b);
+  // A copy that opened during a handoff saves it as uncertain; that is the
+  // same run.
+  const sameRun = (a?: TimerState, b?: TimerState) =>
+    same(a, b) ||
+    (!!a?.delivery &&
+      !!b?.delivery &&
+      same({ ...a, delivery: undefined }, { ...b, delivery: undefined }));
+  const kept = <T extends object>(
+    theirs: T,
+    as: T,
+    mine: T,
+    alike: (a: T[keyof T], b: T[keyof T]) => boolean = same,
+  ): T => {
+    const fields = new Set([...Object.keys(theirs), ...Object.keys(mine)]);
+    return Object.fromEntries(
+      [...fields].flatMap((field) => {
+        const value = theirs[field as keyof T];
+        if (alike(value, as[field as keyof T]))
+          return field in mine ? [[field, mine[field as keyof T]]] : [];
+        return value === undefined ? [] : [[field, value]];
+      }),
+    ) as T;
+  };
+  return {
+    ...kept(saved, shown, ours),
+    attention: kept(saved.attention, shown.attention, ours.attention),
+    ...((saved.timers || ours.timers) && {
+      timers: kept(
+        saved.timers ?? {},
+        shown.timers ?? {},
+        ours.timers ?? {},
+        sameRun,
+      ),
+    }),
+  };
+}
+/** As `savedTimerMoved`, in the record saved as `text`. */
+export function timerMoved(
+  text: string | null,
+  key: AgentKey,
+  slug: string,
+  seen: SavedTimer,
+): SavedTimer | undefined {
+  const record = readRecord(key, parsed(text) as AgentRecord | undefined);
+  if (!record) return undefined;
+  const saved = timerIn(record, slug);
+  const same = (a?: AttentionObject, b?: AttentionObject) =>
+    JSON.stringify(a?.value) === JSON.stringify(b?.value);
+  const moved =
+    !same(saved.object, seen.object) ||
+    !same(saved.interest, seen.interest) ||
+    runMoved(saved.state, seen.state);
+  return moved ? saved : undefined;
+}
+/** Whether a timer's run state as saved moved on from `seen`: its counters
+ * or deadline, or a delivery marker since cleared, as a settled handoff
+ * clears it. A handoff and an uncertain delivery are alike, as a restart
+ * reads one as the other. */
+export function runMoved(state?: TimerState, seen?: TimerState) {
+  return (
+    !!state &&
+    !!seen &&
+    (state.armedAt !== seen.armedAt ||
+      state.used !== seen.used ||
+      state.nextDue !== seen.nextDue ||
+      (!!seen.delivery && !state.delivery))
+  );
+}
 
 /** `record` with a timer pass's progress, or undefined when that changes
  * nothing. A timer whose state is still what the pass saw takes the pass's
@@ -584,12 +1066,12 @@ export function withProgress(
     if (record.attention[slug]?.value.type !== "timer") continue;
     const state = timers[slug];
     const kept =
-      !state || sameState(state, seen)
+      !state || sameTimerState(state, seen)
         ? next
         : seen
           ? { ...state, used: state.used + next.used - seen.used }
           : state;
-    if (!sameState(kept, state)) timers = { ...timers, [slug]: kept };
+    if (!sameTimerState(kept, state)) timers = { ...timers, [slug]: kept };
   }
   return timers === (record.timers ?? {}) ? undefined : { ...record, timers };
 }
@@ -701,16 +1183,31 @@ export function writeUnfinished(
   return storage.set(UNFINISHED_KEY, JSON.stringify({ version: 1, agents }));
 }
 
-/** `state` for the edited `timer`: unchanged unless it was rearmed. */
+/** `state` for the edited `timer`: unchanged unless it was rearmed, or its
+ * calendar schedule changed, which moves the next run to the new schedule's
+ * first time after `now`, or after a future `armed_at`, and keeps the
+ * occurrences already used. */
 function rearmed(
   timer: TimerWatch,
   state: TimerState,
+  now: number,
   schedule?: "rearm" | "restart",
+  prior?: TimerWatch,
 ): TimerState {
+  if (
+    !schedule &&
+    state.armedAt === timer.armed_at &&
+    prior &&
+    !sameSchedule(prior.schedule, timer.schedule)
+  )
+    return {
+      ...state,
+      nextDue: nextOccurrence(timer, Math.max(now, timer.armed_at)),
+    };
   if (!schedule && state.armedAt === timer.armed_at) return state;
   return {
     armedAt: timer.armed_at,
-    nextDue: timer.armed_at + timer.interval_secs,
+    nextDue: nextOccurrence(timer, timer.armed_at),
     used: schedule === "restart" ? 0 : state.used,
   };
 }

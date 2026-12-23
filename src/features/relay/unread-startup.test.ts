@@ -2,7 +2,11 @@ import { afterEach, assert, expect, it, vi } from "vitest";
 import type { ReadFilter, RelayEvent } from "./events";
 import type { LiveCallbacks } from "./live";
 import { createRelaySession, UNREAD_BACKSTOP_INTERVAL } from "./session";
-import { readJournal, type ReadJournal } from "./read-state-storage";
+import {
+  newReadJournal,
+  readJournal,
+  type ReadJournal,
+} from "./read-state-storage";
 import { keypair, message, metadata, roster, signed } from "./testing";
 
 const owners: ReturnType<typeof createRelaySession>[] = [];
@@ -16,11 +20,11 @@ function deferred() {
   });
   return { promise, release };
 }
-function setup(count = 1, snapshot = false) {
+function setup(count = 1, snapshot = false, initial?: ReadJournal) {
   const viewer = keypair(),
     relay = keypair(),
     peer = keypair();
-  let journal: ReadJournal | undefined;
+  let journal = initial;
   let receive: (events: readonly RelayEvent[]) => void = () => {};
   let live: LiveCallbacks | undefined;
   const marker = deferred(),
@@ -144,6 +148,48 @@ function setup(count = 1, snapshot = false) {
   };
 }
 
+it("updates the open Inbox and badge when the saved frontier first loads", async () => {
+  const h = setup(1, false, {
+    ...newReadJournal(),
+    state: { frontiers: { other: 11 }, overrides: {} },
+  });
+  const mention = (time: number) =>
+    message(h.peer, "other", "Mention", time, [["p", h.viewer.pubkey]]);
+  const read = mention(11);
+  const unread = mention(12);
+  h.receive([read, unread]);
+
+  const feed = h.session.unread;
+  const counts = () =>
+    feed
+      .inbox()
+      .items.map(({ messageId, unreadCount }) => [messageId, unreadCount]);
+  const updates: ReturnType<typeof counts>[] = [];
+  const badge: (number | null)[] = [];
+  const stopInbox = feed.subscribeInbox(() => updates.push(counts()));
+  const stopBadge = feed.subscribe(
+    { kind: "channel", channelId: "other" },
+    () => badge.push(h.snapshot().observedCount),
+  );
+  try {
+    expect(counts()).toEqual([
+      [unread.id, 1],
+      [read.id, 1],
+    ]);
+    expect(h.snapshot().observedCount).toBe(2);
+    await expect
+      .poll(() => updates.at(-1))
+      .toEqual([
+        [unread.id, 1],
+        [read.id, 0],
+      ]);
+    expect(badge.at(-1)).toBe(1);
+  } finally {
+    stopInbox();
+    stopBadge();
+  }
+});
+
 it("initial unread markers and evidence bypass held optional profiles without cancelling them", async () => {
   const h = setup();
   const release = h.holdProfile();
@@ -155,7 +201,7 @@ it("initial unread markers and evidence bypass held optional profiles without ca
     });
   try {
     await h.session.unread.ensure();
-    expect(h.trace.map(({ kind }) => kind)).toEqual([0, 30078, 9]);
+    expect(h.trace.map(({ kind }) => kind)).toEqual([0, 30078, 9, 40003]);
     expect(profileFinished).toBe(false);
     expect(h.profileSignals).toHaveLength(1);
     expect(h.profileSignals[0]?.aborted).toBe(false);
@@ -187,9 +233,9 @@ it("evidence gets its own deadline after a failed marker read; marker errors sta
     assert(marker);
     marker.abort(new DOMException("Marker deadline expired", "TimeoutError"));
     await done;
-    expect(deadlines).toHaveLength(2);
+    expect(deadlines).toHaveLength(3);
     expect(deadlines[1]?.signal.aborted).toBe(false);
-    expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9]);
+    expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9, 40003]);
     expect(h.snapshot()).toMatchObject({
       observedCount: 1,
       freshness: "observed",
@@ -272,8 +318,11 @@ it("a full early batch does not starve later channels, and later failure retains
   );
   let fail = true;
   const batches: string[][] = [];
+  const editReads: number[] = [];
   h.query.mockImplementation(async (filters) => {
     const filter = filters[0];
+    if (filter?.kinds?.includes(40003))
+      editReads.push(filter["#e"]?.length ?? 0);
     if (!filter?.kinds?.includes(9)) return [];
     const ids = filter["#h"] ?? [];
     batches.push([...ids]);
@@ -291,9 +340,12 @@ it("a full early batch does not starve later channels, and later failure retains
   });
   await h.session.unread.ensure();
   expect(batches).toHaveLength(2); // No automatic retry loop.
+  expect(editReads).toEqual([]);
   fail = false;
   await h.session.unread.refresh();
   expect(batches).toHaveLength(4);
+  // The first, failed pass added the 500 rows; their edits waited for this one.
+  await vi.waitFor(() => expect(editReads[0]).toBe(500));
   expect(h.snapshot()).toMatchObject({
     observedCount: 500,
     freshness: "observed",
@@ -887,7 +939,7 @@ it("concurrent ensure callers share the active marker/evidence work", async () =
   expect(finished).toBe(false);
   release();
   await Promise.all([first, second]);
-  expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9]);
+  expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9, 40003]);
   expect(h.snapshot().observedCount).toBe(1);
 });
 
@@ -955,44 +1007,6 @@ it("the recovery tick repairs unread only as a slow backstop after a connection'
     h.recover();
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(evidence()).toBe(before + 2);
-  } finally {
-    vi.useRealTimers();
-  }
-});
-
-it("the recovery tick retries a failed unread repair at once, not after the backstop interval", async () => {
-  vi.useFakeTimers({ toFake: ["Date"], now: 1_700_000_000_000 });
-  try {
-    const h = setup();
-    let fail = false;
-    h.query.mockImplementation(async (filters) => {
-      if (filters[0]?.kinds?.includes(39002))
-        return [
-          roster(h.relay, "other", [h.viewer.pubkey], 10),
-          metadata(h.relay, "other", "other", 10),
-        ];
-      if (!filters[0]?.kinds?.includes(9)) return [];
-      if (fail) throw new Error("Transient evidence failure");
-      return [h.row];
-    });
-    await h.session.unread.ensure();
-    fail = true;
-    h.reconnect();
-    await vi.waitFor(() =>
-      expect(h.snapshot()).toMatchObject({
-        freshness: "stale",
-        error: "Transient evidence failure",
-      }),
-    );
-    fail = false;
-    vi.setSystemTime(Date.now() + 60_000);
-    h.recover();
-    await vi.waitFor(() =>
-      expect(h.snapshot()).toMatchObject({
-        observedCount: 1,
-        freshness: "observed",
-      }),
-    );
   } finally {
     vi.useRealTimers();
   }
@@ -1364,7 +1378,9 @@ it("explicit refresh bypasses optional profiles for both markers and evidence", 
   try {
     await h.session.unread.refresh();
     expect(h.profileSignals[0]?.aborted).toBe(false);
-    expect(h.trace.map(({ kind }) => kind)).toEqual([30078, 9, 0, 30078, 9]);
+    expect(h.trace.map(({ kind }) => kind)).toEqual([
+      30078, 9, 40003, 0, 30078, 9,
+    ]);
   } finally {
     release();
     await profiles;

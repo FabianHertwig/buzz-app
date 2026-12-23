@@ -2,18 +2,21 @@ import type { ContributionReader, SendGate } from "../conversation/contracts";
 import type { UploadedAttachment } from "../relay/attachments";
 import type { MentionPicks } from "../relay/messages";
 import type { RelaySession } from "../relay/session";
-import { composerToken } from "./composer-token";
+import { composerToken, foreignToken } from "./composer-token";
 import { signMessageTokens } from "./message-tokens";
+import { isTeamMention } from "../relay/team-mentions";
 
 /** A message the composer is about to publish, after its prompts and uploads.
  * Plain JSON, so a send gate can save it and hand it to `publish` later.
  * Gates get a deeply frozen copy, so one gate cannot change what another
- * holds. `attachments`, `picks` and `tokens` are host data to keep unchanged. */
+ * holds. `attachments`, `picks`, `tokens` and `teams` are host data to keep unchanged. */
 export type OutgoingMessage = Readonly<{
   channelId: string;
   /** A thread reply's root, and the reply it answers when not the root. */
   threadRootId?: string;
   parentId?: string;
+  /** Also show this direct reply in its channel. */
+  broadcast?: true;
   text: string;
   /** Who it notifies; people sent as references are in `references`. */
   recipients: readonly string[];
@@ -22,6 +25,7 @@ export type OutgoingMessage = Readonly<{
   picks: MentionPicks;
   mediaTarget?: string;
   tokens?: readonly unknown[];
+  teams?: readonly unknown[];
 }>;
 
 const freeze = <T extends object>(item: T) => {
@@ -67,10 +71,18 @@ export async function publishOutgoing(
   session: RelaySession,
   message: OutgoingMessage,
 ) {
-  const tokens = (message.tokens ?? []).map((token) => {
-    const valid = composerToken(token);
-    if (!valid) throw new Error("This message has an invalid chip.");
-    return valid;
+  // A message held by a newer build may carry chips this one doesn't know.
+  const tokens = (message.tokens ?? [])
+    .filter((token) => !foreignToken(token))
+    .map((token) => {
+      const valid = composerToken(token);
+      if (!valid) throw new Error("This message has an invalid chip.");
+      return valid;
+    });
+  const teams = (message.teams ?? []).map((team) => {
+    if (!isTeamMention(team))
+      throw new Error("This message has an invalid team.");
+    return team;
   });
   const publish = () =>
     message.threadRootId
@@ -84,6 +96,7 @@ export async function publishOutgoing(
           message.references,
           message.picks,
           message.mediaTarget,
+          message.broadcast,
         )
       : session.messages.send(
           message.channelId,
@@ -94,5 +107,7 @@ export async function publishOutgoing(
           message.references,
           message.picks,
         );
-  return tokens.length ? signMessageTokens(tokens, publish) : publish();
+  return tokens.length || teams.length
+    ? signMessageTokens(tokens, publish, teams)
+    : publish();
 }

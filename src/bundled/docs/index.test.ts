@@ -13,6 +13,7 @@ import { apply, inject } from ".";
 import { provideNavigation } from "../../features/navigation/service";
 import { PanelsService } from "../../features/panels/service";
 import { PagesService } from "../../features/pages/service";
+import { SettingsCardsService } from "../../features/settings/service";
 import { docsFixture } from "./testing";
 
 it("owns only channel-backed doc routes, tools and panels while preserving separate built-in tools", async () => {
@@ -30,9 +31,14 @@ it("owns only channel-backed doc routes, tools and panels while preserving separ
   new ConversationService(ctx);
   const pages = new PagesService(ctx);
   const panels = new PanelsService(ctx);
+  const settings = new SettingsCardsService(ctx);
   provideNavigation(ctx, undefined);
   const active = fakeRelay();
   ctx.provide("relay", active.relay);
+  ctx.provide("communityReader", {
+    ...fakeCommunities(active).communities,
+    retained: () => undefined,
+  });
   let scope: ReturnType<Context["plugin"]> | undefined;
   try {
     const before = addedKey(service.tools());
@@ -141,6 +147,7 @@ it("owns only channel-backed doc routes, tools and panels while preserving separ
         channelPlacement: "tab",
       },
     ]);
+    expect(settings.has("buzz.docs/settings")).toBe(true);
     expect(addedKey(service.tools())).not.toBe(before);
     expect(sessionTools(service.tools()).map((tool) => tool.name)).toEqual([
       ...builtins,

@@ -15,9 +15,10 @@ import {
   roster,
   profile,
   signed,
+  threadWindowQuery,
 } from "./testing";
 import { connectSignedTransport, type ReadTransport } from "./transport";
-import { eventDto, type RelayEvent } from "./events";
+import { eventDto, tag, type ReadFilter, type RelayEvent } from "./events";
 import type { SidebarPreferences } from "./sidebar-preferences";
 import { readJournal, type ReadJournal } from "./read-state-storage";
 import type { VerifiedProfileSink } from "./verified-profile";
@@ -48,14 +49,12 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 function disk() {
+  let startupCacheGeneration = 0;
   let startup: SavedStartup | undefined = {
-    discovery: {
-      savedAt: Date.now(),
-      relayAuthor: relay.pubkey,
-      events: discovery,
-    },
     preferences: { savedAt: Date.now(), data: preferences },
   };
+  let rosterEvents: unknown[] = [...discovery];
+  let rosterExpired = false;
   let heads: SavedHead[] = [
     {
       channelId: "alpha",
@@ -66,6 +65,33 @@ function disk() {
   ];
   let profiles: unknown[] = [];
   const storage: HeadPersistence = {
+    get startupCacheGeneration() {
+      return startupCacheGeneration;
+    },
+    roster: {
+      author: async () => relay.pubkey,
+      read: vi.fn(async (author) =>
+        author === relay.pubkey && !rosterExpired
+          ? structuredClone(rosterEvents)
+          : undefined,
+      ),
+      write: vi.fn(async (_source, changes, removals, complete) => {
+        const channelId = (event: RelayEvent) =>
+          tag(event, event.kind === 9007 ? "h" : "d");
+        rosterEvents = rosterEvents.filter((value) => {
+          const id = channelId(value as RelayEvent);
+          return (
+            id !== undefined &&
+            !removals?.has(id) &&
+            !changes.has(id) &&
+            (!complete || complete.ids.has(id))
+          );
+        });
+        for (const { events } of changes.values())
+          rosterEvents.push(...structuredClone(events));
+      }),
+      forgetBaseline() {},
+    },
     readStartup: vi.fn(async () => structuredClone(startup)),
     writeStartup: vi.fn(async (patch) => {
       startup = { ...startup, ...structuredClone(patch) };
@@ -85,13 +111,27 @@ function disk() {
       heads = heads.filter((row) => row.channelId !== id);
     }),
     clear: vi.fn(async () => {
+      startupCacheGeneration++;
       startup = undefined;
+      rosterEvents = [];
       heads = [];
       profiles = [];
     }),
     close: vi.fn(),
   };
-  return storage;
+  return Object.assign(storage, {
+    seedRoster(events: readonly unknown[]) {
+      rosterEvents = [...events];
+    },
+    /** `undefined` is a roster too old to read. */
+    expireRoster() {
+      rosterExpired = true;
+    },
+    seedHeads(saved: SavedHead[]) {
+      heads = [...saved];
+    },
+    heads: () => heads.map((row) => row.channelId),
+  });
 }
 const owners: ReturnType<typeof createRelaySession>[] = [];
 afterEach(() => {
@@ -121,6 +161,7 @@ function setup(
     {
       viewer: viewer.pubkey,
       relayAuthor: relay.pubkey,
+      scope: "https://relay.example",
       query,
       media: () => undefined,
       ...(verifyStored ? { verifyStored } : {}),
@@ -182,13 +223,7 @@ describe("device-local startup", () => {
 
   it("restores 10,000 signed rosters as cached membership after restart", async () => {
     const { owner, channels, storage } = setup();
-    await storage.writeStartup?.({
-      discovery: {
-        savedAt: Date.now(),
-        relayAuthor: relay.pubkey,
-        events: [...capacityRosters],
-      },
-    });
+    storage.seedRoster([...capacityRosters]);
     await owner.restore();
     expect(channels.list().channels).toHaveLength(10_000);
     expect(channels.list().channels.every((channel) => channel.cached)).toBe(
@@ -409,12 +444,8 @@ describe("device-local startup", () => {
             }
           : {}),
       };
+      storage.seedRoster([...alpha, ...beta]);
       await storage.writeStartup?.({
-        discovery: {
-          savedAt: Date.now(),
-          relayAuthor: relay.pubkey,
-          events: [...alpha, ...beta],
-        },
         preferences: { savedAt: Date.now(), data: layout },
       });
       await storage.writeProfiles?.([
@@ -503,9 +534,12 @@ describe("device-local startup", () => {
           update() {},
           retry() {},
           dispose() {},
-          syncVerifiedProfiles(filter, sink) {
-            syncs.push({ subjects: filter["#d"], sink });
-            return () => {};
+          syncVerifiedProfiles(filters, sink) {
+            syncs.push({
+              subjects: filters.flatMap((filter) => filter["#d"]),
+              sink,
+            });
+            return () => undefined;
           },
         }),
       },
@@ -558,7 +592,7 @@ describe("device-local startup", () => {
 
   it("keeps the newest saved verified name and records a disable without renewing the roster", async () => {
     const storage = disk();
-    const savedAt = (await storage.readStartup?.())?.discovery?.savedAt;
+
     const alice = keypair();
     const head = (name: string, at: number) =>
       eventDto(
@@ -633,7 +667,7 @@ describe("device-local startup", () => {
       { timeout: 3000 },
     );
     expect(await mirrored()).toEqual([renamed.id]);
-    expect((await storage.readStartup?.())?.discovery?.savedAt).toBe(savedAt);
+    expect(storage.roster?.write).not.toHaveBeenCalled();
   });
 
   /** A live session whose discovery disables verified names on reconnect. */
@@ -829,29 +863,6 @@ describe("device-local startup", () => {
     ).toEqual([0, 30382]);
   });
 
-  it("restores names a previous session loaded", async () => {
-    const storage = disk();
-    const stranger = keypair();
-    const first = setup(storage);
-    await first.owner.restore();
-    const reply = first.query.getMockImplementation();
-    first.query.mockImplementation(async (filters) =>
-      filters.some((filter) => filter.kinds?.includes(0))
-        ? [profile(stranger, { name: "Stranger" })]
-        : (reply?.(filters) ?? []),
-    );
-    await first.owner.session.profiles.ensure([stranger.pubkey]);
-    await vi.waitFor(
-      async () => expect(await storage.readProfiles?.()).toHaveLength(1),
-      { timeout: 3000 },
-    );
-    const next = setup(storage, true);
-    await next.owner.restore();
-    expect(
-      next.owner.session.profiles.snapshot().get(stranger.pubkey)?.name,
-    ).toBe("Stranger");
-  });
-
   it("restores statuses a previous session showed, with the names", async () => {
     const storage = disk();
     const stranger = keypair();
@@ -895,6 +906,9 @@ describe("device-local startup", () => {
     );
     const next = setup(storage, true);
     await next.owner.restore();
+    expect(
+      next.owner.session.profiles.snapshot().get(stranger.pubkey)?.name,
+    ).toBe("Stranger");
     expect(
       next.owner.session.statuses.snapshot().get(stranger.pubkey)?.text,
     ).toBe("Heads down");
@@ -1008,13 +1022,11 @@ describe("device-local startup", () => {
 
   it("reveals the selected head before verifying unrelated history", async () => {
     const storage = disk();
-    const saved = await storage.readStartup?.();
-    if (!saved?.discovery) throw new Error("Missing saved discovery");
-    saved.discovery.events.push(
+    storage.seedRoster([
+      ...discovery,
       roster(relay, "beta", [viewer.pubkey]),
       metadata(relay, "beta", "Beta"),
-    );
-    await storage.writeStartup?.(saved);
+    ]);
     const alpha = (await storage.read())[0];
     if (!alpha) throw new Error("Missing saved head");
     let examinedBeta = false;
@@ -1111,7 +1123,7 @@ describe("device-local startup", () => {
       expect(channels.window("alpha").rows[0]?.content).toBe("fresh"),
     );
     expect(
-      (await storage.readStartup?.())?.discovery?.events.some((event) =>
+      (await storage.roster?.read(relay.pubkey, Date.now()))?.some((event) =>
         (event as RelayEvent).tags.some(
           ([name, value]) => name === "d" && value === "alpha",
         ),
@@ -1130,8 +1142,13 @@ describe("device-local startup", () => {
       query.mockImplementation(async (filters) => {
         if (filters.some((f) => f.kinds?.includes(39002)))
           return membership.promise;
-        if (filters.some((f) => f.ids?.includes(fresh.id) || f.depth_limit))
-          return [fresh];
+        const window = threadWindowQuery(
+          { relay, scope: "https://relay.example", viewer: viewer.pubkey },
+          filters,
+          [fresh],
+        );
+        if (window) return window;
+        if (filters.some((f) => f.ids?.includes(fresh.id))) return [fresh];
         return [];
       });
       const exact = owner.session.thread("alpha", fresh.id, { exact: true });
@@ -1150,7 +1167,10 @@ describe("device-local startup", () => {
       );
       await exact.refresh();
       if (outcome === "confirm") {
-        expect(exact.snapshot().target?.content).toBe("Never saved");
+        expect(exact.snapshot()).toMatchObject({
+          status: "ready",
+          target: { content: "Never saved" },
+        });
         expect(
           (await owner.session.read([{ ids: [fresh.id], limit: 1 }]))[0]?.id,
         ).toBe(fresh.id);
@@ -1167,13 +1187,7 @@ describe("device-local startup", () => {
       roster(relay, "beta", [viewer.pubkey]),
       metadata(relay, "beta", "Beta"),
     ];
-    await storage.writeStartup?.({
-      discovery: {
-        savedAt: Date.now(),
-        relayAuthor: relay.pubkey,
-        events: [...discovery, ...beta],
-      },
-    });
+    storage.seedRoster([...discovery, ...beta]);
     const { owner, channels, query, membership } = setup(storage);
     await owner.restore();
     channels.ensureList();
@@ -1199,6 +1213,172 @@ describe("device-local startup", () => {
       ).toBe(1),
     );
     expect(channels.window("beta").rows).toEqual([]);
+  });
+  it.each([
+    ["a saved roster", false, true],
+    ["a saved roster", false, false],
+    ["an expired saved roster", true, true],
+    ["an expired saved roster", true, false],
+    ["a saved roster that omits it", false, true],
+  ])(
+    "holds a days-old saved head under %s until the relay answers (expired=%s, member=%s)",
+    async (name, expired, member) => {
+      const storage = disk();
+      const beta = [
+        roster(relay, "beta", [viewer.pubkey]),
+        metadata(relay, "beta", "Beta"),
+      ];
+      storage.seedRoster(
+        name.includes("omits") ? beta : [...discovery, ...beta],
+      );
+      if (expired) storage.expireRoster();
+      storage.seedHeads([
+        {
+          channelId: "alpha",
+          savedAt: Date.now() - 3 * 24 * 60 * 60 * 1000,
+          events: head("saved"),
+          profiles: [],
+        },
+      ]);
+      const { owner, channels, query, membership } = setup(storage);
+      const read = deferred<RelayEvent[]>();
+      query.mockImplementation(async (filters) => {
+        if (filters.some((f) => f.kinds?.includes(39002)))
+          return membership.promise;
+        if (filters.some((f) => f["#h"]?.includes("alpha")))
+          return read.promise;
+        return [];
+      });
+      await owner.restore();
+      channels.ensureList();
+      channels.ensure("alpha");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      // Membership a day old at most may not show messages three days old.
+      expect(channels.window("alpha").rows).toEqual([]);
+      expect(
+        channels.list().channels.find((row) => row.id === "alpha")?.preview,
+      ).toBeUndefined();
+      membership.resolve(member ? [...discovery, ...beta] : beta);
+      if (member) {
+        await vi.waitFor(() => {
+          channels.ensure("alpha");
+          expect(channels.window("alpha")).toMatchObject({
+            freshness: "cached",
+            rows: [{ content: "saved" }],
+          });
+        });
+        return;
+      }
+      await vi.waitFor(() => expect(storage.heads()).toEqual([]));
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(channels.window("alpha").rows).toEqual([]);
+    },
+  );
+  it("restores the heads a paged scan confirms with one more disk read", async () => {
+    const storage = disk();
+    const last = tag(pagedRosters.at(-1) as RelayEvent, "d") as string;
+    const beta = roster(relay, "beta", [viewer.pubkey]);
+    storage.seedRoster([beta]);
+    storage.seedHeads(
+      ["alpha", last].map((channelId) => ({
+        channelId,
+        savedAt: Date.now() - 3 * 24 * 60 * 60 * 1000,
+        events: [
+          message(viewer, channelId, "saved", 20),
+          bounds(relay, channelId, "head", {
+            has_more: false,
+            next_cursor: null,
+          }),
+        ],
+        profiles: [],
+      })),
+    );
+    const { owner, channels, query } = setup(storage);
+    query.mockImplementation(async ([filter]) => {
+      if (!filter?.kinds?.includes(39002)) return [];
+      if (filter["#d"]) return [beta];
+      return filter.before_id
+        ? pagedRosters.slice(500)
+        : pagedRosters.slice(0, 500);
+    });
+    await owner.restore();
+    channels.ensureList();
+    await vi.waitFor(() => expect(owner.diagnostics().heads.entries).toBe(2));
+    expect(storage.read).toHaveBeenCalledTimes(2);
+  });
+  it("restores a days-old head when the relay's roster lands while a newer head is still verifying", async () => {
+    const storage = disk();
+    const beta = [
+      roster(relay, "beta", [viewer.pubkey]),
+      metadata(relay, "beta", "Beta"),
+    ];
+    // An initial channel with no saved head lets startup show the list
+    // without waiting for the restore.
+    const gamma = [
+      roster(relay, "gamma", [viewer.pubkey]),
+      metadata(relay, "gamma", "Gamma"),
+    ];
+    const rosters = [...discovery, ...beta, ...gamma];
+    storage.seedRoster(rosters);
+    const recent = message(viewer, "beta", "recent", 20);
+    storage.seedHeads([
+      {
+        channelId: "beta",
+        savedAt: Date.now(),
+        events: [
+          recent,
+          bounds(relay, "beta", "head", { has_more: false, next_cursor: null }),
+        ],
+        profiles: [],
+      },
+      {
+        channelId: "alpha",
+        savedAt: Date.now() - 3 * 24 * 60 * 60 * 1000,
+        events: head("saved"),
+        profiles: [],
+      },
+    ]);
+    const verifying = deferred<void>();
+    let reached = false;
+    const { owner, channels, query, membership } = setup(
+      storage,
+      false,
+      "gamma",
+      false,
+      undefined,
+      async (saved) => {
+        if (saved.some((value) => (value as RelayEvent).id === recent.id)) {
+          reached = true;
+          await verifying.promise;
+        }
+        // No host verifier: the store verifies in JavaScript.
+        throw new Error("unavailable");
+      },
+    );
+    const read = deferred<RelayEvent[]>();
+    query.mockImplementation(async (filters) => {
+      if (filters.some((f) => f.kinds?.includes(39002)))
+        return membership.promise;
+      if (filters.some((f) => f["#h"]?.includes("alpha"))) return read.promise;
+      return [];
+    });
+    void owner.restore();
+    channels.ensureList();
+    // The newer head is held before the older one is reached or opened.
+    await vi.waitFor(() => expect(reached).toBe(true));
+    channels.ensure("alpha");
+    membership.resolve(rosters);
+    await vi.waitFor(() =>
+      expect(channels.list().channels.some((c) => c.cached)).toBe(false),
+    );
+    expect(channels.window("alpha").rows).toEqual([]);
+    verifying.resolve();
+    await vi.waitFor(() =>
+      expect(channels.window("alpha")).toMatchObject({
+        freshness: "cached",
+        rows: [{ content: "saved" }],
+      }),
+    );
   });
   it.each(["confirm", "omit", "deny"])(
     "revalidates demanded cached membership omitted by byte-limited discovery: %s",
@@ -1242,14 +1422,13 @@ describe("device-local startup", () => {
       );
       expect(channels.list().coverage).toBe("partial");
       expect(channels.get?.("alpha")?.cached).toBe(true);
-      // The snapshot write is coalesced behind a short delay.
-      await vi.waitFor(async () =>
-        expect(
-          (await storage.readStartup?.())?.discovery?.events.some((e) =>
-            (e as RelayEvent).tags.some(([k, v]) => k === "d" && v === "alpha"),
-          ),
-        ).toBe(false),
-      );
+      // Partial discovery must leave the saved roster available offline.
+      await vi.waitFor(() => expect(storage.roster?.write).toHaveBeenCalled());
+      expect(
+        (await storage.roster?.read(relay.pubkey, Date.now()))?.some(
+          (event) => tag(event as RelayEvent, "d") === "alpha",
+        ),
+      ).toBe(true);
       channels.ensure("alpha");
       channels.refresh?.("alpha");
       channels.loadOlder("alpha");
@@ -1343,10 +1522,47 @@ describe("device-local startup", () => {
       await vi.waitFor(() => expect(channels.list().channels).toEqual([]));
       expect(channels.window("alpha").rows).toEqual([]);
       expect(await storage.read()).toEqual([]);
-      const saved = await storage.readStartup?.();
-      expect(saved?.discovery?.events ?? []).toEqual([]);
+      expect(await storage.roster?.read(relay.pubkey, Date.now())).toEqual([]);
     },
   );
+  it("restores unchanged sidebar preferences refreshed after a roster denial", async () => {
+    const storage = disk();
+    const owner = createRelaySession(
+      {
+        viewer: viewer.pubkey,
+        relayAuthor: relay.pubkey,
+        async query(filters: readonly ReadFilter[]) {
+          if (filters.some((filter) => filter.kinds?.includes(39002)))
+            throw new ReadError("denied", "Removed");
+          return [];
+        },
+        media: () => undefined,
+        decodeSidebarPreferences: async () => preferences,
+      },
+      { persistence: storage, prepared: true },
+    );
+    owners.push(owner);
+    await owner.restore();
+    await owner.session.sidebarPreferences.refresh();
+    expect(storage.writeStartup).toHaveBeenCalledWith({
+      preferences: { savedAt: expect.any(Number), data: preferences },
+    });
+
+    owner.session.channels.ensureList();
+    await vi.waitFor(() =>
+      expect(owner.session.channels.list().status).toBe("error"),
+    );
+    expect(await storage.readStartup?.()).toBeUndefined();
+    await owner.session.sidebarPreferences.refresh();
+
+    const offline = setup(storage, true);
+    await offline.owner.restore();
+    expect(offline.owner.session.sidebarPreferences.snapshot()).toMatchObject({
+      cached: true,
+      data: preferences,
+    });
+    expect(offline.channels.list().channels).toEqual([]);
+  });
   it("transient discovery failure retains the readable snapshot for deliberate retry", async () => {
     const { owner, channels, membership, query } = setup();
     await owner.restore();
@@ -1358,34 +1574,26 @@ describe("device-local startup", () => {
     expect(channels.list().channels[0]?.cached).toBe(true);
     expect(channels.window("alpha").rows[0]?.content).toBe("saved");
   });
-  it.each(["tampered", "expired", "other-relay"])(
-    "ignores %s discovery without blocking fresh reads",
-    async (mode) => {
-      const storage = disk();
-      const saved = await storage.readStartup?.();
-      if (!saved?.discovery) throw new Error("Missing saved discovery");
-      if (mode === "tampered")
-        saved.discovery.events[0] = { ...discovery[0], content: "tampered" };
-      if (mode === "expired") saved.discovery.savedAt -= 86_400_001;
-      if (mode === "other-relay")
-        saved.discovery.relayAuthor = keypair().pubkey;
-      await storage.writeStartup?.(saved);
-      const { owner, channels, membership, query } = setup(storage);
-      await owner.restore();
-      expect(channels.list().channels).toEqual([]);
-      channels.ensureList();
-      await vi.waitFor(() => expect(query).toHaveBeenCalledTimes(1));
-      membership.resolve(discovery);
-      await vi.waitFor(() =>
-        expect(channels.list().channels[0]?.name).toBe("Alpha"),
-      );
-    },
-  );
+  it("ignores a tampered saved roster without blocking fresh reads", async () => {
+    const storage = disk();
+    storage.seedRoster([{ ...discovery[0], content: "tampered" }]);
+    const { owner, channels, membership, query } = setup(storage);
+    await owner.restore();
+    expect(channels.list().channels).toEqual([]);
+    channels.ensureList();
+    await vi.waitFor(() => expect(query).toHaveBeenCalledTimes(1));
+    membership.resolve(discovery);
+    await vi.waitFor(() =>
+      expect(channels.list().channels[0]?.name).toBe("Alpha"),
+    );
+  });
   it.each(["disk read", "host verification"])(
     "fresh authority wins over a late %s",
     async (stage) => {
       const storage = disk();
-      const saved = await storage.readStartup?.();
+      const cache = storage.roster;
+      if (!cache) throw new Error("Missing roster cache");
+      const saved = await cache.read(relay.pubkey, Date.now());
       const delayed = deferred<void>();
       let started = false;
       const wait = async () => {
@@ -1393,7 +1601,7 @@ describe("device-local startup", () => {
         await delayed.promise;
       };
       if (stage === "disk read")
-        storage.readStartup = async () => {
+        cache.read = async () => {
           await wait();
           return saved;
         };
@@ -1433,7 +1641,9 @@ describe("device-local startup", () => {
     "a pending %s cannot restore saved rosters after %s",
     async (stage, action) => {
       const storage = disk();
-      const saved = await storage.readStartup?.();
+      const cache = storage.roster;
+      if (!cache) throw new Error("Missing roster cache");
+      const saved = await cache.read(relay.pubkey, Date.now());
       const delayed = deferred<void>();
       let started = false;
       const wait = async () => {
@@ -1441,7 +1651,7 @@ describe("device-local startup", () => {
         await delayed.promise;
       };
       if (stage === "disk read")
-        storage.readStartup = async () => {
+        cache.read = async () => {
           await wait();
           return saved;
         };
@@ -1492,8 +1702,8 @@ describe("device-local startup", () => {
     state.accept(roster(relay, "alpha", [viewer.pubkey], 19));
     expect(state.canParticipate("alpha")).toBe(false);
     expect(
-      state
-        .savedEvents()
+      Array.from(state.savedChannels().values(), ({ events }) => events)
+        .flat()
         .map((event) => event.tags.find(([key]) => key === "d")?.[1]),
     ).toEqual(["beta"]);
   });

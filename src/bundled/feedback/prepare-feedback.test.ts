@@ -14,7 +14,7 @@ it("prepares metadata-bearing feedback PNG without forwarding private text chunk
   const input = new File(
     [
       new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
-      chunk("IHDR", new Uint8Array(13)),
+      chunk("IHDR", new Uint8Array([0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0])),
       chunk("tEXt", enc.encode("buzz_agent_snapshot\0PRIVATE")),
       chunk("IDAT", new Uint8Array([1])),
       chunk("IEND", new Uint8Array()),

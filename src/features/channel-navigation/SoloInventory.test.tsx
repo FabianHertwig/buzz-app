@@ -33,6 +33,11 @@ import {
   scope,
   viewer,
 } from "../../app/shell/sidebar-testing";
+
+// The once-per-device sidebar tour is covered by its own tests.
+vi.mock("../../bundled/channels/SidebarTour", () => ({
+  SidebarTour: () => null,
+}));
 stubAvatarBrowserApis();
 const rowOwners: Context[] = [];
 afterEach(async () => {
@@ -304,7 +309,7 @@ it.each(["throw", "invalid", "descendant", "disable"])(
   },
 );
 
-it("reports the saved Solo workspace id rather than its drag target key", async () => {
+it("reports the saved Solo workspace id rather than its drag target key, and which chat is open", async () => {
   const seen = vi.fn();
   const plugin = await contributedRows({
     version: 1,
@@ -335,10 +340,15 @@ it("reports the saved Solo workspace id rather than its drag target key", async 
   seen.mockClear();
   f.replaceSession();
   expect(seen).toHaveBeenCalledWith(
-    expect.objectContaining({ id, kind: "solo", sectionKey: "work" }),
+    expect.objectContaining({
+      id,
+      kind: "solo",
+      sectionKey: "work",
+      selected: false,
+    }),
   );
   expect(seen).toHaveBeenCalledWith(
-    expect.objectContaining({ id: other, sectionKey: "" }),
+    expect.objectContaining({ id: other, sectionKey: "", selected: true }),
   );
 });
 
@@ -539,7 +549,8 @@ it("offers unread thread navigation and mark-read through the shared activity po
   );
   await user.click(
     within(popup).getByRole("button", {
-      name: "Open unread thread from Owned Agent: Needs review",
+      name: "Open unread thread from Owned Agent",
+      description: "Needs review",
     }),
   );
   expect(f.open).toHaveBeenLastCalledWith(
@@ -575,7 +586,8 @@ it("opens an unread mention from the shared activity popover at its message, wit
     within(
       screen.getByRole("dialog", { name: "Activity in Planning" }),
     ).getByRole("button", {
-      name: "Open unread mention from Owned Agent: Can you sign off?",
+      name: "Open unread mention from Owned Agent",
+      description: "Can you sign off?",
     }),
   );
   expect(f.open).toHaveBeenLastCalledWith(
@@ -658,14 +670,14 @@ it.each([
   { observedCount: 1, attentionCount: 1 },
   { observedCount: 1, attentionCount: 0 },
 ])(
-  "bolds a Solo chat for any unread message, without an attention dot ($observedCount unread, $attentionCount attention)",
+  "bolds a Solo chat for any unread message, without a needs-you cue ($observedCount unread, $attentionCount attention)",
   (counts) => {
     const f = fixture(false, false, undefined, counts);
     const row = screen.getByRole("button", { name: /^Planning/ });
     expect(
       row.querySelector('[data-channel-unread-title="true"]'),
     ).toBeInTheDocument();
-    expect(row.querySelector("[data-channel-priority]")).toBeNull();
+    expect(row.querySelector("[data-channel-needs-you]")).toBeNull();
     f.clearUnread();
     expect(row.querySelector('[data-channel-unread-title="true"]')).toBeNull();
   },

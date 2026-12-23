@@ -75,9 +75,15 @@ const patch = [
 ].join("\n");
 const calls: Parameters<GitHubDiff>[0][] = [];
 (window as unknown as { diffCalls: typeof calls }).diffCalls = calls;
+const rawPatch = [
+  "diff --git a/assets/data.bin b/assets/data.bin",
+  `Binary files a/assets/data.bin and b/assets/data.bin differ (${"x".repeat(300)})`,
+  "",
+].join("\n");
+const useRaw = new URLSearchParams(location.search).has("raw");
 const diff: GitHubDiff = async (pull) => {
   calls.push(pull);
-  return patch;
+  return useRaw ? rawPatch : patch;
 };
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing root");

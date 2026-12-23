@@ -1,4 +1,5 @@
-import type { ReactNode } from "react";
+import type { ReactNode, ComponentProps } from "react";
+import { node, pluginProps, str } from "../plugin-props";
 
 /**
  * A short, read-only value in running text, such as the model a setting
@@ -32,3 +33,10 @@ export function ValueChip({
     </span>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof ValueChip>>()({
+  icon: node,
+  label: str,
+  title: str,
+  children: node,
+});

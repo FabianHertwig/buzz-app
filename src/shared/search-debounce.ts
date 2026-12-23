@@ -10,15 +10,15 @@ export function searchable(text: string) {
   return text.trim().length >= SEARCH_MIN_CHARS;
 }
 
-/** The shortest last word a message search sends to the relay. The relay
- * matches that word as a prefix and ranks every match, so it answers a
- * shorter one with no hits rather than rank most of the community. */
-export const MESSAGE_SEARCH_MIN_CHARS = 3;
+/** The shortest last word the relay's prefix search matches for messages and
+ * verified profile names. It answers a shorter one with no hits rather than
+ * rank most of what it indexes. Profile names match from one character. */
+export const PREFIX_SEARCH_MIN_CHARS = 3;
 
-/** Whether the last word of typed `text` is long enough to search messages. */
-export function messageSearchable(text: string) {
+/** Whether the last word of typed `text` is long enough for prefix search. */
+export function prefixSearchable(text: string) {
   const last = text.trim().split(/\s+/).at(-1) ?? "";
-  return [...last].length >= MESSAGE_SEARCH_MIN_CHARS;
+  return [...last].length >= PREFIX_SEARCH_MIN_CHARS;
 }
 
 /** Runs `search` once typing pauses. Call the returned cleanup from the

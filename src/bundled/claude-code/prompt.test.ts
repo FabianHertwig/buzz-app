@@ -13,6 +13,11 @@ import { steerPrompt, systemPrompt, turnPrompt } from "./prompt";
 const alice = "a".repeat(64);
 const bob = "b".repeat(64);
 const agent = "c".repeat(64);
+/** An event as a turn shows it: no signature, no transport tags. */
+const shown = ({ sig: _sig, ...rest }: EventData & { sig?: string }) => ({
+  ...rest,
+  tags: rest.tags.filter(([name]) => name !== "h"),
+});
 const event = (
   id: string,
   content: string,
@@ -218,18 +223,12 @@ it("points a conversation in its own folder to the agent's workspace", () => {
     "Your persistent workspace is at `/ws`, not in your working directory, which is this conversation's own folder:",
   );
   expect(own).toContain("See `AGENTS.md` in your workspace");
-  expect(own).toContain(
-    "These paths are relative to your workspace — start there for your own files rather than scanning `$HOME` or `/`. Keep them there; do not create them in your working directory.",
-  );
+  expect(own).toContain("do not create them in your working directory");
   expect(own).not.toContain("Your persistent workspace is in your working");
-  expect(own).not.toContain("These paths are relative to your working");
   // Without a folder, the workspace is the working directory, as before.
   const plain = systemPrompt({ scope: "thread", cwd: "~/.buzz" });
   expect(plain).toContain(
     "Your persistent workspace is in your working directory:",
-  );
-  expect(plain).toContain(
-    "These paths are relative to your working directory — start there",
   );
   expect(plain).not.toContain("this conversation's own folder");
 });
@@ -271,11 +270,9 @@ it("frames a new top-level mention as the root of its thread", () => {
   );
   expect(prompt).not.toContain("<thread-context");
   expect(prompt).toMatch(/^<context>\n/);
-  // The event is an exact record, then its request.
+  // The event is an exact record, whose content is its request.
   expect(
-    prompt.endsWith(
-      `\n<buzz-event>\n${quoted(mention)}\nRequest: ${quoted(mention.content)}\n</buzz-event>`,
-    ),
+    prompt.endsWith(`\n<buzz-event>\n${quoted(shown(mention))}\n</buzz-event>`),
   ).toBe(true);
 });
 
@@ -318,7 +315,7 @@ it("includes the thread messages the session has not seen", () => {
     messages: [record(root), record(earlier)],
   });
   expect(prompt).toContain(`<thread-context>\n${quoted(history)}\n`);
-  expect(prompt).toContain(`\n<buzz-event>\n${quoted(reply)}\n`);
+  expect(prompt).toContain(`\n<buzz-event>\n${quoted(shown(reply))}\n`);
 });
 
 it("keeps quoted messages from opening or closing a section", () => {

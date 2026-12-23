@@ -8,6 +8,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -33,6 +34,7 @@ import {
   MenuIcon,
   MenuItem,
   MenuSeparator,
+  useValueAtMenuOpen,
 } from "../../shared/design-system/ui/Menu";
 import { ToastNotice } from "../../shared/design-system/ui/Toast";
 import { DotsThreeIcon } from "../../shared/design-system/icons";
@@ -45,10 +47,12 @@ import {
   recoverSidebarFocus,
 } from "./sidebar-focus-recovery";
 import { soloSuccessor } from "./solo-successor";
+import { HeldMenuActions, offeredAction } from "./HeldMenuActions";
 import type {
   SoloCardProps,
   SoloConversationLinkProps,
   SoloConversationProps,
+  SoloRegionAction,
 } from "./solo-navigation-contract";
 import rowStyles from "../../bundled/channels/SoloWorkspaces.module.css";
 import styles from "./SoloDestination.module.css";
@@ -71,6 +75,8 @@ export const RegionDestinationContext = createContext<
 
 type ConversationState = Readonly<{
   channel: ChannelSummary;
+  rowId?: string | undefined;
+  wholeChannel: boolean;
   selected: boolean;
   menu: ReactNode;
   open(): void;
@@ -88,14 +94,13 @@ const ConversationContext = createContext<ConversationState | undefined>(
 export function RegionConversation(props: SoloConversationProps) {
   const context = useContext(RegionDestinationContext);
   const handoff = useChannelNavigation();
+  const instanceId = useId();
   const root = useRef<HTMLDivElement>(null);
   const restoreRename = useRef(false);
-  const afterClose = useRef<() => void>(undefined);
-  const chosen = useRef(false);
+  const chosen = useRef<SoloRegionAction>(undefined);
   const chosenItem = useRef<HTMLElement>(null);
   const openMenu = useCallback(() => {
-    afterClose.current = undefined;
-    chosen.current = false;
+    chosen.current = undefined;
     chosenItem.current = null;
   }, []);
   useLayoutEffect(() => openMenu, [openMenu]);
@@ -169,39 +174,20 @@ export function RegionConversation(props: SoloConversationProps) {
             : undefined
         }
       />
-      {!!props.menuActions?.length && (
-        <>
-          <MenuSeparator />
-          <MenuGroup>
-            {props.menuActions.map((action) => (
-              <MenuItem
-                key={action.id}
-                onClick={(event) => {
-                  chosen.current = true;
-                  chosenItem.current = event.currentTarget;
-                  afterClose.current = () => {
-                    if (!active()) return;
-                    try {
-                      void Promise.resolve(action.onSelect()).catch(() => {
-                        if (active()) setError("The action could not run.");
-                      });
-                    } catch {
-                      setError("The action could not run.");
-                    }
-                  };
-                }}
-              >
-                <MenuIcon>{action.icon}</MenuIcon>
-                {action.label}
-              </MenuItem>
-            ))}
-          </MenuGroup>
-        </>
-      )}
+      <PluginMenuActions
+        actions={props.menuActions}
+        choose={(action, item) => {
+          chosen.current = action;
+          chosenItem.current = item;
+        }}
+      />
     </>
   );
+  const sourceSelected = props.selected !== undefined;
   const state: ConversationState = {
     channel,
+    rowId: sourceSelected ? `solo-destination:${instanceId}` : undefined,
+    wholeChannel: !sourceSelected,
     selected: props.selected ?? current === channel.id,
     menu,
     open() {
@@ -226,9 +212,9 @@ export function RegionConversation(props: SoloConversationProps) {
     openMenu,
     closeMenu(popup) {
       if (!popup?.contains(chosenItem.current)) return;
-      const action = afterClose.current;
-      afterClose.current = undefined;
-      if (!action || !root.current?.isConnected || !active()) return;
+      const choice = chosen.current;
+      chosenItem.current = null;
+      if (!choice || !root.current?.isConnected || !active()) return;
       const current = document.activeElement;
       if (
         current !== document.body &&
@@ -237,7 +223,16 @@ export function RegionConversation(props: SoloConversationProps) {
       )
         return;
       (focusTarget() || undefined)?.focus({ preventScroll: true });
-      action();
+      // The plugin can withdraw the action while the menu closes.
+      const action = offeredAction(props.menuActions, choice);
+      if (!action) return;
+      try {
+        void Promise.resolve(action.onSelect()).catch(() => {
+          if (active()) setError("The action could not run.");
+        });
+      } catch {
+        setError("The action could not run.");
+      }
     },
   };
   return (
@@ -290,6 +285,35 @@ export function RegionConversation(props: SoloConversationProps) {
   );
 }
 
+function PluginMenuActions({
+  actions,
+  choose,
+}: {
+  actions: readonly SoloRegionAction[] | undefined;
+  choose(action: SoloRegionAction, item: HTMLElement): void;
+}) {
+  if (!useValueAtMenuOpen(actions)?.length) return null;
+  return (
+    <>
+      <MenuSeparator />
+      <MenuGroup>
+        <HeldMenuActions actions={actions}>
+          {(saved, offered) => (
+            <MenuItem
+              key={saved.id}
+              disabled={!offered}
+              onClick={(event) => choose(saved, event.currentTarget)}
+            >
+              <MenuIcon>{saved.icon}</MenuIcon>
+              {saved.label}
+            </MenuItem>
+          )}
+        </HeldMenuActions>
+      </MenuGroup>
+    </>
+  );
+}
+
 function ConversationLink(props: SoloConversationLinkProps) {
   const state = useContext(ConversationContext);
   const context = useContext(RegionDestinationContext);
@@ -306,7 +330,15 @@ function ConversationLink(props: SoloConversationLinkProps) {
   if (!state) return null;
   return (
     <NavigationItem
-      {...(primary ? { "data-solo-destination-id": state.channel.id } : {})}
+      {...(primary
+        ? {
+            "data-solo-destination-id": state.channel.id,
+            "data-sidebar-row-id": state.rowId,
+            "data-sidebar-channel-id": state.wholeChannel
+              ? state.channel.id
+              : undefined,
+          }
+        : {})}
       aria-label={props["aria-label"]}
       aria-describedby={props["aria-describedby"]}
       label={
@@ -409,7 +441,8 @@ function ConversationActions() {
       />
       <MenuPopup
         aria-label={`Actions for ${state.channel.name}`}
-        align="end"
+        side="right"
+        align="start"
         ref={(element) => {
           if (element) popup.current = element;
         }}
@@ -482,6 +515,7 @@ export function RecoveryDestination({ channelId }: { channelId: string }) {
     <div data-solo-destination-root={channelId} {...focusProps}>
       <NavigationItem
         data-solo-destination-id={channelId}
+        data-sidebar-channel-id={channelId}
         label={channel.name}
         selected={context.current === channelId}
         trailing={

@@ -13,6 +13,7 @@ import { DocsUiProvider } from "./ui";
 import { docsFixture } from "./testing";
 import { createDocsWorkspace } from "./workspace";
 import type { RelaySession } from "../../features/relay/session";
+import { createImagePreference } from "./image-preference";
 
 const contexts: Context[] = [];
 const workspaces: {
@@ -71,12 +72,24 @@ export function render(node: ReactNode, options?: RenderOptions) {
   });
   const conversation = new ConversationService(ctx);
   const panels = new PanelsService(ctx);
-  return renderReact(node, {
-    ...options,
-    wrapper: ({ children }) => (
-      <DocsUiProvider value={{ conversation: conversation.ui, panels }}>
-        {children}
-      </DocsUiProvider>
-    ),
-  });
+  const imagePreference = createImagePreference();
+  ctx.effect(() => imagePreference.dispose);
+  return {
+    ...renderReact(node, {
+      ...options,
+      wrapper: ({ children }) => (
+        <DocsUiProvider
+          value={{
+            conversation: conversation.ui,
+            panels,
+            imagePreference,
+            openImageSettings: () => {},
+          }}
+        >
+          {children}
+        </DocsUiProvider>
+      ),
+    }),
+    imagePreference,
+  };
 }

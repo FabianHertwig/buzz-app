@@ -23,6 +23,7 @@ import {
   QuotesIcon,
 } from "../../shared/design-system/icons";
 import { behindActiveOverlay } from "../../shared/design-system/overlayLayer";
+import { focusMovedAwayFromPopup } from "../../shared/design-system/ui/finalFocus";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
   ContextMenuRoot,
@@ -32,7 +33,7 @@ import {
   MenuPopup,
   MenuItem,
   MenuIcon,
-  MenuSeparator,
+  MenuSection,
   type MenuPosition,
 } from "../../shared/design-system/ui/Menu";
 import { ToastNotice } from "../../shared/design-system/ui/Toast";
@@ -71,6 +72,11 @@ const selectionHolds = ({ target, clientX: x, clientY: y }: MouseEvent) => {
 const keepsNativeMenu = (target: EventTarget, selected?: boolean) =>
   selected || (target instanceof Element && !!target.closest(nativeMenuTarget));
 
+/** The message menu's groups, in display order, after any text-selection
+ * items. `primary` holds the most important items, so it comes first. A
+ * divider separates the groups that have items. */
+export type MessageMenuGroup = "primary" | "share" | "edit" | "more" | "report";
+
 type Props = {
   /** A coordination row is the context-menu target instead of a toolbar. */
   children?: ReactElement | undefined;
@@ -78,19 +84,26 @@ type Props = {
    * place, as ⋯ does, and Forward returns to ⋯. */
   withToolbar?: boolean | undefined;
   rowRef?: RefObject<HTMLDivElement | null>;
+  actionHeaderRef?: RefObject<HTMLElement | null> | undefined;
   messageId?: string;
   menuTriggerRef?: RefObject<HTMLButtonElement | null>;
-  onSendToChannel?: (() => void) | undefined;
+  onSendToChannel?: (() => unknown) | undefined;
+  /** The reply already shows in its channel. Read whenever the menu renders,
+   * so a copy sent since the row rendered hides Send to channel. */
+  inChannel?: (() => boolean) | undefined;
   onReply?: (() => void) | undefined;
   onForward?: (() => void) | undefined;
   replyDisabled?: boolean | undefined;
   link?: string | undefined;
   copyText(): string;
+  /** This app's clipboard HTML for Copy message, when its plain text alone
+   * would paste differently. */
+  copyHtml?: (() => string | undefined) | undefined;
   quickControls?: ReactNode;
   toolbarItems?: ReactNode;
-  /** Menu items rendered above the built-in actions. */
-  leadingItems?: ReactNode;
-  overflowItems?: ReactNode;
+  /** Menu items by group. `share` sits between the group's built-in reply
+   * and forward items and its copy items, which end the group. */
+  menuItems?: Partial<Record<MessageMenuGroup, ReactNode>> | undefined;
 };
 
 // A Base UI context menu on every message row made list renders and scrolling
@@ -192,18 +205,20 @@ function MessageActionBarControls({
   children,
   withToolbar,
   onSendToChannel,
+  inChannel,
   onReply,
   onForward,
   replyDisabled,
   link,
   copyText,
+  copyHtml,
   quickControls,
   toolbarItems,
-  leadingItems,
-  overflowItems,
+  menuItems,
   messageId,
   menuTriggerRef,
   rowRef,
+  actionHeaderRef,
   host,
 }: Props & {
   /** A list's menu: selects the row under a press and releases it on close. */
@@ -231,6 +246,7 @@ function MessageActionBarControls({
     // and is seen out wherever the pointer or focus goes meanwhile. A refused
     // write releases it: the toast reports that. A menu copy never holds it.
     open || toolbarLink.pending || toolbarLink.copied,
+    actionHeaderRef,
   );
   const [copying, setCopying] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean }>();
@@ -275,6 +291,7 @@ function MessageActionBarControls({
     useRef<ReturnType<typeof captureSelectedQuote>>(undefined);
   const ownTrigger = useRef<HTMLButtonElement>(null);
   const trigger = menuTriggerRef ?? ownTrigger;
+  const popupRef = useRef<HTMLDivElement | null>(null);
   /** A menu item closes, so a toast naming `label` confirms its copy. The
    * toolbar's Copy link stays in view and passes no label: its own icon shows
    * the copy. A refusal raises a toast either way. */
@@ -308,20 +325,29 @@ function MessageActionBarControls({
   };
   const popup = (
     <MenuPopup
+      ref={(element) => {
+        if (element) popupRef.current = element;
+      }}
       align={children ? "start" : "end"}
       anchor={contextAnchor}
       data-message-id={messageId}
       // The shared popup preserves moved focus; retirement also revokes
       // return-focus ownership, including a retained hidden source row.
-      finalFocus={() =>
-        live.current && !handingOffFocus
-          ? children
-            ? contextFocus.current?.isConnected
-              ? contextFocus.current
-              : false
-            : !openedByPointer
-          : false
-      }
+      finalFocus={() => {
+        if (!live.current || handingOffFocus) return false;
+        if (!children) return !openedByPointer;
+        const target = contextFocus.current;
+        if (!target?.isConnected) return false;
+        // Base UI refines a landing to its first tabbable descendant, which
+        // would move a selected message's focus to its author. Unless the
+        // close moved focus elsewhere, the message takes it back itself.
+        if (rowRef?.current && target === rowRef.current) {
+          if (!focusMovedAwayFromPopup(popupRef.current, target))
+            target.focus({ preventScroll: true });
+          return false;
+        }
+        return target;
+      }}
     >
       <AfterMenuClose.Provider
         value={(action) => {
@@ -329,136 +355,145 @@ function MessageActionBarControls({
           afterClose.current = action;
         }}
       >
-        {selection && (
-          <>
+        <MenuSection>
+          {selection && (
+            <>
+              <MenuItem
+                disabled={copying}
+                onClick={() =>
+                  void copy(() => selection.text, "Text", selection.html)
+                }
+              >
+                <MenuIcon>
+                  <CopyIcon />
+                </MenuIcon>
+                Copy highlight
+              </MenuItem>
+              <MenuItem
+                onClick={() => {
+                  setHandingOffFocus(true);
+                  afterClose.current = () => {
+                    if (!quoteSelection(selection)) {
+                      const target = contextFocus.current;
+                      if (target?.isConnected)
+                        target.focus({ preventScroll: true });
+                      setNotice({
+                        text: "Couldn’t quote. Select the text and try again.",
+                        error: true,
+                      });
+                    }
+                  };
+                }}
+              >
+                <MenuIcon>
+                  <QuotesIcon />
+                </MenuIcon>
+                Quote highlight
+              </MenuItem>
+              {contextLink && (
+                <MenuItem
+                  disabled={copying}
+                  onClick={() => void copy(() => contextLink, "Link URL")}
+                >
+                  <MenuIcon>
+                    <LinkIcon />
+                  </MenuIcon>
+                  Copy link URL
+                </MenuItem>
+              )}
+            </>
+          )}
+        </MenuSection>
+        <MenuSection>{menuItems?.primary}</MenuSection>
+        <MenuSection>
+          {children && onReply && (
             <MenuItem
-              disabled={copying}
-              onClick={() =>
-                void copy(() => selection.text, "Text", selection.html)
-              }
-            >
-              <MenuIcon>
-                <CopyIcon />
-              </MenuIcon>
-              Copy highlight
-            </MenuItem>
-            <MenuItem
+              disabled={replyDisabled}
               onClick={() => {
                 setHandingOffFocus(true);
+                afterClose.current = onReply;
+              }}
+            >
+              <MenuIcon>
+                <ThreadIcon />
+              </MenuIcon>
+              Reply
+            </MenuItem>
+          )}
+          {onForward && (
+            <MenuItem
+              disabled={!link}
+              title={!link ? "Message link unavailable" : undefined}
+              onClick={() => {
+                setHandingOffFocus(true);
+                // Forward returns focus to what is focused when it opens. So
+                // focus this menu's target first (⋯, however it opened, or the
+                // context menu's target); a press need not have focused ⋯.
                 afterClose.current = () => {
-                  if (!quoteSelection(selection)) {
-                    const target = contextFocus.current;
-                    if (target?.isConnected)
-                      target.focus({ preventScroll: true });
-                    setNotice({
-                      text: "Couldn’t quote. Select the text and try again.",
-                      error: true,
-                    });
-                  }
+                  const target =
+                    (children && contextFocus.current) || trigger.current;
+                  if (target?.isConnected)
+                    target.focus({ preventScroll: true });
+                  onForward();
                 };
               }}
             >
               <MenuIcon>
-                <QuotesIcon />
+                <ForwardIcon />
               </MenuIcon>
-              Quote highlight
+              Forward message
             </MenuItem>
-            {contextLink && (
-              <MenuItem
-                disabled={copying}
-                onClick={() => void copy(() => contextLink, "Link URL")}
-              >
-                <MenuIcon>
-                  <LinkIcon />
-                </MenuIcon>
-                Copy link URL
-              </MenuItem>
-            )}
-            <MenuSeparator />
-          </>
-        )}
-        {leadingItems}
-        <MenuItem
-          disabled={copying}
-          onClick={() => void copy(copyText, "Message")}
-        >
-          <MenuIcon>
-            <CopyIcon />
-          </MenuIcon>
-          Copy message
-        </MenuItem>
-        {onSendToChannel && (
+          )}
+          {onSendToChannel && !inChannel?.() && (
+            <MenuItem
+              onClick={() => {
+                const failed = (error: unknown) =>
+                  setNotice({
+                    text:
+                      error instanceof Error
+                        ? error.message
+                        : "Couldn’t send to channel",
+                    error: true,
+                  });
+                try {
+                  void Promise.resolve(onSendToChannel()).catch(failed);
+                  setNotice({ text: "Sending to channel", error: false });
+                } catch (error) {
+                  failed(error);
+                }
+              }}
+            >
+              <MenuIcon>
+                <HashArrowInIcon />
+              </MenuIcon>
+              Send to channel
+            </MenuItem>
+          )}
+          {menuItems?.share}
           <MenuItem
+            disabled={copying}
+            onClick={() => void copy(copyText, "Message", copyHtml?.())}
+          >
+            <MenuIcon>
+              <CopyIcon />
+            </MenuIcon>
+            Copy message
+          </MenuItem>
+          <MenuItem
+            disabled={!link || copying}
             onClick={() => {
-              try {
-                onSendToChannel();
-                setNotice({ text: "Sending to channel", error: false });
-              } catch (error) {
-                setNotice({
-                  text:
-                    error instanceof Error
-                      ? error.message
-                      : "Couldn’t send to channel",
-                  error: true,
-                });
-              }
+              if (link) void copy(() => link, "Link");
             }}
           >
             <MenuIcon>
-              <HashArrowInIcon />
+              <LinkIcon />
             </MenuIcon>
-            Send to channel
+            {contextLink ? "Copy message link" : "Copy link"}
           </MenuItem>
-        )}
-        {children && onReply && (
-          <MenuItem
-            disabled={replyDisabled}
-            onClick={() => {
-              setHandingOffFocus(true);
-              afterClose.current = onReply;
-            }}
-          >
-            <MenuIcon>
-              <ThreadIcon />
-            </MenuIcon>
-            Reply
-          </MenuItem>
-        )}
-        <MenuItem
-          disabled={!link || copying}
-          onClick={() => {
-            if (link) void copy(() => link, "Link");
-          }}
-        >
-          <MenuIcon>
-            <LinkIcon />
-          </MenuIcon>
-          {contextLink ? "Copy message link" : "Copy link"}
-        </MenuItem>
-        {onForward && (
-          <MenuItem
-            disabled={!link}
-            title={!link ? "Message link unavailable" : undefined}
-            onClick={() => {
-              setHandingOffFocus(true);
-              // Forward returns focus to what is focused when it opens. So
-              // focus this menu's target first (⋯, however it opened, or the
-              // context menu's target); a press need not have focused ⋯.
-              afterClose.current = () => {
-                const target =
-                  (children && contextFocus.current) || trigger.current;
-                if (target?.isConnected) target.focus({ preventScroll: true });
-                onForward();
-              };
-            }}
-          >
-            <MenuIcon>
-              <ForwardIcon />
-            </MenuIcon>
-            Forward message
-          </MenuItem>
-        )}
-        {overflowItems}
+        </MenuSection>
+        <MenuSection>{menuItems?.edit}</MenuSection>
+        <MenuSection>{menuItems?.more}</MenuSection>
+        <MenuSection>{menuItems?.report}</MenuSection>
       </AfterMenuClose.Provider>
     </MenuPopup>
   );
@@ -607,6 +642,7 @@ function MessageActionBarControls({
                 contextFocus.current = event.target as HTMLElement;
                 setContextAnchor(contextFocus.current);
                 setHandingOffFocus(false);
+                afterClose.current = undefined;
                 setOpen(true);
               }
             }}
@@ -667,6 +703,8 @@ function MessageActionBarControls({
                   setContextLink(undefined);
                   if (quote) contextFocus.current = quote.element;
                   setHandingOffFocus(false);
+                  // A reopen cancels the closing menu's completion, and its item.
+                  afterClose.current = undefined;
                   // Base UI opens on mousedown, so a real pointer press carries a
                   // click count; keyboard and assistive presses arrive as a click
                   // with 0.

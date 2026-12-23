@@ -18,12 +18,20 @@ import {
 } from "./targets";
 import type { RelayData, RelaySnapshot } from "../relay/service";
 
+export type PageReloadHandler = () => boolean;
+
 export type PageNavigation = Readonly<{
   entryId: string;
+  /** This opening of the visit. Opening the shown visit again gets a new ID; a
+   * session rebinding the same opening keeps it. */
+  openingId: string;
   target: OpenTarget;
   signal: AbortSignal;
   /** Suppress destination autofocus when the opening control retains focus. */
   focus?: NavigationFocus;
+  /** The person has clicked or pressed a key since this opening began, so
+   * focus is theirs: a request made once its target is ready leaves it. */
+  interrupted?: boolean;
   /** Back/Forward returned to this visit. A consumer that kept its state may
    * restore it rather than replay the visit's opening. */
   traversal?: true;
@@ -43,6 +51,13 @@ export type PageNavigation = Readonly<{
    * back to; then the next page opened from it takes its place in history.
    * Returns the unregister function. */
   passThrough(passes: () => boolean): () => void;
+  /** Handle an explicit Reload Buzz request while this page is the visible,
+   * uncovered surface. Return `true` synchronously to consume the reload;
+   * returning `false` (or throwing) falls back to ordinary community reload.
+   * Handlers on the active presentation run newest-first until one returns
+   * `true`. Automatically unregistered when this presentation is revoked or
+   * disposed. Returns an idempotent unregister function. */
+  onReload?(handler: PageReloadHandler): () => void;
   complete(
     result: Extract<OpenResult, { status: "opened" | "failed" }>,
   ): boolean;
@@ -72,15 +87,38 @@ declare module "@deepseek-ai/cordis" {
 export function provideNavigation(
   ctx: Context,
   host = typeof window === "undefined" ? undefined : window,
+  normalizeOpen?: (target: OpenTarget) => OpenTarget | undefined,
 ) {
   const controller = createNavigationController(
     host ? createBrowserHistory(host) : createMemoryHistory(),
+    undefined,
+    normalizeOpen,
   );
   ctx.provide("navigation", controller.navigation);
+  // Input marks the opening then current. An opening a click or key starts
+  // begins after it, so only later input interrupts that one. Resolving an
+  // opening's target keeps its ID, and so the mark.
+  let interrupted: string | undefined;
+  const interact = () => {
+    interrupted = controller.navigation.snapshot().attempt.id;
+  };
+  const inputs = ["pointerdown", "keydown"] as const;
+  for (const type of inputs)
+    host?.document.addEventListener(type, interact, true);
+  ctx.effect(() => () => {
+    for (const type of inputs)
+      host?.document.removeEventListener(type, interact, true);
+  });
   const positions = new Map<string, JsonValue>();
+  type ReloadRegistration = {
+    invoke(): boolean;
+  };
+  const reloadHandlers: ReloadRegistration[] = [];
+  let reloading = false;
   ctx.effect(() => () => {
     controller.dispose();
     positions.clear();
+    reloadHandlers.length = 0;
   });
   const position = (id: string) => positions.get(id);
   function savePosition(id: string, value: JsonValue) {
@@ -95,6 +133,19 @@ export function provideNavigation(
     ...controller,
     position,
     savePosition,
+    /** Host-only: let the currently visible page handle an explicit Reload. */
+    reload() {
+      if (reloading) return false;
+      reloading = true;
+      try {
+        for (const entry of [...reloadHandlers].reverse()) {
+          if (entry.invoke()) return true;
+        }
+        return false;
+      } finally {
+        reloading = false;
+      }
+    },
     request(
       attempt: OpenAttempt,
       owner: PresentationOwner,
@@ -111,6 +162,7 @@ export function provideNavigation(
         ? new AbortController().signal
         : attempt.signal;
       const visit = (key: string) => JSON.stringify([attempt.entry.id, key]);
+      const canReload = withoutJoin(attempt.entry.target).kind !== "settings";
       // Another visit covers this view: Settings or a join dialog over a page,
       // a join dialog over Settings. A join presented with its own view, as
       // after reload, covers nothing.
@@ -131,6 +183,7 @@ export function provideNavigation(
       const presentation = bindPresentation(
         {
           entryId: attempt.entry.id,
+          openingId: attempt.id,
           // Presenters see the visit beneath a join dialog, never the dialog.
           target: withoutJoin(attempt.entry.target),
           signal: retainedSignal,
@@ -140,10 +193,39 @@ export function provideNavigation(
               ? (attempt.focus ?? "content")
               : "preserve";
           },
+          get interrupted() {
+            return interrupted === attempt.id;
+          },
           position: (key) => position(visit(key)),
           savePosition: (key, value) => savePosition(visit(key), value),
           passThrough: (passes) =>
             controller.passThrough(attempt.entry.id, passes),
+          ...(canReload
+            ? {
+                onReload(handler: PageReloadHandler) {
+                  if (typeof handler !== "function") return () => {};
+                  let registered = true;
+                  const entry: ReloadRegistration = {
+                    invoke() {
+                      if (!registered || !current()) return false;
+                      try {
+                        return handler() === true;
+                      } catch (error) {
+                        console.error("Page reload handler failed", error);
+                        return false;
+                      }
+                    },
+                  };
+                  reloadHandlers.push(entry);
+                  return () => {
+                    if (!registered) return;
+                    registered = false;
+                    const index = reloadHandlers.indexOf(entry);
+                    if (index !== -1) reloadHandlers.splice(index, 1);
+                  };
+                },
+              }
+            : {}),
           resolve: (target) => {
             if (
               retainWhileCovered &&
@@ -253,17 +335,48 @@ function bindPresentation(
   };
   const request: PageNavigation = Object.freeze({
     entryId: parent.entryId,
+    openingId: parent.openingId,
     target: parent.target,
     signal: lifetime.signal,
     ...(parent.traversal && { traversal: parent.traversal }),
     get focus() {
       return parent.focus ?? "content";
     },
+    get interrupted() {
+      return parent.interrupted === true;
+    },
     position: parent.position,
     savePosition: parent.savePosition,
     resolve: (target) => valid() && parent.resolve(target),
     complete: (result) => valid() && parent.complete(result),
     passThrough: (passes) => parent.passThrough(passes),
+    ...(parent.onReload
+      ? {
+          onReload(handler: PageReloadHandler) {
+            if (typeof handler !== "function" || !valid()) return () => {};
+            let registered = true;
+            const stopParent = parent.onReload?.(() => {
+              if (!registered || !valid()) return false;
+              return handler();
+            });
+            if (!stopParent) return () => {};
+            const unregister = () => {
+              if (!registered) return;
+              registered = false;
+              lifetime.signal.removeEventListener("abort", unregister);
+              stopParent();
+            };
+            lifetime.signal.addEventListener("abort", unregister, {
+              once: true,
+            });
+            if (!valid()) {
+              unregister();
+              return () => {};
+            }
+            return unregister;
+          },
+        }
+      : {}),
     forSession(relay, connection) {
       let connections = sessions.get(relay);
       if (!connections) {

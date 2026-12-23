@@ -311,6 +311,29 @@ it("keeps the old hourly check-in whole if the new ones can't be saved, and does
   warn.mockRestore();
 });
 
+it("upgrades the Bestie's stock version 2 Remembers you without a check-in, and keeps an edited one", async () => {
+  const v2 = { ...memory, version: 2, text: memory.earlier?.[2] ?? "" };
+  const stock = withFeature("Be brief.\n", v2, true);
+  const edited = stock.replace("Rules:", "Rules:\n- Never store my address.");
+  for (const [instructions, upgraded] of [
+    [stock, remembering],
+    [edited, undefined],
+  ] as const) {
+    const { relay, settle } = community();
+    const bestie = agent("a", instructions);
+    const { agents, save } = host([bestie, bea]);
+    const stop = stopFormerCheckIns(relay, agents);
+    await settle(bestie.pubkey);
+    if (upgraded) await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // One instructions save, and no Attention change, or nothing at all.
+    expect(save.mock.calls.map(([, change]) => change)).toEqual(
+      upgraded ? [{ config: { instructions: upgraded } }] : [],
+    );
+    stop();
+  }
+});
+
 it("swaps only the timers of a Bestie also in another community, whose instructions it shares", async () => {
   const { relay, settle } = community();
   const elsewhere = { ...ada, relay: "wss://other.example" } as Agent;

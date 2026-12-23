@@ -1,12 +1,18 @@
 import { isTransientFailure } from "../../features/relay/errors";
 import { retryRead } from "../../features/relay/read-retry";
 import type { RelaySession } from "../../features/relay/session";
-import { DOC_KIND, docKey, docTag, type Doc, type DocAddress } from "./model";
+import {
+  DOC_KIND,
+  docKey,
+  docTag,
+  type DocAddress,
+  type DocCard,
+} from "./model";
 
 type Entry = {
   address: DocAddress;
   listeners: Set<() => void>;
-  head?: Pick<Doc, "title" | "deleted" | "revision">;
+  head?: Pick<DocCard, "title" | "deleted" | "revision">;
   access: number;
   stop(): void;
 };
@@ -21,14 +27,14 @@ export function createDocLinkTitles(
   reconcile: (
     addresses: readonly DocAddress[],
     signal: AbortSignal,
-  ) => Promise<readonly Doc[]>,
+  ) => Promise<readonly DocCard[]>,
   lifetime: AbortSignal,
 ) {
   const entries = new Map<string, Entry>();
   const pending = new Set<Entry>();
   let running = false;
 
-  function publish(entry: Entry, doc: Doc | undefined) {
+  function publish(entry: Entry, doc: DocCard | undefined) {
     const before = visibleTitle(entry);
     if (doc) {
       const { title, deleted, revision } = doc;

@@ -5,7 +5,7 @@ import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { eventDto } from "../relay/events";
 import { createRelaySession } from "../relay/session";
-import { keypair, message, profile } from "../relay/testing";
+import { keypair, message, profile, threadWindowQuery } from "../relay/testing";
 import { ThreadPanel } from "./ThreadPanel";
 import { MediaReviewViewer } from "./MediaReviewViewer";
 
@@ -37,12 +37,20 @@ it.each(["thread", "media"])(
       release = resolve;
     });
     const requested: string[] = [];
+    const scope = "https://relay.example";
     const owner = createRelaySession({
       viewer: viewer.pubkey,
       relayAuthor: relay.pubkey,
       archiveAuthority: relay.pubkey,
+      scope,
       media: (url) => url,
       async query(filters) {
+        const window = threadWindowQuery(
+          { relay, scope, viewer: viewer.pubkey },
+          filters,
+          [root, reply],
+        );
+        if (window) return (await window).map(eventDto);
         if (
           filters.some(
             (filter) =>
@@ -60,8 +68,6 @@ it.each(["thread", "media"])(
               return [root, reply].filter((event) =>
                 filter.ids?.includes(event.id),
               );
-            if (filter.depth_limit)
-              return filter.thread_cursor === undefined ? [reply] : [];
             return [];
           })
           .map(eventDto);

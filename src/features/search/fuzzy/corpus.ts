@@ -253,5 +253,3 @@ export function createCorpus({ keepDocText = true } = {}) {
     },
   };
 }
-
-export type FinderCorpus = ReturnType<typeof createCorpus>;

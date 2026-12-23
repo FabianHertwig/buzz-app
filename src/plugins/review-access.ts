@@ -5,6 +5,7 @@
 // install or delete plugins by asking.
 import { Service, type Context } from "@deepseek-ai/cordis";
 import type { PluginManager } from "./manager";
+import { isBundledOwner } from "./provenance";
 
 /** The built-in feature that draws the card, as `pluginOwner.id` names it. */
 export const PLUGIN_REQUEST_REVIEWER = "buzz.plugin-requests";
@@ -21,8 +22,11 @@ export type PluginReviewHold = Readonly<{
   hold(): () => void;
 }>;
 
+// The id alone is not enough: any plugin can claim it through ctx.extend. The
+// owner must be the one the runtime marked bundled (provenance.ts).
 const reviewer = (ctx: Context) => {
-  if (ctx.pluginOwner?.id !== PLUGIN_REQUEST_REVIEWER)
+  const owner = ctx.pluginOwner;
+  if (!owner || !isBundledOwner(owner) || owner.id !== PLUGIN_REQUEST_REVIEWER)
     throw new Error("Only plugin request reviews may change plugins");
 };
 

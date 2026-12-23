@@ -5,7 +5,9 @@ import { createRelaySession } from "../relay/session";
 import type { ConfigurationState } from "../../plugins/types";
 import { createSoloRegionFixture } from "./solo-navigation-testing";
 import { prepareSoloMove } from "./solo-navigation";
-import { afterEach, expect, it, vi } from "vitest";
+import type { SoloWorkspaceCreateAction } from "./solo-navigation-contract";
+import { afterEach, assert, expect, it, vi } from "vitest";
+import { createElement } from "react";
 
 function deferred() {
   let resolve = () => {};
@@ -529,6 +531,17 @@ it("matches disabled plugins by exact id without misclassifying an uninstalled p
   expect([...snapshot.managed]).toEqual(["owned", "shared", "prefix"]);
 });
 
+it("gives plugins only the plugin manager's snapshot and subscribe", () => {
+  const h = fixture();
+  const service = h.root.extend({
+    pluginOwner: { id: "example", revision: "one" },
+  }).soloNavigation as unknown as Record<string, unknown>;
+  const plugins = service.plugins as Record<string, unknown>;
+  expect(Object.keys(plugins).sort()).toEqual(["snapshot", "subscribe"]);
+  expect(plugins.installImport).toBeUndefined();
+  expect(plugins.change).toBeUndefined();
+});
+
 it("keeps disabled chats ordinary through loading, re-enable, and reconnect", async () => {
   const h = fixture();
   const active = {
@@ -652,6 +665,247 @@ it("skips a disabled source when opening a newly created workspace", async () =>
   );
 });
 
+it("exposes independentWorkspaces and routes new workspaces to an active non-composing source", async () => {
+  const h = fixture();
+  expect(h.service.independentWorkspaces).toBe(true);
+  const openWorkspace = vi.fn(async () => {});
+  await h.register({ order: -1, id: "plain" }, "plain");
+  const source = await h.register({ order: 0, openWorkspace });
+
+  await expect(
+    h.service.openCreatedWorkspace("created-workspace"),
+  ).resolves.toBe(true);
+  expect(openWorkspace).toHaveBeenCalledExactlyOnceWith(
+    source.binding(),
+    "created-workspace",
+  );
+
+  source.update({ status: "loading", binding: source.binding(), revision: 2 });
+  await expect(
+    h.service.openCreatedWorkspace("created-workspace"),
+  ).resolves.toBe(false);
+
+  source.update({
+    status: "unavailable",
+    binding: source.binding(),
+    revision: 3,
+  });
+  await expect(
+    h.service.openCreatedWorkspace("created-workspace"),
+  ).resolves.toBe(false);
+
+  source.update({
+    status: "ready",
+    binding: source.binding(),
+    revision: 4,
+    hidden: true,
+  });
+  await expect(
+    h.service.openCreatedWorkspace("created-workspace"),
+  ).resolves.toBe(false);
+
+  // A secondary composeWorkspaces source does not own workspace composition, so
+  // even with openWorkspace it must not block host draft creation.
+  const secondaryComposingOpen = vi.fn(async () => {});
+  const secondaryComposing = await h.register(
+    {
+      order: 1,
+      id: "secondary-composing",
+      composeWorkspaces: true,
+      openWorkspace: secondaryComposingOpen,
+    },
+    "secondary-composing",
+  );
+  secondaryComposing.update({
+    status: "unavailable",
+    binding: secondaryComposing.binding(),
+    revision: 2,
+  });
+  await expect(
+    h.service.openCreatedWorkspace("created-workspace"),
+  ).resolves.toBe(false);
+  expect(secondaryComposingOpen).not.toHaveBeenCalled();
+
+  // Only the primary composing owner retains the unready selection error.
+  const primaryComposingOpen = vi.fn(async () => {});
+  const primaryComposing = await h.register(
+    {
+      order: -2,
+      id: "primary-composing",
+      composeWorkspaces: true,
+      openWorkspace: primaryComposingOpen,
+    },
+    "primary-composing",
+  );
+  primaryComposing.update({
+    status: "loading",
+    binding: primaryComposing.binding(),
+    revision: 2,
+  });
+  await expect(
+    h.service.openCreatedWorkspace("created-workspace"),
+  ).rejects.toThrow("Workspace selection is not ready");
+  expect(primaryComposingOpen).not.toHaveBeenCalled();
+});
+
+it("ignores an unavailable secondary composing source when another source owns workspace composition", async () => {
+  const h = fixture();
+  const secondaryOpen = vi.fn(async () => {});
+  await h.register({ order: 0, id: "owner", composeWorkspaces: true }, "owner");
+  const secondary = await h.register(
+    {
+      order: 1,
+      id: "secondary",
+      composeWorkspaces: true,
+      openWorkspace: secondaryOpen,
+    },
+    "secondary",
+  );
+  secondary.update({
+    status: "unavailable",
+    binding: secondary.binding(),
+    revision: 2,
+  });
+  await expect(
+    h.service.openCreatedWorkspace("created-workspace"),
+  ).resolves.toBe(false);
+  expect(secondaryOpen).not.toHaveBeenCalled();
+
+  // Even when ready, a secondary composing source without workspace controls
+  // does not take over host workspace selection.
+  secondary.update({
+    status: "ready",
+    binding: secondary.binding(),
+    revision: 3,
+  });
+  await expect(
+    h.service.openCreatedWorkspace("created-workspace"),
+  ).resolves.toBe(false);
+  expect(secondaryOpen).not.toHaveBeenCalled();
+});
+
+it("prefers a ready openWorkspace source over an earlier unready one and allows composing sources without openWorkspace", async () => {
+  const h = fixture();
+  const brokenOpen = vi.fn(async () => {});
+  const readyOpen = vi.fn(async () => {});
+  await h.register(
+    { order: -2, id: "composing-only", composeWorkspaces: true },
+    "composing",
+  );
+  const broken = await h.register(
+    { order: -1, id: "broken", openWorkspace: brokenOpen },
+    "broken",
+  );
+  broken.update({
+    status: "unavailable",
+    binding: broken.binding(),
+    revision: 2,
+  });
+  const ready = await h.register({
+    order: 0,
+    id: "ready",
+    openWorkspace: readyOpen,
+  });
+
+  await expect(
+    h.service.openCreatedWorkspace("created-workspace"),
+  ).resolves.toBe(true);
+  expect(brokenOpen).not.toHaveBeenCalled();
+  expect(readyOpen).toHaveBeenCalledExactlyOnceWith(
+    ready.binding(),
+    "created-workspace",
+  );
+});
+
+it("routes openCreatedWorkspace using a card-hosted Solo region's sidebar order without surfacing hidden sources", async () => {
+  const { SidebarSectionsService } = await import("./sidebar-sections-service");
+  const { writeView } = await import("../../shared/view-state");
+  const storage = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      storage.set(key, value);
+    },
+    removeItem: (key: string) => {
+      storage.delete(key);
+    },
+  });
+  try {
+    const h = fixture();
+    new SidebarSectionsService(h.root);
+    const firstOpen = vi.fn(async () => {});
+    const cardOpen = vi.fn(async () => {});
+    await h.register(
+      {
+        order: 0,
+        id: "first",
+        composeWorkspaces: true,
+        openWorkspace: firstOpen,
+      },
+      "first",
+    );
+    const cardSource = await h.register(
+      { order: 1, id: "board", title: "Board", openWorkspace: cardOpen },
+      "board",
+    );
+    const passive = await h.register(
+      { order: -1, id: "passive", title: "Passive" },
+      "board",
+    );
+    const cardFiber = h.root
+      .extend({ pluginOwner: { id: "board", revision: "one" } })
+      .plugin((ctx) => {
+        ctx.sidebarSections?.registerCard?.({
+          id: "passive-card",
+          title: "Passive",
+          soloRegion: passive.handle,
+        });
+        ctx.sidebarSections?.registerCard?.({
+          id: "board-card",
+          title: "Board",
+          soloRegion: cardSource.handle,
+        });
+      });
+    await cardFiber.await();
+
+    // Moving the card ahead of the classic Solo region puts it first for created workspaces.
+    writeView(cardSource.binding().scope, "channel-sidebar", {
+      soloRegionOrder: ["solo-region:first/first"],
+      contributionOrder: [
+        "plugin:board/passive-card",
+        "plugin:board/board-card",
+        "solo-region:first/first",
+      ],
+    });
+    await expect(
+      h.service.openCreatedWorkspace("created-workspace"),
+    ).resolves.toBe(true);
+    expect(cardOpen).toHaveBeenCalledExactlyOnceWith(
+      cardSource.binding(),
+      "created-workspace",
+    );
+    expect(firstOpen).not.toHaveBeenCalled();
+
+    // A passive card must not displace the ordinary workspace composer when the other card hides.
+    cardOpen.mockClear();
+    cardSource.update({
+      status: "ready",
+      binding: cardSource.binding(),
+      revision: 2,
+      hidden: true,
+    });
+    await expect(
+      h.service.openCreatedWorkspace("second-workspace"),
+    ).resolves.toBe(true);
+    expect(cardOpen).not.toHaveBeenCalled();
+    expect(firstOpen).toHaveBeenCalledTimes(1);
+
+    await cardFiber.dispose();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it.each(["starting", "failed", "paused", "stale"] as const)(
   "uses the installed plugin's current activation for recovery (%s)",
   (state) => {
@@ -710,4 +964,54 @@ it("allows explicit recovery reveal with cached connection coordinates while ref
   h.service.reveal("shared");
   expect(reveal).toHaveBeenCalledOnce();
   stop();
+});
+
+it("lists workspace create actions from running plugins by order, then plugin and action IDs", async () => {
+  const h = fixture();
+  const run = () => {};
+  const icon = createElement("svg");
+  let removeLate = () => {};
+  const plugin = (id: string, apply: (ctx: typeof h.root) => void) =>
+    h.root.extend({ pluginOwner: { id, revision: "one" } }).plugin(apply);
+  const notes = plugin("notes", (ctx) => {
+    const navigation = ctx.soloNavigation;
+    assert(navigation?.workspaceCreateActions === true);
+    const register = (action: SoloWorkspaceCreateAction) =>
+      navigation.registerWorkspaceCreateAction?.(action);
+    register({ id: "new-doc", label: "New doc", icon, run });
+    expect(() => register({ id: "", label: "New", icon, run })).toThrow();
+    expect(() =>
+      register({ id: "x", label: "New", icon: "" as never, run }),
+    ).toThrow();
+    expect(() =>
+      register({ id: "x", label: "New", icon, run, order: Number.NaN }),
+    ).toThrow();
+  });
+  const meetings = plugin("meetings", (ctx) => {
+    ctx.soloNavigation?.registerWorkspaceCreateAction?.({
+      id: "new-notes",
+      label: "New meeting notes",
+      icon,
+      run,
+    });
+    removeLate =
+      ctx.soloNavigation?.registerWorkspaceCreateAction?.({
+        id: "late",
+        label: "Late",
+        icon,
+        order: 1,
+        run,
+      }) ?? removeLate;
+  });
+  await Promise.all([notes.await(), meetings.await()]);
+  const keys = () => h.service.createActions().map((action) => action.key);
+  expect(keys()).toEqual([
+    "meetings/new-notes",
+    "notes/new-doc",
+    "meetings/late",
+  ]);
+  removeLate();
+  expect(keys()).toEqual(["meetings/new-notes", "notes/new-doc"]);
+  await notes.dispose();
+  expect(keys()).toEqual(["meetings/new-notes"]);
 });

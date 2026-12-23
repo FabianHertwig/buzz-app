@@ -1,7 +1,8 @@
 import { CaretDownIcon } from "../icons/index";
 import type { ReactNode } from "react";
 import { Button, type ButtonProps } from "./Button";
-import { MenuPopup, MenuRoot, MenuTrigger } from "./Menu";
+import { MenuPopup, MenuRoot, MenuTrigger, menuItems } from "./Menu";
+import { bool, fn, node, oneOf, pluginProps, str } from "../plugin-props";
 
 export type SplitButtonProps = Pick<
   ButtonProps,
@@ -82,3 +83,17 @@ export function SplitButton({
     </div>
   );
 }
+
+export const plugin = pluginProps<SplitButtonProps>()({
+  children: node,
+  onClick: fn,
+  menuLabel: str.or(""),
+  // The same entries as `Menu`.
+  menu: menuItems.from("items"),
+  variant: oneOf("subtle", "outline", "prominent", "ghost").or("subtle"),
+  size: oneOf("sm", "md").or("md"),
+  loading: bool.or(false),
+  disabled: bool.or(false),
+  menuDisabled: bool.or(false),
+  "aria-label": str,
+});

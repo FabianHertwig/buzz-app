@@ -14,12 +14,63 @@ import { StrictMode, useState } from "react";
 import userEvent from "@testing-library/user-event";
 import { PanelWorkspace } from "../panels/PanelWorkspace";
 import { afterEach, expect, it, vi } from "vitest";
+import type { RelayEvent } from "../relay/events";
 import { createRelaySession } from "../relay/session";
-import { keypair, message, profile, signed } from "../relay/testing";
+import {
+  keypair,
+  message,
+  profile,
+  signed,
+  threadWindowQuery,
+  type Key,
+} from "../relay/testing";
 import { MediaReviewViewer } from "./MediaReviewViewer";
 import { profileTarget } from "../profiles/target";
 
+const scope = "https://relay.example";
+const relay = keypair();
 const owners: ReturnType<typeof createRelaySession>[] = [];
+function reviewSession(
+  viewer: Key,
+  events: readonly RelayEvent[],
+  {
+    profiles = [],
+    readAgentLibrary,
+  }: {
+    profiles?: readonly RelayEvent[];
+    readAgentLibrary?: NonNullable<
+      Parameters<typeof createRelaySession>[0]
+    >["readAgentLibrary"];
+  } = {},
+) {
+  const owner = createRelaySession({
+    viewer: viewer.pubkey,
+    relayAuthor: relay.pubkey,
+    scope,
+    media: (url) => url,
+    ...(readAgentLibrary ? { readAgentLibrary } : {}),
+    async query(filters) {
+      return (
+        threadWindowQuery(
+          { relay, scope, viewer: viewer.pubkey },
+          filters,
+          events,
+        ) ??
+        filters.flatMap((filter) => {
+          if (filter.kinds?.includes(0))
+            return profiles.filter((event) =>
+              filter.authors?.includes(event.pubkey),
+            );
+          if (filter.ids)
+            return events.filter((event) => filter.ids?.includes(event.id));
+          return [];
+        })
+      );
+    },
+  });
+  owners.push(owner);
+  return owner;
+}
 afterEach(() => {
   cleanup();
   for (const owner of owners.splice(0)) owner.dispose();
@@ -58,32 +109,10 @@ it("keeps fullscreen comment avatar hints in sync without loading the agent libr
     profile(libraryAgent, { name: "Library agent" }),
     profile(envelope, { name: "Envelope agent" }),
   ];
-  const owner = createRelaySession({
-    viewer: viewer.pubkey,
-    relayAuthor: keypair().pubkey,
-    media: (url) => url,
+  const owner = reviewSession(viewer, [root, ...replies], {
+    profiles,
     readAgentLibrary,
-    async query(filters) {
-      return filters.flatMap((filter) => {
-        if (filter.kinds?.includes(0))
-          return profiles.filter((event) =>
-            filter.authors?.includes(event.pubkey),
-          );
-        if (filter.ids)
-          return [root, ...replies].filter((event) =>
-            filter.ids?.includes(event.id),
-          );
-        if (filter.depth_limit)
-          return replies.filter(
-            (event) =>
-              filter.thread_cursor === undefined ||
-              event.created_at > filter.thread_cursor,
-          );
-        return [];
-      });
-    },
   });
-  owners.push(owner);
   render(
     <StrictMode>
       <MediaReviewViewer
@@ -166,31 +195,7 @@ it("renders comment mentions as names even though comment links stay inert", asy
     profile(viewer, { name: "Human" }),
     profile(tyler, { name: "Tyler" }),
   ];
-  const owner = createRelaySession({
-    viewer: viewer.pubkey,
-    relayAuthor: keypair().pubkey,
-    media: (url) => url,
-    async query(filters) {
-      return filters.flatMap((filter) => {
-        if (filter.kinds?.includes(0))
-          return profiles.filter((event) =>
-            filter.authors?.includes(event.pubkey),
-          );
-        if (filter.ids)
-          return [root, ...replies].filter((event) =>
-            filter.ids?.includes(event.id),
-          );
-        if (filter.depth_limit)
-          return replies.filter(
-            (event) =>
-              filter.thread_cursor === undefined ||
-              event.created_at > filter.thread_cursor,
-          );
-        return [];
-      });
-    },
-  });
-  owners.push(owner);
+  const owner = reviewSession(viewer, [root, ...replies], { profiles });
   render(
     <MediaReviewViewer
       attachment={attachment}
@@ -259,27 +264,7 @@ it("opens comments at the reply the reader was viewing behind the review", async
     },
   );
   const scrollTop = vi.spyOn(Element.prototype, "scrollTop", "set");
-  const owner = createRelaySession({
-    viewer: viewer.pubkey,
-    relayAuthor: keypair().pubkey,
-    media: (url) => url,
-    async query(filters) {
-      return filters.flatMap((filter) => {
-        if (filter.ids)
-          return [root, ...replies].filter((event) =>
-            filter.ids?.includes(event.id),
-          );
-        if (filter.depth_limit)
-          return replies.filter(
-            (event) =>
-              filter.thread_cursor === undefined ||
-              event.created_at > filter.thread_cursor,
-          );
-        return [];
-      });
-    },
-  });
-  owners.push(owner);
+  const owner = reviewSession(viewer, [root, ...replies]);
   try {
     render(
       <MediaReviewViewer
@@ -309,6 +294,78 @@ it("opens comments at the reply the reader was viewing behind the review", async
   }
 });
 
+it("expands the branch holding the reading anchor when opened over a nested reply", async () => {
+  const viewer = keypair();
+  const attachment = {
+    url: "https://fixture.test/image.png",
+    kind: "image" as const,
+  };
+  const root = message(viewer, "one", "Image", 1, [
+    ["imeta", `url ${attachment.url}`, "m image/png"],
+  ]);
+  const parent = message(viewer, "one", "Parent reply", 2, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const nested = message(viewer, "one", "Nested anchor", 3, [
+    ["e", root.id, "", "root"],
+    ["e", parent.id, "", "reply"],
+  ]);
+  const thread = document.createElement("div");
+  thread.dataset.messageScroller = "";
+  thread.innerHTML = `<div data-message-id="${nested.id}"></div>`;
+  document.body.append(thread);
+  const opener = document.createElement("button");
+  thread.append(opener);
+  const box = (top: number, bottom = top + 50) =>
+    ({
+      top,
+      bottom,
+      left: 0,
+      right: 0,
+      width: 0,
+      height: bottom - top,
+    }) as DOMRect;
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      if (this === thread) return box(100);
+      if ((this as HTMLElement).dataset?.messageId === nested.id)
+        return box(110, 160);
+      if ((this as HTMLElement).dataset?.reviewComment === nested.id)
+        return box(310);
+      return box(0, 0);
+    },
+  );
+  const scrollTop = vi.spyOn(Element.prototype, "scrollTop", "set");
+  const owner = reviewSession(viewer, [root, parent, nested]);
+  try {
+    render(
+      <MediaReviewViewer
+        attachment={attachment}
+        session={owner.session}
+        scope="nested-anchor-test"
+        channelId="one"
+        channelName="One"
+        messageId={root.id}
+        initialTime={0}
+        restoreFocus={{ current: opener }}
+        onOpenLink={() => false}
+        close={() => {}}
+      />,
+    );
+    expect(await screen.findByText("Nested anchor")).toBeVisible();
+    const comments = screen.getByLabelText("Media comments", {
+      selector: "section",
+    });
+    const writes = scrollTop.mock.calls.filter(
+      (_, index) => scrollTop.mock.contexts[index] === comments,
+    );
+    expect(writes).toEqual([[310]]);
+  } finally {
+    vi.restoreAllMocks();
+    thread.remove();
+  }
+});
+
 it("wires image review links to the viewer host opener", async () => {
   const viewer = keypair();
   const image = {
@@ -318,17 +375,7 @@ it("wires image review links to the viewer host opener", async () => {
   const root = message(viewer, "one", "Image", 1, [
     ["imeta", `url ${image.url}`, "m image/png"],
   ]);
-  const owner = createRelaySession({
-    viewer: viewer.pubkey,
-    relayAuthor: keypair().pubkey,
-    media: (url) => url,
-    async query(filters) {
-      if (filters.some((filter) => filter.ids?.includes(root.id)))
-        return [root];
-      return [];
-    },
-  });
-  owners.push(owner);
+  const owner = reviewSession(viewer, [root]);
   const open = vi.fn(() => true);
   render(
     <MediaReviewViewer
@@ -364,17 +411,7 @@ it("excludes generic files from the image review grid", async () => {
     ["imeta", `url ${image.url}`, "m image/png"],
     ["imeta", `url ${file.url}`, "m application/pdf"],
   ]);
-  const owner = createRelaySession({
-    viewer: viewer.pubkey,
-    relayAuthor: keypair().pubkey,
-    media: (url) => url,
-    async query(filters) {
-      if (filters.some((filter) => filter.ids?.includes(root.id)))
-        return [root];
-      return [];
-    },
-  });
-  owners.push(owner);
+  const owner = reviewSession(viewer, [root]);
   render(
     <MediaReviewViewer
       attachment={image}
@@ -405,17 +442,7 @@ it("Escape closes media opened from a tab without closing the tab", async () => 
   const root = message(viewer, "one", "Image", 1, [
     ["imeta", `url ${attachment.url}`, "m image/png"],
   ]);
-  const owner = createRelaySession({
-    viewer: viewer.pubkey,
-    relayAuthor: keypair().pubkey,
-    media: (url) => url,
-    async query(filters) {
-      return filters.some((filter) => filter.ids?.includes(root.id))
-        ? [root]
-        : [];
-    },
-  });
-  owners.push(owner);
+  const owner = reviewSession(viewer, [root]);
   const closeTab = vi.fn();
   function Fixture() {
     const [open, setOpen] = useState(false);

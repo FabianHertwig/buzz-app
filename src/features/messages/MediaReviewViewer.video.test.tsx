@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
@@ -10,7 +11,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "../relay/session";
-import { keypair, message, signed } from "../relay/testing";
+import { keypair, message, signed, threadWindowQuery } from "../relay/testing";
 import { MediaReviewViewer } from "./MediaReviewViewer";
 
 const owners: ReturnType<typeof createRelaySession>[] = [];
@@ -28,12 +29,15 @@ const videoAttachment = {
 
 function setupReview(initialTime = 7, writable = false) {
   const viewer = keypair();
+  const relay = keypair();
+  const scope = "https://relay.example";
   const root = message(viewer, "one", "Video", 1, [
     ["imeta", `url ${videoAttachment.url}`, "m video/mp4"],
   ]);
   const owner = createRelaySession({
     viewer: viewer.pubkey,
-    relayAuthor: keypair().pubkey,
+    relayAuthor: relay.pubkey,
+    scope,
     media: (url) => `media:${url}`,
     ...(writable
       ? {
@@ -44,9 +48,12 @@ function setupReview(initialTime = 7, writable = false) {
         }
       : {}),
     async query(filters) {
-      if (filters.some((filter) => filter.ids?.includes(root.id)))
-        return [root];
-      return [];
+      return (
+        threadWindowQuery({ relay, scope, viewer: viewer.pubkey }, filters, [
+          root,
+        ]) ??
+        (filters.some((filter) => filter.ids?.includes(root.id)) ? [root] : [])
+      );
     },
   });
   owners.push(owner);
@@ -83,10 +90,11 @@ it("opens shared video review at the requested frame and tracks playback time", 
   video.currentTime = 65;
   fireEvent.timeUpdate(video);
 
+  // The composer, and its frame option, show once the thread has loaded.
   expect(
-    within(
+    await within(
       screen.getByRole("complementary", { name: "Media comments" }),
-    ).getByText("01:05"),
+    ).findByText("01:05"),
   ).toBeInTheDocument();
   expect(
     screen.getByRole("checkbox", { name: "Comment at current frame" }),
@@ -103,8 +111,9 @@ it("shows unavailable treatment when shared video review playback errors", async
 
   fireEvent.error(video);
 
-  expect(await screen.findByRole("status", { name: "" })).toHaveTextContent(
-    "Media unavailable",
+  expect(await screen.findByText("Media unavailable")).toHaveAttribute(
+    "role",
+    "status",
   );
   expect(document.querySelector("video")).toBeNull();
 });
@@ -122,7 +131,7 @@ it("keeps the same video and playback position when hiding and showing comments"
   const comments = screen.getByRole("complementary", {
     name: "Media comments",
   });
-  const timeOption = screen.getByRole("checkbox", {
+  const timeOption = await screen.findByRole("checkbox", {
     name: "Comment at current frame",
   });
   fireEvent.click(timeOption);
@@ -203,8 +212,9 @@ it("keeps play available after a rejected playback request", async () => {
   if (!video) throw new Error("Missing video element");
   vi.spyOn(video, "play").mockRejectedValue(new Error("NotAllowedError"));
   fireEvent.click(screen.getByRole("button", { name: "Play video" }));
-  expect(await screen.findByRole("status", { name: "" })).toHaveTextContent(
-    "Press play to try again",
+  expect(await screen.findByText(/Press play to try again/)).toHaveAttribute(
+    "role",
+    "status",
   );
   expect(screen.getByRole("button", { name: "Play video" })).toBeVisible();
 });
@@ -219,6 +229,73 @@ it("closes the speed menu with Escape without closing review", async () => {
   });
   expect(screen.queryByRole("menu", { name: /^Playback speed:/ })).toBeNull();
   expect(close).not.toHaveBeenCalled();
+});
+
+it("Option-click in the viewer toggles speed, closes a hover-opened speed menu and keeps it closed until the pointer returns", async () => {
+  setupReview();
+  const control = await screen.findByRole("button", {
+    name: "Playback speed: 1x",
+  });
+  const video = document.querySelector("video");
+  if (!video) throw new Error("Missing video element");
+  const speedMenu = () =>
+    screen.queryByRole("menu", { name: /^Playback speed:/ });
+  // Longer than the hover rest, with the pointer still moving over the control.
+  const restPastHoverDelay = async () => {
+    fireEvent.mouseMove(control, { movementX: 4 });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+  };
+  fireEvent.mouseEnter(control);
+  fireEvent.mouseMove(control);
+  await waitFor(() => expect(speedMenu()).toBeInTheDocument());
+  for (const next of [2, 1]) {
+    // The events a real mouse sends, so Base UI records the pointer type.
+    fireEvent.pointerDown(control, { pointerType: "mouse", altKey: true });
+    fireEvent.mouseDown(control, { altKey: true });
+    fireEvent.click(control, { detail: 1, altKey: true });
+    expect(video.playbackRate).toBe(next);
+    await waitFor(() => expect(speedMenu()).toBeNull());
+    await restPastHoverDelay();
+    expect(speedMenu()).toBeNull();
+  }
+  fireEvent.mouseLeave(control);
+  fireEvent.mouseEnter(control);
+  fireEvent.mouseMove(control);
+  await waitFor(() => expect(speedMenu()).toBeInTheDocument());
+  expect(video.playbackRate).toBe(1);
+});
+
+it("decides an Option-click in the viewer when the press begins", async () => {
+  setupReview();
+  const control = await screen.findByRole("button", {
+    name: "Playback speed: 1x",
+  });
+  const video = document.querySelector("video");
+  if (!video) throw new Error("Missing video element");
+  const speedMenu = () =>
+    screen.queryByRole("menu", { name: /^Playback speed:/ });
+  // Base UI opens the menu for a press inside an animation frame.
+  const menuOpenSettled = () =>
+    act(async () => {
+      for (let frame = 0; frame < 2; frame += 1)
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+  // Option down at the press and released before the click still toggles.
+  fireEvent.pointerDown(control, { pointerType: "mouse", altKey: true });
+  fireEvent.mouseDown(control, { altKey: true });
+  fireEvent.click(control, { detail: 1 });
+  expect(video.playbackRate).toBe(2);
+  await menuOpenSettled();
+  expect(speedMenu()).toBeNull();
+  // Option pressed after an ordinary press, released before the menu's frame: a plain click.
+  fireEvent.pointerDown(control, { pointerType: "mouse" });
+  fireEvent.mouseDown(control);
+  fireEvent.click(control, { detail: 1, altKey: true });
+  await menuOpenSettled();
+  expect(speedMenu()).toBeInTheDocument();
+  expect(video.playbackRate).toBe(2);
 });
 
 it("keeps the focus loop out of the collapsing comments panel", async () => {
@@ -278,7 +355,9 @@ it("leaves editing, native sliders, speed menus, and modified arrow keys alone",
   if (!video) throw new Error("Missing video element");
   video.currentTime = 25;
   fireEvent.click(screen.getByRole("button", { name: "Video volume" }));
-  const composer = screen.getByRole("textbox", { name: "Reply to thread" });
+  const composer = await screen.findByRole("textbox", {
+    name: "Reply to thread",
+  });
   for (const target of [
     composer,
     timeline,
@@ -359,7 +438,7 @@ it("preserves Space in the composer and on focused controls", async () => {
   const pause = vi.spyOn(video, "pause");
   fireEvent.click(screen.getByRole("button", { name: "Video volume" }));
   for (const target of [
-    screen.getByRole("textbox", { name: "Reply to thread" }),
+    await screen.findByRole("textbox", { name: "Reply to thread" }),
     screen.getByRole("button", { name: "Close fullscreen viewer" }),
     screen.getByRole("button", { name: "Play video" }),
     screen.getByRole("slider", { name: "Video volume" }),

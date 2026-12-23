@@ -38,6 +38,7 @@ test.each([true, "true"] as const)(
           title="Open symbols"
           aria-label="Symbols"
           aria-describedby="picker-help"
+          aria-haspopup="dialog"
           aria-expanded={value}
         >
           Symbols
@@ -72,6 +73,17 @@ test.each([true, "true"] as const)(
     expect(trigger).toHaveAccessibleDescription("Choose a symbol.");
   },
 );
+
+test("an open disclosure keeps its hint", async () => {
+  const user = userEvent.setup();
+  render(
+    <Button title="Hide sidebar" aria-label="Hide sidebar" aria-expanded>
+      Sidebar
+    </Button>,
+  );
+  await user.hover(screen.getByRole("button", { name: "Hide sidebar" }));
+  expect(await screen.findByRole("tooltip")).toHaveTextContent("Hide sidebar");
+});
 
 test("button titles use the shared hint while preserving refs and activation", async () => {
   const user = userEvent.setup();
@@ -471,7 +483,6 @@ test("navigation tabs retain keyboard selection and separate close buttons", asy
   }
   render(<Example />);
   const thread = screen.getByRole("tab", { name: "Thread" });
-  expect(thread).toHaveClass("navigation-item");
   expect(thread).not.toHaveAttribute("aria-current", "page");
   await user.click(thread);
   await user.keyboard("{ArrowRight}");

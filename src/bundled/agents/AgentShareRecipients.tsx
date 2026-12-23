@@ -3,9 +3,14 @@ import { viewerMember } from "../../features/relay/membership";
 // viewer belongs to, found with one search as Share access does.
 import { useSyncExternalStore, type Ref } from "react";
 import { usePeople } from "../../features/direct-messages/usePeople";
+import {
+  useVerifiedNames,
+  withVerifiedNames,
+} from "../../features/profiles/useVerifiedNames";
 import type { RelaySession } from "../../features/relay/session";
 import { avatarMedia } from "../../shared/avatar-source";
 import { SEARCH_MIN_CHARS } from "../../shared/search-debounce";
+import { useCheckedAtOpen } from "../../features/search/checked-first";
 import { CheckIcon, HashIcon } from "../../shared/design-system/icons";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
@@ -16,9 +21,30 @@ export type ShareTarget =
   | { kind: "person"; id: string; name: string; picture?: string | undefined }
   | { kind: "channel"; id: string; name: string };
 
-/** A target as a sentence names it: "Bea" or "#design". */
-export const targetName = (target: ShareTarget) =>
-  target.kind === "channel" ? `#${target.name}` : target.name;
+/**
+ * Targets as a sentence names them now: "#design", or a person by their
+ * verified name while it stands, else the name they were found by. A target
+ * keeps that raw name, so a withdrawn verification leaves no stale label.
+ */
+export function useTargetNames(
+  session: RelaySession,
+  targets: readonly ShareTarget[],
+  options?: { key?: string; settled?: boolean },
+) {
+  const people = targets.flatMap((target) =>
+    target.kind === "person" ? [{ pubkey: target.id, name: target.name }] : [],
+  );
+  const verified = useVerifiedNames(session, people, options);
+  const named = new Map(
+    withVerifiedNames(people, verified, session.profiles.snapshot()).map(
+      (person) => [person.pubkey, person.name],
+    ),
+  );
+  return (target: ShareTarget) =>
+    target.kind === "channel"
+      ? `#${target.name}`
+      : (named.get(target.id) ?? target.name);
+}
 
 // The directory is unbounded; browsing offers a few, searching narrows it.
 const BROWSE_PEOPLE = 8;
@@ -27,6 +53,7 @@ export function AgentShareRecipients({
   session,
   query,
   chosen,
+  sends,
   disabled,
   inputRef,
   onQueryChange,
@@ -35,6 +62,8 @@ export function AgentShareRecipients({
   session: RelaySession;
   query: string;
   chosen: readonly ShareTarget[];
+  /** Finished sends; each lists who is still chosen first again. */
+  sends: number;
   disabled: boolean;
   inputRef: Ref<HTMLElement>;
   onQueryChange(query: string): void;
@@ -47,12 +76,17 @@ export function AgentShareRecipients({
   );
   const picked = new Set(chosen.map((target) => target.id));
   const needle = query.trim().toLowerCase().replace(/^#/, "");
+  // Browsing lists who was chosen at opening, or when the search or a send
+  // last changed, first; a pick moves no row. A search shows only matches.
+  const atOpen = useCheckedAtOpen(chosen, `${sends}:${needle}`);
+  const first = needle ? [] : atOpen;
+  const listedFirst = new Set(first.map((target) => target.id));
   const people: ShareTarget[] = directory.people
     .filter(
       (person) =>
         !person.isAgent &&
         person.pubkey !== session.viewer &&
-        !picked.has(person.pubkey),
+        !listedFirst.has(person.pubkey),
     )
     .slice(0, needle ? undefined : BROWSE_PEOPLE)
     .map((person) => ({
@@ -61,6 +95,11 @@ export function AgentShareRecipients({
       name: person.name,
       picture: person.picture,
     }));
+  // Only the rows shown are named, by their verified names as in New message.
+  const targetName = useTargetNames(session, [...first, ...people], {
+    key: query,
+    settled: !directory.loading,
+  });
   // Channels the viewer can post in, as Share access offers them.
   const channels: ShareTarget[] = list.channels
     .filter(
@@ -72,11 +111,11 @@ export function AgentShareRecipients({
         !item.archived &&
         ["stream", "forum"].includes(item.channelType ?? "") &&
         viewerMember(item, session.viewer) &&
-        !picked.has(item.id) &&
+        !listedFirst.has(item.id) &&
         item.name.toLowerCase().includes(needle),
     )
     .map((item) => ({ kind: "channel", id: item.id, name: item.name }));
-  const row = (target: ShareTarget, isChosen: boolean) => (
+  const row = (target: ShareTarget, isChosen = picked.has(target.id)) => (
     <li key={target.id}>
       <NavigationItem
         variant="option"
@@ -96,7 +135,7 @@ export function AgentShareRecipients({
           ) : (
             <Avatar
               alt=""
-              fallback={target.name}
+              fallback={targetName(target)}
               src={avatarMedia(target.picture, session.media)}
               size="small"
             />
@@ -107,13 +146,13 @@ export function AgentShareRecipients({
       />
     </li>
   );
-  const group = (title: string, targets: ShareTarget[], isChosen = false) =>
+  const group = (title: string, targets: readonly ShareTarget[]) =>
     targets.length > 0 && (
       <section aria-label={title}>
         <h3 className={`${styles.groupHeading} text-caption text-subtle`}>
           {title}
         </h3>
-        <ul>{targets.map((target) => row(target, isChosen))}</ul>
+        <ul>{targets.map((target) => row(target))}</ul>
       </section>
     );
   return (
@@ -128,7 +167,8 @@ export function AgentShareRecipients({
         maxLength={256}
       />
       <div className={`${styles.results} buzz-thin-scrollbar`}>
-        {group(`Sending to · ${chosen.length}`, [...chosen], true)}
+        {/* Its rows stay put as picks change, so it names no count; Send does. */}
+        {group("Chosen", first)}
         {group("People", people)}
         {group("Channels", channels)}
         {directory.loading && !people.length ? (

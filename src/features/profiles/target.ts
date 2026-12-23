@@ -38,7 +38,10 @@ export function profileKey(target: string): string | undefined {
     return undefined;
   try {
     const decoded = decode(target.slice(6));
-    return decoded.type === "npub" ? decoded.data : undefined;
+    // nip19 does not check an npub's payload length.
+    return decoded.type === "npub" && /^[0-9a-f]{64}$/.test(decoded.data)
+      ? decoded.data
+      : undefined;
   } catch {
     return undefined;
   }
@@ -67,7 +70,14 @@ export function profileActivityViewKey(target: string): string | undefined {
 /** Transcript destinations an opener has just opened, not yet claimed by the
  * profile shown for them. Each opening is numbered, so a profile can tell a
  * new one from one it already has. */
-const transcriptRequests = new Map<string, number>();
+export type TranscriptInvocation = Readonly<{
+  channelId: string;
+  rootId: string;
+}>;
+const transcriptRequests = new Map<
+  string,
+  { opening: number; invocation: TranscriptInvocation | undefined }
+>();
 /** The Buzz events an opening asks its transcript to show, by opening. */
 const transcriptFocus = new Map<number, readonly string[]>();
 const transcriptListeners = new Set<() => void>();
@@ -88,11 +98,12 @@ export function openProfileTranscript(
   target: string,
   open: (target: string) => boolean,
   focus?: readonly string[],
+  invocation?: TranscriptInvocation,
 ): boolean {
   if (!profileActivityViewKey(target)) return open(target);
   const base = profileHistoryBase(target);
   const opening = ++transcriptOpenings;
-  transcriptRequests.set(base, opening);
+  transcriptRequests.set(base, { opening, invocation });
   if (focus?.length) transcriptFocus.set(opening, focus);
   const opened = open(target);
   if (!opened) {
@@ -119,13 +130,17 @@ export function claimTranscriptFocus(
 }
 /** The opening still asking `target`'s profile for its transcript. */
 export function profileTranscriptRequest(target: string): number | undefined {
-  return transcriptRequests.get(profileHistoryBase(target));
+  return transcriptRequests.get(profileHistoryBase(target))?.opening;
+}
+/** The exact invocation behind a pending app-owned transcript request. */
+export function profileTranscriptInvocation(target: string) {
+  return transcriptRequests.get(profileHistoryBase(target))?.invocation;
 }
 /** Takes `target`'s opening for the profile now showing it, so a profile
  * mounted later, as on returning to the channel, finds nothing to act on. */
 export function claimProfileTranscript(target: string): number | undefined {
   target = profileHistoryBase(target);
-  const opening = transcriptRequests.get(target);
+  const opening = transcriptRequests.get(target)?.opening;
   if (transcriptRequests.delete(target)) changed();
   return opening;
 }

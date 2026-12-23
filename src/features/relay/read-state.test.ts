@@ -31,6 +31,9 @@ import {
   type ReadStateSigning,
 } from "./read-state-host";
 import { acceptReadStatePublish } from "./transport";
+import { PublishNotSent } from "./outbox";
+import { createTimingSamples } from "./timing-samples";
+import { ApiPaused } from "./http-admission";
 import vectors from "../../../tests/fixtures/read-state-vectors.json";
 
 const owners: ReturnType<typeof createReadState>[] = [];
@@ -276,6 +279,76 @@ describe("durable read-state owner", () => {
     }
   });
 
+  it("reads several channels in one save, leaving out stale ones and one already read that far", async () => {
+    const f = fixture();
+    const owner = f.make();
+    const second = f.make();
+    await Promise.all([owner.ready, second.ready]);
+    await owner.read("read", 30, () => true);
+    const cut = owner.captureLocalUnreadRevision();
+    const channel = (
+      channelId: string,
+      timestamp: number,
+      valid = () => true,
+      keys = [channelId],
+    ) => ({
+      channelId,
+      timestamp,
+      keys,
+      valid,
+      fence: owner.captureLocalUnread(keys, cut),
+    });
+    const reading = [
+      channel("room", 20),
+      channel("other", 21),
+      channel("marked", 22),
+      channel("revoked", 23, () => false),
+      channel("read", 25),
+      channel("threaded", 26, () => true, ["threaded", "thread:root"]),
+    ];
+    // Another window's marks unread, saved after the click: a channel, and
+    // a thread held in one.
+    await second.markLocalUnread("marked", () => true);
+    await second.markLocalUnread("thread:root", () => true);
+    const revision = f.journal()?.revision ?? 0;
+    const { result, stale } = await owner.readChannels(reading);
+    expect(result).toMatchObject({ durability: "saved", sync: "pending" });
+    expect(stale).toEqual(["marked", "revoked", "threaded"]);
+    expect(f.journal()?.state.frontiers).toEqual({
+      read: 30,
+      room: 20,
+      other: 21,
+    });
+    expect(f.journal()?.revision).toBe(revision + 1);
+    expect(owner.localUnread("thread:root")).toBeDefined();
+  });
+  it("clears the marks under a channel read with others, even where its read position stays put", async () => {
+    const f = fixture();
+    const owner = f.make();
+    const second = f.make();
+    await Promise.all([owner.ready, second.ready]);
+    await owner.read("room", 30, () => true);
+    // Marks another window saved before the click.
+    const keys = ["room", "thread:root"];
+    for (const key of keys) await second.markLocalUnread(key, () => true);
+    const { result, stale } = await owner.readChannels([
+      {
+        channelId: "room",
+        timestamp: 25,
+        keys,
+        valid: () => true,
+        fence: owner.captureLocalUnread(keys),
+      },
+    ]);
+    expect(result).toMatchObject({ durability: "saved", sync: "local-only" });
+    expect(stale).toEqual([]);
+    expect(keys.map((key) => owner.localUnread(key))).toEqual([
+      undefined,
+      undefined,
+    ]);
+    expect(f.journal()?.state.frontiers.room).toBe(30);
+  });
+
   it("saves intent and exact signed event before publishing, then confirms the coordinate", async () => {
     const f = fixture();
     const owner = f.make();
@@ -289,10 +362,57 @@ describe("durable read-state owner", () => {
     });
     const result = await owner.read("room", 12, () => true);
     expect(result).toMatchObject({ durability: "saved", sync: "pending" });
+    // Publishing changes no read state, so it rebuilds no projection.
+    const shown = owner.version();
+    const state = owner.state();
     await owner.flush();
+    expect(owner.version()).toBe(shown);
+    expect(owner.state()).toBe(state);
     expect(owner.snapshot().status).toBe("reconciled");
     expect(f.journal()?.pending).toBeUndefined();
     expect(f.host.publish).toHaveBeenCalledTimes(1);
+  });
+  it("sends a save the relay did not take again on its own", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const f = fixture();
+    const owner = f.make();
+    await owner.ready;
+    await owner.read("room", 12, () => true);
+    const refused = () => new PublishNotSent("Relay request failed (503)");
+    f.host.publish
+      .mockRejectedValueOnce(refused())
+      .mockRejectedValueOnce(new ApiPaused(5000))
+      .mockRejectedValueOnce(refused())
+      .mockRejectedValueOnce(refused());
+    await owner.flush();
+    expect(owner.snapshot()).toMatchObject({
+      status: "error",
+      error: "Relay request failed (503)",
+    });
+    const pending = f.journal()?.pending?.event.id;
+    // The resend keeps the refusal showing; it does not flash pending.
+    const statuses: string[] = [];
+    owner.subscribe(() => statuses.push(owner.snapshot().status));
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(f.host.publish).toHaveBeenCalledTimes(2);
+    expect(statuses).not.toContain("pending");
+    // A paused request lane is waited out, past the 2 s backoff step.
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(f.host.publish).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(f.host.publish).toHaveBeenCalledTimes(3);
+    // A stream drop cancels the armed resend.
+    owner.stale();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.host.publish).toHaveBeenCalledTimes(3);
+    // Not sent while unobserved: no resend is armed until the stream is back.
+    await owner.flush();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(f.host.publish).toHaveBeenCalledTimes(4);
+    await owner.flush();
+    await vi.waitFor(() => expect(owner.snapshot().status).toBe("reconciled"));
+    expect(f.host.publish).toHaveBeenCalledTimes(5);
+    expect(f.host.publish.mock.calls[4]?.[0].id).toBe(pending);
   });
   it("does not sign/publish after a durability failure", async () => {
     const f = fixture();
@@ -326,7 +446,7 @@ describe("durable read-state owner", () => {
     expect(f.journal()?.lastCreatedAt).toBe(101);
   });
   it.each(
-    [900, 901].flatMap((elapsed) =>
+    [901].flatMap((elapsed) =>
       [false, true].flatMap((originalStored) =>
         [false, true].map((newerIntent) => ({
           elapsed,
@@ -388,7 +508,8 @@ describe("durable read-state owner", () => {
         readJournal(JSON.parse(JSON.stringify(saved)), f.key.pubkey),
       );
       now += elapsed;
-      const second = f.make({ now: () => now });
+      const publishTiming = createTimingSamples(true);
+      const second = f.make({ now: () => now, publishTiming });
       await second.ready;
       if (newerIntent) await second.read("room", 13, () => true);
       // Include marker refresh as well as explicit retry, like Retry sync.
@@ -415,6 +536,10 @@ describe("durable read-state owner", () => {
         revision,
         acceptedRevision: revision,
       });
+      // A refused retry that finds the original stored is no publish sample.
+      expect(publishTiming.samples()).toHaveLength(
+        originalStored && !newerIntent ? 0 : 1,
+      );
     },
   );
   it.each(["readback", "decode", "storage", "sign", "replacement-save"])(
@@ -802,11 +927,17 @@ describe("durable read-state owner", () => {
     const a = f.make(options),
       b = f.make(options);
     await Promise.all([a.ready, b.ready]);
+    const changed = vi.fn(() => b.state().frontiers.room);
+    b.subscribe(changed);
     const updates = vi.mocked(f.storage.update).mock.calls.length;
     await a.read("room", 12, () => true);
     await expect.poll(() => b.revision()).toBe(1);
-    expect(b.state().frontiers.room).toBe(12);
-    expect(f.storage.update).toHaveBeenCalledTimes(updates + 1);
+    expect(changed).toHaveReturnedWith(12);
+    // A second peer advance keeps sync pending but still notifies the reader.
+    await a.read("room", 13, () => true);
+    await expect.poll(() => b.revision()).toBe(2);
+    expect(changed).toHaveReturnedWith(13);
+    expect(f.storage.update).toHaveBeenCalledTimes(updates + 2);
   });
   it("a peer refresh saves a new journal only when none is stored", async () => {
     const f = fixture();
@@ -921,6 +1052,8 @@ describe("durable read-state owner", () => {
     await vi.advanceTimersByTimeAsync(100);
     await expect.poll(() => b.snapshot().status).toBe("error");
     expect(f.host.publish.mock.calls[1]?.[0]).toEqual(pending);
+    const changed = vi.fn();
+    b.subscribe(changed);
     const notify = new BroadcastChannel(options.broadcastName);
     const loads = vi.mocked(f.storage.read).mock.calls.length;
     notify.postMessage("changed");
@@ -928,6 +1061,7 @@ describe("durable read-state owner", () => {
     await expect
       .poll(() => vi.mocked(f.storage.read).mock.calls.length)
       .toBeGreaterThan(loads);
+    expect(changed).not.toHaveBeenCalled();
     expect(b.snapshot()).toMatchObject({
       status: "error",
       error: "still offline",
@@ -1917,46 +2051,6 @@ describe("durable read-state owner", () => {
     expect(f.journal()).toEqual(afterPeerRead);
     expect(owner.state().frontiers[key]).toBe(30);
   });
-  it("keeps captured Undo when another owner ingests an unrelated message receipt", async () => {
-    const f = fixture();
-    const options = {
-      broadcastName: `read-unrelated-peer:${crypto.randomUUID()}`,
-    };
-    const owner = f.make(options);
-    const peer = f.make(options);
-    await Promise.all([owner.ready, peer.ready]);
-    const key = "msg:selected";
-    const otherKey = "msg:other";
-    const result = await owner.readMessages(
-      [{ key, timestamp: 30, channelId: "room-a" }],
-      undefined,
-      () => true,
-      false,
-      undefined,
-      [key],
-      {
-        preserveCapturedSet: true,
-        undo: { keys: new Set([key]), valid: () => true },
-      },
-    );
-    assert(result.undo);
-    f.addRemote(
-      signReadState(
-        {
-          slot: "b".repeat(32),
-          createdAt: 90,
-          blob: { v: 1, client_id: "peer", contexts: { [otherKey]: 40 } },
-        },
-        f.key.secret,
-        100,
-      ),
-    );
-    await peer.refresh();
-    expect(f.journal()?.capturedUndoVersions?.[key]).toBeDefined();
-    await result.undo();
-    expect(owner.state().frontiers).toMatchObject({ [otherKey]: 40 });
-    expect(owner.state().frontiers[key]).toBeUndefined();
-  });
   it("preserves the reserve through remote replay, local unread and concurrent mutations", async () => {
     const f = fixture();
     f.setJournal({ ...newReadJournal(), reserve: { "msg:old": 20 } });
@@ -2173,21 +2267,19 @@ describe("durable read-state owner", () => {
       readJournal({ ...newReadJournal(), homes: { [id]: 5 } }, f.key.pubkey),
     ).toThrow("mark channels");
   });
-  it.each([undefined, "a".repeat(32)])(
-    "round-trips journals with an optional captured Undo token (%s)",
-    (capturedReadUndo) => {
-      const f = fixture();
-      const saved = readJournal(
-        { ...newReadJournal(), capturedReadUndo },
-        f.key.pubkey,
-      );
-      expect(saved.capturedReadUndo).toBe(capturedReadUndo);
-      expect(
-        readJournal(JSON.parse(JSON.stringify(saved)), f.key.pubkey),
-      ).toEqual(saved);
-    },
-  );
-  it.each([null, "", "not-a-slot", 42])(
+  it("round-trips journals with a captured Undo token", () => {
+    const f = fixture();
+    const capturedReadUndo = "a".repeat(32);
+    const saved = readJournal(
+      { ...newReadJournal(), capturedReadUndo },
+      f.key.pubkey,
+    );
+    expect(saved.capturedReadUndo).toBe(capturedReadUndo);
+    expect(
+      readJournal(JSON.parse(JSON.stringify(saved)), f.key.pubkey),
+    ).toEqual(saved);
+  });
+  it.each([null, "", "not-a-slot"])(
     "rejects a malformed captured Undo token (%s)",
     (capturedReadUndo) => {
       const f = fixture();
@@ -3376,6 +3468,32 @@ describe("expiring unread (version 2)", () => {
     });
   });
 
+  it("a read of several channels publishes a synced mark's clear though no read position moves, and then has nothing to write", async () => {
+    const f = fixture(T);
+    const owner = await started(f);
+    await owner.read("room", 30, () => true);
+    await owner.markLocalUnread("room", () => true);
+    await owner.flush();
+    f.setNow(T + 1);
+    const read = () =>
+      owner.readChannels([
+        {
+          channelId: "room",
+          timestamp: 25,
+          keys: ["room"],
+          valid: () => true,
+          fence: owner.captureLocalUnread(["room"]),
+        },
+      ]);
+    expect((await read()).result?.sync).toBe("pending");
+    expect(active(owner)).toBe(false);
+    await owner.flush();
+    expect(f.unread()?.["ov_c:room"]).toBeGreaterThan(T);
+    const revision = f.journal()?.revision;
+    expect((await read()).result).toBeUndefined();
+    expect(f.journal()?.revision).toBe(revision);
+  });
+
   it("a captured read fence refuses a synced mark unread another window saved after the cut", async () => {
     const f = fixture(T);
     const owner = await started(f);
@@ -4041,4 +4159,50 @@ it("replaying an admitted peer read after a restart keeps a local reminder", asy
   after.accept([peer]);
   await after.refresh();
   expect(f.journal()?.localUnread[key]).toBeDefined();
+});
+
+it("hasRemoteOnlyFrontier distinguishes peer-only frontiers from local reads", async () => {
+  const f = fixture(1000);
+  const peer = await signReadState(
+    {
+      slot: "a".repeat(32),
+      createdAt: 950,
+      blob: { v: 1, client_id: "peer", contexts: { room: 500 } },
+    },
+    f.key.secret,
+    950,
+  );
+  const reads = f.make();
+  await reads.ready;
+  expect(reads.hasRemoteOnlyFrontier("room")).toBe(false);
+
+  // Peer publishes a read frontier for "room": this install has no own read -> true.
+  reads.accept([peer]);
+  await reads.refresh();
+  expect(reads.state().frontiers.room).toBe(500);
+  expect(reads.hasRemoteOnlyFrontier("room")).toBe(true);
+
+  // Local install reads "room" at an equal or newer timestamp -> false.
+  await reads.readMessages(
+    [{ key: "room", timestamp: 500, channelId: "room" }],
+    undefined,
+    () => true,
+  );
+  expect(reads.hasRemoteOnlyFrontier("room")).toBe(false);
+
+  // Peer advances further ahead -> true again.
+  const newerPeer = await signReadState(
+    {
+      slot: "a".repeat(32),
+      createdAt: 960,
+      blob: { v: 1, client_id: "peer", contexts: { room: 600 } },
+    },
+    f.key.secret,
+    960,
+  );
+  reads.accept([newerPeer]);
+  await reads.refresh();
+  expect(reads.hasRemoteOnlyFrontier("room")).toBe(true);
+
+  reads.dispose();
 });

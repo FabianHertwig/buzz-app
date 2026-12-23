@@ -7,7 +7,6 @@ import { BestieConversation } from "../../src/bundled/bestie/BestieConversation"
 import { createNavigationController } from "../../src/features/navigation/controller";
 import { createMemoryHistory } from "../../src/features/navigation/history";
 import type { PageNavigation } from "../../src/features/navigation/service";
-import { threadBinding } from "../../src/features/relay/thread-window";
 import { createRelaySession } from "../../src/features/relay/session";
 import type { RelayData } from "../../src/features/relay/service";
 import {
@@ -19,6 +18,7 @@ import {
   bounds,
   signed,
   profile,
+  threadWindowPage,
 } from "../../src/features/relay/testing";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { RobotIcon } from "../../src/shared/design-system/icons";
@@ -82,35 +82,16 @@ const owner = createRelaySession(
       (
         await Promise.all(
           filters.map(async (filter) => {
-            if (filter.thread_window) {
-              const selected = roots.findIndex(
-                (root) => root.id === filter["#e"]?.[0],
+            if (filter.thread_window)
+              return threadWindowPage(
+                {
+                  relay: authority,
+                  scope: "https://test.example",
+                  viewer: viewer.pubkey,
+                },
+                filter,
+                [...roots, ...replies],
               );
-              return [
-                ...replies.slice(selected, selected + 1),
-                signed(authority, {
-                  kind: 39007,
-                  tags: [
-                    [
-                      "d",
-                      await threadBinding(
-                        filter,
-                        "https://test.example",
-                        viewer.pubkey,
-                      ),
-                    ],
-                    ["h", id],
-                    ["e", filter["#e"]?.[0] ?? ""],
-                  ],
-                  content: JSON.stringify({
-                    version: 1,
-                    direction: "older",
-                    has_more: false,
-                    next_cursor: null,
-                  }),
-                }),
-              ];
-            }
             if (filter.kinds?.includes(0))
               return [
                 profile(viewer, { name: "Avery" }),

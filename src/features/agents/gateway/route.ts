@@ -7,6 +7,7 @@ import {
   identityErrors,
 } from "./contract";
 import { gatewayDescriptor, type GatewayDescriptor } from "./descriptor";
+import { freezeArray } from "../../../shared/freeze-array.ts";
 
 // One owner decides, per local agent membership, whether its inference goes
 // through the agent gateway. Only an origin the descriptor doesn't name
@@ -72,14 +73,19 @@ export type GatewayRoute =
  * transport read from NIP-11 `read_state_snapshot.community_id` when it was
  * created (undefined id: none), with the session it came from. A socket
  * reconnect keeps the session, so it changes nothing; a replaced session is
- * new evidence and returns the route to pending, even with the same ID. An
- * older session's ID never stands in for a new one's. */
+ * new evidence and returns the route to pending, even with the same ID,
+ * except after a reload in place (`reloading`). An older session's ID never
+ * stands in for a new one's. */
 export type GatewayMembership = Readonly<{
   key: AgentKey;
   origin: string;
   owner: string;
   pubkey: string;
   community?: Readonly<{ id: string | undefined; session: object }> | undefined;
+  /** Its community is reloading in place (Cmd+R), which keeps running agents:
+   * an eligible route holds, with the turns running under it, until the new
+   * session reads the same community ID. */
+  reloading?: true;
 }>;
 /** Sends one GET through a native grant for the gateway origin. */
 export type GatewayRequest = (request: HostRequest) => Promise<HostResponse>;
@@ -247,7 +253,7 @@ export class GatewayRoutes {
    * before feeding memberships. */
   selectHarnesses(selection: Promise<readonly string[] | undefined>) {
     const settled = selection
-      .catch(() => Object.freeze([]))
+      .catch(() => freezeArray([]))
       .then((list) => {
         if (this.selection !== settled) return list;
         this.selection = list;
@@ -274,7 +280,8 @@ export class GatewayRoutes {
   }
 
   /** Records `member`'s current state. Any change to what decides its route
-   * returns it to pending and probes it again. */
+   * returns it to pending and probes it again, except that an eligible route
+   * holds through a reload in place (`survivesReload`). */
   setMembership(member: GatewayMembership) {
     const prior = this.members.get(member.key);
     if (
@@ -286,11 +293,33 @@ export class GatewayRoutes {
       prior.community?.id === member.community?.id
     )
       return;
+    if (prior && this.survivesReload(prior, member)) {
+      this.members.set(
+        member.key,
+        member.community ? member : { ...member, community: prior.community },
+      );
+      return;
+    }
     if (prior) this.forget(prior);
     this.members.set(member.key, member);
     this.bump(member.key);
     this.probe(member.key);
     this.notify(member.key);
+  }
+
+  /** Whether `prior`'s eligible route holds for `member`: the same agent,
+   * while its community reloads in place or once that reload's session read
+   * the same community ID. */
+  private survivesReload(prior: GatewayMembership, member: GatewayMembership) {
+    return (
+      prior.origin === member.origin &&
+      prior.owner === member.owner &&
+      prior.pubkey === member.pubkey &&
+      (member.community
+        ? !!prior.reloading && prior.community?.id === member.community.id
+        : !!member.reloading) &&
+      this.routeFor(member.key).kind === "eligible"
+    );
   }
 
   removeMembership(key: AgentKey) {
@@ -628,7 +657,7 @@ async function probeOnce(
   )
     return { reason: "gateway_error" };
   return Object.freeze({
-    harnesses: Object.freeze([...new Set<string>(harnesses)]),
+    harnesses: freezeArray([...new Set<string>(harnesses)]),
   });
 }
 /** A harness name a type declares and the gateway's flag lists. */
@@ -662,6 +691,8 @@ const blocked = (
 /** This app's routes, from this build's descriptor. */
 export const gatewayRoutes = new GatewayRoutes(gatewayDescriptor);
 export const routeFor = (key: AgentKey) => gatewayRoutes.routeFor(key);
+export const routeForTurn = (key: AgentKey, wait: AbortSignal) =>
+  gatewayRoutes.routeForTurn(key, wait);
 export const routeReady = (key: AgentKey, signal: AbortSignal) =>
   gatewayRoutes.routeReady(key, signal);
 export const subscribeRoute = (key: AgentKey, listener: () => void) =>

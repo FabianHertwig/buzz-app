@@ -29,3 +29,21 @@ it("keeps public and raw media on their own links", () => {
   expect(signedUrl(asset, metadata)).toBeUndefined();
   expect(signedUrl(raw, metadata)).toBeUndefined();
 });
+
+it("takes a private-user-images link as signed only with a jwt", () => {
+  const unsigned = signed.replace("?jwt=token", "?jwt=");
+  const metadata = attachmentMetadata(
+    `<img src="${signed}" data-canonical-src="${asset}"><img src="${unsigned}" data-canonical-src="${asset}">`,
+  );
+  expect(signedUrl(asset, metadata)).toBe(signed);
+  expect(
+    signedUrl(asset, attachmentMetadata(`<img src="${unsigned}">`)),
+  ).toBeUndefined();
+});
+
+it("takes signed links only from media sources", () => {
+  const metadata = attachmentMetadata(
+    `<a href="${signed}">Screenshot.png</a><img src="${asset}" data-canonical-src="${signed}">`,
+  );
+  expect(signedUrl(asset, metadata)).toBeUndefined();
+});

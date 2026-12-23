@@ -17,18 +17,28 @@ export type InterruptedMention = Readonly<{
 }>;
 /** A channel string, including legacy records, keeps native placement, as
  * does a record without `placement`. Pending work can still route; any
- * accepted task has its own saved route. */
+ * accepted routed subthread has its own saved route. */
 type InterruptedEntry =
   | string
   | Readonly<{
       channel: string;
       placement?: "pending";
       mention?: InterruptedMention;
+      /** A change of harness stopped it, so any harness takes it again. */
+      switched?: true;
+      /** A lost connection stopped it, in this conversation
+       * (`RunnerHost.conversation`) when it was known. */
+      cutOff?: Readonly<{ conversation?: string }>;
     }>;
 export type InterruptedTurns = Readonly<Record<string, InterruptedEntry>>;
 export type Interrupted = Readonly<Record<string, InterruptedTurns>>;
 
 const ID = /^[0-9a-f]{64}$/;
+
+const cutOffMark = (value: unknown) =>
+  !!value &&
+  typeof value === "object" &&
+  (!("conversation" in value) || typeof value.conversation === "string");
 
 function interruptedMention(value: unknown): value is InterruptedMention {
   if (!value || typeof value !== "object") return false;
@@ -56,6 +66,8 @@ function interruptedEntry(value: unknown): value is InterruptedEntry {
       "channel" in value &&
       typeof value.channel === "string" &&
       (!("placement" in value) || value.placement === "pending") &&
+      (!("switched" in value) || value.switched === true) &&
+      (!("cutOff" in value) || cutOffMark(value.cutOff)) &&
       (!("mention" in value) || interruptedMention(value.mention)))
   );
 }
@@ -63,9 +75,52 @@ function interruptedEntry(value: unknown): value is InterruptedEntry {
 /** Whether the turn kept its native placement. */
 export const interruptedNative = (entry: InterruptedEntry | undefined) =>
   typeof entry === "string" || (!!entry && entry.placement !== "pending");
+/** Whether a change of harness stopped the turn. */
+export const interruptedBySwitch = (entry: InterruptedEntry | undefined) =>
+  typeof entry === "object" && entry.switched === true;
+/** The entry, marked as stopped by a change of harness. */
+export const switchedEntry = (entry: InterruptedEntry): InterruptedEntry =>
+  typeof entry === "string"
+    ? { channel: entry, switched: true }
+    : { ...entry, switched: true };
+/** How a lost connection stopped the turn, if one did. */
+export const interruptedCutOff = (entry: InterruptedEntry | undefined) =>
+  typeof entry === "object" ? entry.cutOff : undefined;
+/** The entry, marked as stopped by a lost connection. */
+export const cutOffEntry = (
+  entry: InterruptedEntry,
+  conversation: string | undefined,
+): InterruptedEntry => ({
+  ...(typeof entry === "string" ? { channel: entry } : entry),
+  cutOff: conversation === undefined ? {} : { conversation },
+});
 /** What a plugin gave the mention's turn, when anything. */
 export const interruptedMentionOf = (entry: InterruptedEntry | undefined) =>
   typeof entry === "object" ? entry.mention : undefined;
+
+/** A switch-stopped turn is saved wrapped, without a top-level channel, so a
+ * client that predates it skips the turn rather than taking it for one Buzz
+ * closing stopped, which it may resume without asking. */
+function savedEntry(entry: InterruptedEntry) {
+  if (!interruptedBySwitch(entry) || typeof entry !== "object") return entry;
+  const { switched: _, ...turn } = entry;
+  return { switched: turn };
+}
+function readEntry(value: unknown): InterruptedEntry | undefined {
+  if (
+    value &&
+    typeof value === "object" &&
+    "switched" in value &&
+    value.switched &&
+    typeof value.switched === "object"
+  ) {
+    const turn = value.switched;
+    return interruptedEntry(turn) && typeof turn === "object"
+      ? switchedEntry(turn)
+      : undefined;
+  }
+  return interruptedEntry(value) ? value : undefined;
+}
 
 export function interruptedChannels(turns: InterruptedTurns = {}) {
   return Object.fromEntries(
@@ -77,22 +132,38 @@ export function interruptedChannels(turns: InterruptedTurns = {}) {
 }
 
 export function readInterrupted(storage: AgentStore): Interrupted {
+  return interruptedOf(
+    storage.keys().map((key) => [key, storage.get(key)] as const),
+  );
+}
+
+/** What is saved now, also by another program sharing agent storage, which
+ * this program's copy shows only after a restart. */
+export async function readSavedInterrupted(
+  storage: AgentStore,
+): Promise<Interrupted> {
+  return interruptedOf(Object.entries(await storage.scan(INTERRUPTED_PREFIX)));
+}
+
+function interruptedOf(
+  entries: readonly (readonly [string, string | null])[],
+): Interrupted {
   const turns: Record<string, InterruptedTurns> = {};
-  for (const key of storage.keys()) {
+  for (const [key, value] of entries) {
     if (!key.startsWith(INTERRUPTED_PREFIX)) continue;
     const agent = key.slice(INTERRUPTED_PREFIX.length);
     let stored: unknown;
     try {
-      stored = JSON.parse(storage.get(key) ?? "null");
+      stored = JSON.parse(value ?? "null");
     } catch {
       continue;
     }
     if (!AGENT_KEY.test(agent) || !stored || typeof stored !== "object")
       continue;
-    const ids = Object.entries(stored).filter(
-      (entry): entry is [string, InterruptedEntry] =>
-        ID.test(entry[0]) && interruptedEntry(entry[1]),
-    );
+    const ids = Object.entries(stored).flatMap(([id, value]) => {
+      const entry = ID.test(id) ? readEntry(value) : undefined;
+      return entry === undefined ? [] : [[id, entry] as const];
+    });
     if (ids.length) turns[agent] = Object.fromEntries(ids);
   }
   return turns;
@@ -107,6 +178,12 @@ export function writeInterrupted(
 ) {
   return storage.set(
     `${INTERRUPTED_PREFIX}${agent}`,
-    Object.keys(turns).length ? JSON.stringify(turns) : null,
+    Object.keys(turns).length
+      ? JSON.stringify(
+          Object.fromEntries(
+            Object.entries(turns).map(([id, entry]) => [id, savedEntry(entry)]),
+          ),
+        )
+      : null,
   );
 }

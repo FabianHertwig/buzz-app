@@ -24,7 +24,7 @@ function renderHistoryMenu(props: ComponentProps<typeof DocHistoryMenu>) {
   );
 }
 
-it("retries history, pages the open submenu, and selects with the retained offset", async () => {
+it("retries history, pages the open submenu, and selects an older revision by ID", async () => {
   const fixture = await workspaceFixture();
   const { workspace } = fixture;
   const doc = fixture.seed("Plan", "Original");
@@ -80,7 +80,7 @@ it("retries history, pages the open submenu, and selects with the retained offse
   await userEvent.click(
     await screen.findByRole("menuitem", { name: /Older plan/ }),
   );
-  expect(onSelect).toHaveBeenCalledWith(doc.revision, 100);
+  expect(onSelect).toHaveBeenCalledWith(doc.revision);
   await waitFor(() =>
     expect(screen.queryByRole("menu")).not.toBeInTheDocument(),
   );

@@ -8,9 +8,16 @@ import { subscribeRelayTraffic } from "../relay/live";
 import { matchesEvent } from "../relay/projection";
 import { provideRelay } from "../relay/service";
 import type { ReadTransport } from "../relay/transport";
-import { keypair, metadata, roster, signed, profile } from "../relay/testing";
+import {
+  keypair,
+  metadata,
+  roster,
+  signed,
+  profile,
+  verifyTestSignatures,
+} from "../relay/testing";
 import type { ReadFilter, RelayEvent } from "../relay/events";
-import { ownerReads, readyOwnerReads } from "./reads";
+import { ownerReads, readyAgentReads } from "./reads";
 import { pubkeyOf } from "./membership";
 import { localStore } from "./state";
 import { AgentsService, type AgentCommunities, type Delivery } from "./service";
@@ -79,6 +86,7 @@ async function fixture() {
           async (t) => signed(viewer, t),
           viewer.pubkey,
           callbacks,
+          verifyTestSignatures,
           () => {
             const socket = new Socket();
             sockets.push(socket);
@@ -163,7 +171,7 @@ async function fixture() {
     undefined,
     async (handle, signal) => {
       waiting();
-      const reads = await readyOwnerReads(relayData, handle, signal);
+      const reads = await readyAgentReads(relayData, handle, signal);
       acquired.push(reads?.connection);
       return reads;
     },

@@ -35,17 +35,18 @@ export function useOpenedSession<T extends Saved>(
   label?: (channelId: string) => ChannelLabel | undefined,
   scope?: "thread" | "channel" | "community",
 ): { session?: T; searching?: boolean; error?: string } {
+  const invocation = !!conversation?.invocation && !!conversation.rootId;
   const places: Place[] = conversation
     ? [
         ...(conversation.rootId
           ? [{ channelId: conversation.channelId, root: conversation.rootId }]
           : []),
-        { channelId: conversation.channelId },
+        ...(!invocation ? [{ channelId: conversation.channelId }] : []),
       ]
     : [];
   const bound = (place: Place) =>
     saved.find((item) =>
-      scope === "community"
+      !invocation && scope === "community"
         ? item.community
         : !item.community &&
           item.channelId === place.channelId &&
@@ -53,7 +54,7 @@ export function useOpenedSession<T extends Saved>(
     );
   const exact = places[0] && bound(places[0]);
   const key = conversation
-    ? `${scope ?? ""}:${conversation.channelId}/${conversation.rootId ?? ""}`
+    ? `${invocation ? "invocation" : (scope ?? "")}:${conversation.channelId}/${conversation.rootId ?? ""}`
     : "";
   const [found, setFound] = useState<{
     key: string;
@@ -81,6 +82,14 @@ export function useOpenedSession<T extends Saved>(
           });
         }
         if (abort.signal.aborted) return;
+        if (
+          invocation &&
+          session &&
+          (session.community ||
+            session.channelId !== place.channelId ||
+            session.root !== place.root)
+        )
+          continue;
         if (session) return setFound({ key, session });
       }
       setFound({ key });
@@ -127,7 +136,7 @@ export function useOpenTranscript<T>(
   close?: () => void,
 ) {
   const place = conversation
-    ? `${conversation.channelId}/${conversation.rootId ?? ""}`
+    ? `${conversation.invocation ? "invocation:" : ""}${conversation.channelId}/${conversation.rootId ?? ""}`
     : "";
   const [shown, setShown] = useState<{
     place: string;

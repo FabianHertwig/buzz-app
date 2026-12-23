@@ -215,6 +215,9 @@ it("leaves a config off Recommended unchanged, and drops only the preset", () =>
   expect(followRecommended(own, own, GOOSE)).toBe(own);
   expect(offRecommended({ ...own, preset: "recommended" })).toEqual(own);
   expect(offRecommended(own)).toBe(own);
+  // A harness's own preset isn't Recommended, so it stays.
+  for (const preset of ["opencode", "custom"])
+    expect(offRecommended({ ...own, preset })).toEqual({ ...own, preset });
   // Going on Recommended drops its own model settings, so neither a run nor
   // its synced settings can hold a level the recommendation contradicts.
   expect(withRecommended({ ...own, instructions: "Be brief." })).toEqual({

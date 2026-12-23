@@ -12,11 +12,8 @@ export function avatarSource(value: unknown): string | undefined {
   if (source.length > 2048) return undefined;
   try {
     const url = new URL(source);
-    if (url.protocol === "https:" && !url.username && !url.password) {
-      // Display metadata is generated locally, never trusted from a profile.
-      if (url.hash.startsWith("#buzz-avatar-display=")) url.hash = "";
+    if (url.protocol === "https:" && !url.username && !url.password)
       return url.href;
-    }
   } catch {
     /* Missing/invalid optional artwork falls back to initials. */
   }
@@ -67,45 +64,89 @@ function emojiSvg(emoji: string, color: string) {
  * session's authenticated media path (never the raw URL). */
 export function avatarMedia(
   value: unknown,
-  media: ((url: string, size?: "small") => string | undefined) | undefined,
+  media: ((url: string, size: "small") => string | undefined) | undefined,
 ) {
   const source = avatarSource(value);
-  const animated = animatedAvatarSource(source);
-  if (animated && media) {
-    const poster = media(animated.poster, "small");
-    const animation = media(animated.animation);
-    return poster && animation
-      ? `${poster.split("#", 1)[0]}#buzz-avatar-display=${encodeURIComponent(animation)}`
-      : poster;
-  }
   return source?.startsWith("data:")
     ? source
-    : source && media?.(source.split("#buzz-anim=", 1)[0] ?? source, "small");
+    : source && media?.(source, "small");
 }
 
-/** Decode the interoperable poster/animation descriptor before authorizing media. */
-export function animatedAvatarSource(value: string | undefined) {
-  const parts = avatarAnimationParts(value);
-  if (!parts) return;
-  const poster = avatarSource(parts.poster);
-  const animation = avatarSource(parts.animation);
-  if (poster?.startsWith("https://") && animation?.startsWith("https://"))
-    return { poster, animation };
-}
-
-/** Also used after both URLs have been mapped through the authorized media adapter. */
-export function avatarAnimationParts(
-  value: string | undefined,
-  marker = "#buzz-anim=",
+/** The one source rule for an identity's picture, wherever it is drawn: a
+ * loaded profile wins, including one without a picture (initials). A picture a
+ * record lists, such as an agent's library entry, covers only the wait for that
+ * profile, or an identity that never published one. Pass it to avatarMedia. */
+export function identityPicture(
+  profile: { picture?: string } | undefined,
+  listed?: string,
 ) {
-  const index = value?.indexOf(marker) ?? -1;
-  if (!value || index <= 0 || value.indexOf("#") !== index) return;
+  return profile ? profile.picture : listed;
+}
+
+const animationMark = "#buzz-anim=";
+
+/** Old Buzz's animated avatar, `<poster>#buzz-anim=<encodeURIComponent(animation)>`,
+ * as desktop, mobile and the relay read it. Only two relay media blobs sharing
+ * an origin, so no token can ride along. */
+export function animatedAvatar(
+  picture: unknown,
+): { poster: string; animation: string } | undefined {
+  if (typeof picture !== "string" || picture.length > 2048) return;
+  const mark = picture.indexOf(animationMark);
+  if (mark <= 0) return;
+  const encoded = picture.slice(mark + animationMark.length);
+  // encodeURIComponent's alphabet plus valid escapes, as the relay accepts.
+  if (!/^(?:[A-Za-z0-9\-_.!~*'()]|%[0-9A-Fa-f]{2})+$/.test(encoded)) return;
+  let animation: string;
   try {
-    return {
-      poster: value.slice(0, index),
-      animation: decodeURIComponent(value.slice(index + marker.length)),
-    };
+    animation = decodeURIComponent(encoded);
   } catch {
-    // Malformed optional metadata leaves the still image usable.
+    return;
   }
+  const poster = picture.slice(0, mark);
+  const still = relayMedia(poster);
+  const moving = relayMedia(animation);
+  if (!still || !moving || still.origin !== moving.origin) return;
+  return { poster, animation };
+}
+
+/** A plain relay GIF or WebP picture, as old Buzz and agents saved animated
+ * avatars before descriptors: it may be its own animation. */
+export function savedAnimation(
+  picture: unknown,
+): { animation: string; type: "image/gif" | "image/webp" } | undefined {
+  if (typeof picture !== "string") return;
+  const extension = relayMedia(picture)?.pathname.split(".")[1];
+  if (extension === "gif" || extension === "webp")
+    return { animation: picture, type: `image/${extension}` };
+}
+
+/** The descriptor for two uploaded blobs; throws unless it reads back as them. */
+export function animatedAvatarPicture(poster: string, animation: string) {
+  const picture = `${poster}${animationMark}${encodeURIComponent(animation)}`;
+  const parts = animatedAvatar(picture);
+  if (parts?.poster !== poster || parts.animation !== animation)
+    throw new Error("The server did not return an animated avatar.");
+  return picture;
+}
+
+/** A relay blob URL as uploads return it: canonical https, no credentials,
+ * query or fragment (not even an empty one), /media/<sha256>[.<ext>]. */
+function relayMedia(value: string) {
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    return;
+  }
+  if (
+    url.href !== value ||
+    url.protocol !== "https:" ||
+    url.username ||
+    url.password ||
+    /[?#]/.test(value) ||
+    !/^\/media\/[0-9a-f]{64}(?:\.[a-z0-9]{1,8})?$/.test(url.pathname)
+  )
+    return;
+  return url;
 }

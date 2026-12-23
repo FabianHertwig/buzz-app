@@ -9,12 +9,15 @@ import {
   useEffect,
 } from "react";
 import { createRoot } from "react-dom/client";
+import { registerNavigationShortcuts } from "../../src/app/shortcuts";
 import * as docs from "../../src/bundled/docs";
 import * as links from "../../src/bundled/links";
 import { ConversationService } from "../../src/features/conversation/service";
 import { provideNavigation } from "../../src/features/navigation/service";
 import { PagesService } from "../../src/features/pages/service";
 import { PanelsService } from "../../src/features/panels/service";
+import { SettingsCardsService } from "../../src/features/settings/service";
+import { ShortcutsService } from "../../src/features/shortcuts/service";
 import { docsFixture } from "../../src/bundled/docs/testing";
 import {
   docMarkdownLink,
@@ -25,16 +28,25 @@ import type {
   RelayData,
   RelaySnapshot,
 } from "../../src/features/relay/service";
+import { mediaUrl } from "../../src/features/relay/transport";
 import { message } from "../../src/features/relay/testing";
 import type { AddedTool } from "../../src/buzz-mcp/session-tools";
 import type { PageNavigation } from "../../src/features/navigation/service";
 import type { PageProps } from "../../src/features/pages/service";
 import type { ComponentType } from "react";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
+import { Dialog } from "../../src/shared/design-system/ui/Dialog";
 import { ChannelWorkspaceFixture } from "./channel-workspace";
 import "../../src/shared/styles/globals.css";
 
-const f = await docsFixture({ live: true });
+const params = new URLSearchParams(location.search);
+const mode = params.get("artifact-summaries");
+const artifactReadMode =
+  mode === "compact" || mode === "legacy" ? mode : undefined;
+const f = await docsFixture({
+  live: true,
+  ...(artifactReadMode ? { artifactReadMode } : {}),
+});
 const research = f.seed(
   "Storage research",
   "# Findings\n\nEach working doc has its own private system channel.\n\n- Stable doc identity\n- Retained revisions\n- Explicit sharing",
@@ -58,6 +70,17 @@ const sharedChannel = f.channels.get(sharedDoc.channel);
 if (!sharedChannel) throw new Error("Missing shared doc storage");
 sharedChannel.creator = f.sam.pubkey;
 sharedChannel.roles = { [f.sam.pubkey]: "owner", [f.viewer.pubkey]: "guest" };
+if (artifactReadMode) {
+  const body =
+    "The archive records revisions of the storage specification. Review each entry before publishing.\n\n".repeat(
+      245,
+    );
+  for (let n = 1; n <= 24; n++)
+    f.seed(
+      `Archive document ${String(n).padStart(2, "0")}`,
+      n === 24 ? `${body}Search marker: quartz-lantern` : body,
+    );
+}
 const general = "00000001-1111-4111-8111-111111111111";
 f.channels.set(general, {
   id: general,
@@ -70,7 +93,7 @@ f.channels.set(general, {
   updated: 1_790_000_000,
 });
 const planLink = docMarkdownLink(plan, f.origin);
-const sharedLink = new URLSearchParams(location.search).has("old-link")
+const sharedLink = params.has("old-link")
   ? planLink.replace("id=buzz.docs", "id=com.squareup.docs")
   : planLink;
 f.accepted.push(
@@ -96,6 +119,8 @@ const snapshot: RelaySnapshot = {
   origin: f.origin,
   session: {
     ...f.session,
+    media: (url, size, channel) =>
+      mediaUrl(url, undefined, f.origin, size, channel),
     configArtifactWriter: {
       ...artifactWriter,
       async publish(...args) {
@@ -122,9 +147,26 @@ ctx.provide("pluginStatus", {
 });
 const conversation = new ConversationService(ctx);
 const host = provideNavigation(ctx, undefined);
+const shortcuts = new ShortcutsService(ctx);
+ctx.effect(() => registerNavigationShortcuts(shortcuts, host.navigation));
 const pages = new PagesService(ctx),
   panels = new PanelsService(ctx);
+const settings = new SettingsCardsService(ctx);
 ctx.provide("relay", relay);
+const communitySnapshot = {
+  status: "ready" as const,
+  relayAvailable: true,
+  viewer: f.viewer.pubkey,
+  selected: f.origin,
+  profile: { name: "", picture: "", about: "" },
+  memberships: [{ id: f.origin, name: "Docs fixture" }],
+  sync: { known: [], outbox: [] },
+};
+ctx.provide("communityReader", {
+  snapshot: () => communitySnapshot,
+  subscribe: () => () => {},
+  retained: () => undefined,
+});
 const tools = new Map<string, AddedTool>();
 ctx.provide("agents", {
   relay: () => relay,
@@ -153,7 +195,9 @@ const tool = (name: string) => {
 Object.assign(window, {
   docsFixture: {
     plan,
+    research,
     agentDoc,
+    artifactReads: f.artifactReads.snapshot,
     holdSaveReceipt() {
       pendingReceipt = new Promise((resolve) => {
         releaseReceipt = resolve;
@@ -227,6 +271,37 @@ function RoutedDocs({ Entry }: { Entry: ComponentType<PageProps> }) {
     />
   );
 }
+function ArtifactReadCounts() {
+  const reads = useSyncExternalStore(
+    f.artifactReads.subscribe,
+    f.artifactReads.snapshot,
+  );
+  return (
+    <section aria-label="Fixture reads" className="text-caption text-secondary">
+      <a
+        href="?artifact-summaries=compact"
+        aria-current={artifactReadMode === "compact" ? "page" : undefined}
+      >
+        Compact reads
+      </a>
+      {" · "}
+      <a
+        href="?artifact-summaries=legacy"
+        aria-current={artifactReadMode === "legacy" ? "page" : undefined}
+      >
+        Legacy reads
+      </a>
+      {" · "}
+      <span>Summary requests {reads.summaryReads}</span>
+      {" · "}
+      <span>Body-search requests {reads.bodySearches}</span>
+      {" · "}
+      <span>Full revisions {reads.fullRevisions}</span>
+      {" · "}
+      <span>Artifact response bytes {reads.bytes}</span>
+    </section>
+  );
+}
 function Fixture() {
   const navigation = useSyncExternalStore(
     host.navigation.subscribe,
@@ -240,6 +315,21 @@ function Fixture() {
   }, []);
   const entries = useSyncExternalStore(pages.subscribe, pages.snapshot);
   const Entry = entries.find((entry) => entry.id === "docs")?.component;
+  const target = navigation.entry.target;
+  const cards = useSyncExternalStore(settings.subscribe, settings.snapshot);
+  const SettingsCard =
+    target.kind === "settings"
+      ? cards.find((card) => card.key === target.section)?.component
+      : undefined;
+  useLayoutEffect(() => {
+    if (!SettingsCard) return;
+    const binding = host.request(navigation.attempt, {
+      valid: () => true,
+      subscribe: () => () => {},
+    });
+    binding.request.complete({ status: "opened" });
+    return binding.dispose;
+  }, [navigation.attempt, SettingsCard]);
   return (
     <ToastProvider>
       <div
@@ -276,7 +366,32 @@ function Fixture() {
           >
             Conversation
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              void host.navigation.open({
+                version: 1,
+                kind: "settings",
+                section: "buzz.docs/settings",
+              });
+            }}
+          >
+            Docs settings
+          </button>
         </nav>
+        {artifactReadMode && <ArtifactReadCounts />}
+        {SettingsCard && (
+          <Dialog
+            open
+            title="Settings"
+            closeLabel="Close Settings"
+            onOpenChange={(open) => {
+              if (!open) host.navigation.back();
+            }}
+          >
+            <SettingsCard active={() => true} />
+          </Dialog>
+        )}
         <main style={{ flex: 1, minHeight: 0 }}>
           <div hidden={selected !== "docs"} style={{ height: "100%" }}>
             {Entry && <RoutedDocs Entry={Entry} />}

@@ -1,10 +1,10 @@
-import type { Doc, DocEvent } from "./model";
+import type { DocCard, DocEvent } from "./model";
 import type { ComponentProps } from "react";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { relativeTimestamp } from "../../shared/relative-timestamp";
 import styles from "./DocsPage.module.css";
 
-export function docDisplayTitle(doc: Doc, retainedTitle?: string) {
+export function docDisplayTitle(doc: DocCard, retainedTitle?: string) {
   if (!doc.deleted) return doc.title;
   return retainedTitle ? `${retainedTitle} (in Trash)` : "Doc in Trash";
 }

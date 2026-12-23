@@ -26,6 +26,7 @@ function setup(
   const abort = new AbortController();
   const navigation: PageNavigation = {
     entryId: "visit",
+    openingId: "visit",
     target: {
       version: 1,
       kind: "conversation",

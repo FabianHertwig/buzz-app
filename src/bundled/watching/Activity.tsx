@@ -18,7 +18,7 @@ import {
 } from "../../features/relay/react";
 import { buzzLinkTarget } from "../../features/navigation/buzz-links";
 import { openFromPanel, PanelPane } from "../../features/panels/opening-pane";
-import { plainText } from "../../features/notifications/content";
+import { plainText } from "../../features/markdown/plain-text";
 import { rowProfileIds } from "../../features/relay/membership";
 import type { ProfileQueries } from "../../features/relay/profile-directory";
 import type { RelaySession } from "../../features/relay/session";

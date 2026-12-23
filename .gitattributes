@@ -1,5 +1,10 @@
+# Check text out with LF on every platform; Git for Windows defaults to CRLF,
+# which Biome and rustfmt reject.
+* text=auto eol=lf
+
 # Unified patch context lines intentionally contain one space.
 runtime/*.patch -whitespace
+tests/fixtures/*.diff -whitespace
 
 # Tests compare prompt text byte for byte, and the composer joins sections
 # with LF. Check this text out with LF on every platform.

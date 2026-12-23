@@ -446,7 +446,6 @@ it("refreshes only capabilities through the broker while preserving its owner an
         capabilities: {
           can_use_remote_agents: false,
           can_use_builderlab_decisions: true,
-          can_delete_buzz_communities: true,
         },
       }),
     );

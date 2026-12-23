@@ -1,3 +1,4 @@
+import { createRelaySession } from "../../src/features/relay/session";
 import { ProfilePeek } from "../../src/features/profiles/ProfilePeek";
 import { IconButton } from "../../src/shared/design-system/ui/IconButton";
 import { AgentAvatarArtworkProvider } from "../../src/features/agents/AgentAvatarArtworkProvider";
@@ -12,6 +13,7 @@ import type { AccountActionsService } from "../../src/features/account-actions/s
 import { ProfileSettings } from "../../src/app/ProfileSettings";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { communityDestination } from "../../src/features/communities/destination";
+import { nativeSignatureChecks } from "../../src/features/relay/testing";
 import { avatarMediaFixture } from "./avatar-media";
 import { useState } from "react";
 import { createRoot } from "react-dom/client";
@@ -24,6 +26,9 @@ const appearance = createAppearance();
 
 // Deliberately public test key, never an account credential.
 const profileKey = new Uint8Array(32).fill(7);
+const poster = `https://relay.example.test/media/${"1".repeat(64)}`;
+const moving = `https://relay.example.test/media/${"2".repeat(64)}`;
+const recording = `${poster}#buzz-anim=${encodeURIComponent(moving)}`;
 const profileViewer = getPublicKey(profileKey);
 const profiles = new Map<string, ReturnType<typeof finalizeEvent>>();
 for (const id of ["https://relay.example.test", "https://other.example.test"]) {
@@ -38,7 +43,7 @@ for (const id of ["https://relay.example.test", "https://other.example.test"]) {
           name: "Fixture human",
           about: "This field must survive avatar editing.",
           picture: new URLSearchParams(location.search).has("animatedProfile")
-            ? "https://example.org/still.png#buzz-anim=https%3A%2F%2Fexample.org%2Fanimated.png"
+            ? recording
             : "",
         }),
       },
@@ -61,6 +66,8 @@ const media = avatarMediaFixture();
 const networkFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {
   const url = String(input);
+  if (url.includes("2".repeat(64)))
+    return networkFetch("/tests/fixtures/attachment-media/animated.png");
   const upload = await media.request(url, init);
   if (upload) return upload;
   if (url.endsWith("/register"))
@@ -70,6 +77,8 @@ window.fetch = async (input, init) => {
   const id = decodeURIComponent(url.split("/")[3] ?? "");
   if (url.endsWith("/identity"))
     return Response.json({ viewer: profileViewer });
+  if (url.endsWith("/verify-signatures"))
+    return Response.json(nativeSignatureChecks(JSON.parse(String(init?.body))));
   if (url.endsWith("/info")) return Response.json({ name: id, policy: null });
   if (url.endsWith("/session"))
     return Response.json({
@@ -141,10 +150,14 @@ const accountActions = {
 const communities = createCommunities(new Context(), true);
 Object.assign(window, { avatarProfileFixture: { profiles, communities } });
 const samplePicture = avatarMedia(
-  "https://example.org/poster.png#buzz-anim=https%3A%2F%2Fexample.org%2Fanimation.png",
+  recording,
   (_url, size) =>
     `/tests/fixtures/attachment-media/${size ? "still.png" : "animated.png"}`,
 );
+const sampleSession = {
+  ...createRelaySession(null).session,
+  media: () => `/api/relay/${"2".repeat(64)}`,
+};
 function Fixture() {
   useKeyboardFocusVisibility();
   const [human, setHuman] = useState(false);
@@ -174,7 +187,8 @@ function Fixture() {
           picture={samplePicture}
           pubkey={profileViewer}
           agent={false}
-          session={undefined}
+          avatarSource={recording}
+          session={sampleSession}
           channelId="sample"
           viewer={undefined}
           target="sample"

@@ -16,6 +16,7 @@ import {
 import type { RelayEvent } from "./events";
 import type { LiveCallbacks } from "./live";
 import { archiveHides, UnattestedProfile } from "./identity-archives";
+import { isStableArray } from "../../shared/freeze-array";
 
 const viewer = keypair(),
   relay = keypair(),
@@ -24,6 +25,7 @@ const viewer = keypair(),
 const owners: { dispose(): void }[] = [];
 afterEach(() => {
   vi.useRealTimers();
+  vi.unstubAllEnvs();
   for (const owner of owners.splice(0)) owner.dispose();
 });
 function snapshot(time = 1, keys = [target.pubkey]) {
@@ -72,7 +74,7 @@ it("is lazy, exact-author, fresh, bounded and background through the actual sess
   expect(h.archives.state(target.pubkey)).toBe("archived");
   expect(h.archives.state(other.pubkey)).toBe("not-archived");
   expect(h.archives.state("invalid")).toBe("unknown");
-  expect(Object.isFrozen(h.archives.snapshot().archived)).toBe(true);
+  expect(isStableArray(h.archives.snapshot().archived)).toBe(true);
   await h.archives.ensure();
   expect(h.query).toHaveBeenCalledTimes(1);
   const previous = h.session.read([
@@ -394,6 +396,29 @@ it.each([
     expect(h.archives.state(other.pubkey)).toBe("unknown");
   },
 );
+it("keeps the shared empty list immutable and reads unpublished lists fresh in a production build", () => {
+  vi.stubEnv("DEV", false);
+  const idle = harness().archives.snapshot();
+  expect(() => (idle.archived as string[]).push(target.pubkey)).toThrow(
+    TypeError,
+  );
+  const list: string[] = [];
+  const archives = {
+    snapshot: () => ({ ...idle, archived: list }),
+  };
+  expect(archiveHides(archives, target.pubkey, viewer.pubkey)).toBe(false);
+  list.push(target.pubkey);
+  expect(archiveHides(archives, target.pubkey, viewer.pubkey)).toBe(true);
+});
+it("publishes the archive list as a stable array in a production build", async () => {
+  vi.stubEnv("DEV", false);
+  const h = harness();
+  await read(h, [snapshot()]);
+  const { archived } = h.archives.snapshot();
+  expect(archived).toEqual([target.pubkey]);
+  expect(Object.isFrozen(archived)).toBe(false);
+  expect(isStableArray(archived)).toBe(true);
+});
 it("keeps the last known archives while rereading", async () => {
   const h = harness();
   await read(h, [snapshot()]);
@@ -748,6 +773,25 @@ it("an accepted but unconfirmed request fails instead of presenting the new stat
   );
   expect(fixture.published).toHaveLength(1);
   expect(archives.state(target.pubkey)).toBe("not-archived");
+});
+it("confirms from its own read even when another read starts right after it settles", async () => {
+  const fixture = archiveRelay(viewer, relay, [attested(target, viewer)]);
+  const archives = writable(fixture);
+  const outcome = archives.request("archive", target.pubkey);
+  // A consumer that rereads on every ready snapshot, as a notice does after a
+  // reconnect: its read starts after the confirmation read, before the check.
+  let started = 0;
+  const unsubscribe = archives.subscribe(() => {
+    if (archives.snapshot().status === "ready" && !started++)
+      queueMicrotask(() => void archives.refresh());
+  });
+  try {
+    await expect(outcome).resolves.toBeUndefined();
+  } finally {
+    unsubscribe();
+  }
+  expect(started).toBeGreaterThan(0);
+  expect(fixture.published).toHaveLength(1);
 });
 it("offers no writer without an archive authority", () => {
   const fixture = archiveRelay(viewer, relay);

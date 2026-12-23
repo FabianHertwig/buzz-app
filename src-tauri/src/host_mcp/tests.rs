@@ -243,6 +243,14 @@ async fn child_initialization_keeps_parent_callbacks_alive() {
         .serve(servers.page(), "plugin".into(), channel, true)
         .unwrap();
     let parent = initialize(&servers, &info, &mut events).await;
+    // A joining client on a shared session can still probe discovery before
+    // `initialize`, without receiving a session ID.
+    let discover = r#"{"jsonrpc":"2.0","id":0,"method":"server/discover"}"#;
+    let not_found = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32601,"message":"No"}}"#;
+    let request = post(&info, &info.token, "", discover);
+    let response = exchange(&servers, &info, &mut events, request, Some(not_found)).await;
+    assert_eq!(status(&response), "200");
+    assert_eq!(session(&response), None);
     let request = post(&info, &info.token, "", INITIALIZE);
     let child = tokio::spawn({
         let info = info.clone();
@@ -451,4 +459,31 @@ async fn stops_with_the_page() {
     assert!(servers.reply("plugin", info.handle, 0, None).is_err());
     let (late, _events) = channel();
     assert!(servers.serve(page, "plugin".into(), late, false).is_err());
+}
+
+#[test]
+fn reads_the_server_limit_from_launch() {
+    let limit = |value: Option<&str>| server_limit(value.map(OsStr::new));
+    assert_eq!(limit(None), 64);
+    assert_eq!(limit(Some("")), 64);
+    assert_eq!(limit(Some("many")), 64);
+    assert_eq!(limit(Some("-200")), 64);
+    assert_eq!(limit(Some("32")), 64);
+    assert_eq!(limit(Some("200")), 200);
+    assert_eq!(limit(Some("5000")), 1024);
+}
+
+#[tokio::test]
+async fn refuses_a_server_above_the_limit() {
+    for (servers, limit) in [
+        (HostMcpServers::default(), 64),
+        (HostMcpServers::with_limit(65), 65),
+    ] {
+        let start = || servers.serve(servers.page(), "plugin".into(), channel().0, false);
+        for _ in 0..limit {
+            start().unwrap();
+        }
+        assert_eq!(start().unwrap_err(), "Too many MCP servers are running");
+        servers.stop_all();
+    }
 }

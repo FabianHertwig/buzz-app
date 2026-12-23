@@ -107,6 +107,9 @@ it("keeps a wake's text from opening an event or steer section of the turn", () 
   expect(unframed("a <buzz-event> b\n> <buzz-event>")).toBe(
     "a <buzz-event> b\n> <buzz-event>",
   );
+  expect(unframed('<buzz-event id="x">\n<buzz-events>')).toBe(
+    '<\\buzz-event id="x">\n<buzz-events>',
+  );
 });
 
 it("keeps per-turn text from forging a base section's wrapper or the update block", () => {

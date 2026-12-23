@@ -17,7 +17,11 @@ import { App } from "./App";
 import { createServices, type AppServices } from "./services";
 import { matchesEvent } from "../features/relay/projection";
 import type { ReadFilter, RelayEvent } from "../features/relay/events";
-import { metadata, roster } from "../features/relay/testing";
+import {
+  metadata,
+  nativeSignatureChecks,
+  roster,
+} from "../features/relay/testing";
 import type { ComposerInputElement } from "../features/messages/composer-dom";
 import { composerDOMFixture } from "../features/messages/composer-testing";
 import * as communityApi from "../features/communities/api";
@@ -174,6 +178,10 @@ async function setup(
     "fetch",
     vi.fn(async (url: string, options?: RequestInit) => {
       if (url.endsWith("/identity")) return Response.json({ viewer });
+      if (url.endsWith("/verify-signatures"))
+        return Response.json(
+          nativeSignatureChecks(JSON.parse(String(options?.body))),
+        );
       if (url.endsWith("/session")) {
         if (connectionError) return new Response(null, { status: 502 });
         return Response.json({
@@ -724,17 +732,17 @@ it("opens profile settings from the session cache while refreshing", async () =>
   }
 });
 
-it("opens Plugins from the account menu and switches back to profile settings", async () => {
+it("opens Plugins and profile settings from the account menu", async () => {
   const user = await setup();
   await user.click(screen.getByRole("button", { name: "Your profile" }));
   await user.click(await screen.findByRole("menuitem", { name: "Plugins" }));
-  const settings = await screen.findByRole("dialog", { name: "Settings" });
+  expect(await screen.findByRole("region", { name: "Plugins" })).toBeVisible();
   expect(
-    await within(settings).findByRole("region", {
-      name: "Manage plugins",
-    }),
+    await screen.findByRole("tab", { name: "All", selected: true }),
   ).toBeVisible();
-  await user.click(within(settings).getByRole("button", { name: "Profile" }));
+  await user.click(screen.getByRole("button", { name: "Your profile" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
+  const settings = await screen.findByRole("dialog", { name: "Settings" });
   expect(
     await within(settings).findByRole("region", {
       name: "Profile",
@@ -783,7 +791,9 @@ it("keeps the same unsent conversation and companion panel through Settings sect
     ).toBe(editor);
     expect(editor).toHaveTextContent("Keep this draft behind Settings");
   };
-  const communities = screen.getByRole("navigation", { name: "Communities" });
+  const communities = screen.getByRole("button", {
+    name: /^Community switcher: /,
+  });
   await user.click(trigger);
   await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
   const modal = await screen.findByRole("dialog", { name: "Settings" });
@@ -792,8 +802,10 @@ it("keeps the same unsent conversation and companion panel through Settings sect
   const workspace = frame?.parentElement;
   expect(workspace).toContainElement(composing);
   expect(workspace).toContainElement(panel);
-  // The dock remains in the workspace alongside the Settings frame.
-  expect(workspace).toContainElement(communities);
+  // The header's community switcher stays mounted behind the modal, outside
+  // the workspace that holds the Settings frame.
+  expect(communities).toBeInTheDocument();
+  expect(workspace).not.toContainElement(communities);
   expect(modal.closest('[aria-hidden="true"], [inert]')).toBeNull();
   await waitFor(() =>
     expect(modal).toContainElement(document.activeElement as HTMLElement),

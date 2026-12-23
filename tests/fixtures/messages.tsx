@@ -24,7 +24,6 @@ import styles from "../../src/features/messages/Messages.module.css";
 import { ForwardMessageProvider } from "../../src/features/messages/ForwardMessage";
 import { createRelaySession } from "../../src/features/relay/session";
 import { PublishRejected } from "../../src/features/relay/outbox";
-import { threadReference } from "../../src/features/relay/threads";
 import {
   keypair,
   message,
@@ -32,6 +31,7 @@ import {
   profile,
   roster,
   signed,
+  threadWindowPage,
 } from "../../src/features/relay/testing";
 import type { ReadFilter, RelayEvent } from "../../src/features/relay/events";
 import type { Attachment } from "../../src/features/relay/contracts";
@@ -51,12 +51,8 @@ const threadParent = new URLSearchParams(location.search).has("threadParent")
       open: () => report.parentOpens++,
     }
   : undefined;
-const channelOne = strictWindows
-  ? "00000000-0000-0000-0000-000000000001"
-  : "one";
-const channelTwo = strictWindows
-  ? "00000000-0000-0000-0000-000000000002"
-  : "two";
+const channelOne = "one";
+const channelTwo = "two";
 const context = new Context();
 const plugins = createPluginManager(context, {
   bundled: [],
@@ -131,8 +127,10 @@ function channelOf(event: RelayEvent) {
   if (!id) throw new Error("Missing fixture channel");
   return id;
 }
+const count = forwarded ? 1 : strictWindows ? 303 : 9;
+const markdownIndex = strictWindows ? 59 : count - 1;
 const replies = roots.flatMap((root) =>
-  Array.from({ length: forwarded ? 1 : strictWindows ? 303 : 60 }, (_, i) =>
+  Array.from({ length: count }, (_, i) =>
     i === 0 && root === roots[0]
       ? signed(viewer, {
           kind: 9,
@@ -147,7 +145,7 @@ const replies = roots.flatMap((root) =>
       : message(
           viewer,
           channelOf(root),
-          i === 59 && root === roots[0]
+          i === markdownIndex && root === roots[0]
             ? `## Markdown reply
 **Bold**, *italic*, and ~~done~~
 
@@ -177,7 +175,7 @@ const message = "${"wide-content-".repeat(35)}";
           10 + i,
           [
             ["e", root.id, "", "reply"],
-            ...(i === 59 && root === roots[0]
+            ...(i === markdownIndex && root === roots[0]
               ? ([
                   ["emoji", "_lead", "https://emoji.test/lead.png"],
                   ["emoji", "trail_", "https://emoji.test/trail.png"],
@@ -248,6 +246,8 @@ function createClipboardGate() {
 const report = {
   pages: [] as string[],
   filters: [] as ReadFilter[],
+  // Thread window pages answered, as `filters` counts those asked for.
+  answered: 0,
   signings: [] as string[],
   publications: [] as RelayEvent[],
   links: [] as string[],
@@ -257,6 +257,10 @@ const report = {
 };
 let incoming = (_events: readonly RelayEvent[]) => {};
 let established = (_channels: string) => {};
+let liveState = (_snapshot: {
+  status: "connected" | "retrying";
+  routes: readonly [];
+}) => {};
 let holdRepair: (() => void) | undefined;
 let repairGate = false;
 let failRepair = false;
@@ -267,9 +271,6 @@ let releaseOlderPage: (() => void) | undefined;
 let holdOlderPage = new URLSearchParams(location.search).has("holdOlderPage");
 let failOlderPages = Number(
   new URLSearchParams(location.search).get("failOlderPages") ?? 0,
-);
-let failLegacyContinuation = new URLSearchParams(location.search).has(
-  "failLegacyContinuation",
 );
 const owner = createRelaySession({
   scope: "https://fixture.test",
@@ -287,6 +288,8 @@ const owner = createRelaySession({
   subscribe(callbacks) {
     incoming = callbacks.receive;
     established = callbacks.established;
+    liveState = callbacks.state;
+    callbacks.state({ status: "connected", routes: [] });
     return { update() {}, retry() {}, dispose() {} };
   },
   async query(filters) {
@@ -336,104 +339,29 @@ const owner = createRelaySession({
                     name === "e" && filter["#e"]?.includes(value),
                 ),
             );
-          if (filter.depth_limit) {
+          if (filter.thread_window) {
             const rootId = filter["#e"]?.[0];
             if (!rootId) throw new Error("Missing fixture thread root");
             report.pages.push(rootId);
             report.filters.push(filter);
-            if (filter.thread_window) {
-              if (holdOlderPage && filter.until !== undefined) {
-                await new Promise<void>((resolve) => {
-                  releaseOlderPage = resolve;
-                });
-                holdOlderPage = false;
-                releaseOlderPage = undefined;
-              }
-              if (filter.until !== undefined && failOlderPages > 0) {
-                failOlderPages--;
-                throw new Error("Older page failed");
-              }
-              const eligible = events
-                .filter(
-                  (event) =>
-                    threadReference(event)?.rootId === rootId &&
-                    (filter.until === undefined ||
-                      event.created_at < filter.until ||
-                      (event.created_at === filter.until &&
-                        event.id > (filter.before_id ?? ""))),
-                )
-                .sort(
-                  (a, b) =>
-                    b.created_at - a.created_at || a.id.localeCompare(b.id),
-                );
-              const page = eligible.slice(0, filter.limit);
-              const last = page.at(-1);
-              const canonical = JSON.stringify([
-                "tw",
-                1,
-                "older",
-                "fixture.test",
-                viewer.pubkey,
-                filter["#h"]?.[0],
-                rootId,
-                filter.limit,
-                100,
-                [9, 40002],
-                filter.until === undefined
-                  ? null
-                  : [filter.until, filter.before_id],
-                true,
-              ]);
-              const digest = [
-                ...new Uint8Array(
-                  await crypto.subtle.digest(
-                    "SHA-256",
-                    new TextEncoder().encode(canonical),
-                  ),
-                ),
-              ]
-                .map((byte) => byte.toString(16).padStart(2, "0"))
-                .join("");
-              return [
-                ...page,
-                signed(relay, {
-                  kind: 39007,
-                  tags: [
-                    ["d", `tw:1:${digest}`],
-                    ["h", channelOf(roots[0])],
-                    ["e", rootId],
-                  ],
-                  content: JSON.stringify({
-                    version: 1,
-                    direction: "older",
-                    has_more: eligible.length > page.length,
-                    next_cursor:
-                      eligible.length > page.length && last
-                        ? { created_at: last.created_at, id: last.id }
-                        : null,
-                  }),
-                }),
-              ];
+            if (holdOlderPage && filter.until !== undefined) {
+              await new Promise<void>((resolve) => {
+                releaseOlderPage = resolve;
+              });
+              holdOlderPage = false;
+              releaseOlderPage = undefined;
             }
-            if (failLegacyContinuation && filter.thread_cursor !== undefined) {
-              failLegacyContinuation = false;
-              throw new Error("Legacy continuation failed");
+            if (filter.until !== undefined && failOlderPages > 0) {
+              failOlderPages--;
+              throw new Error("Older page failed");
             }
-            return events
-              .filter((event) => {
-                if (threadReference(event)?.rootId !== rootId) return false;
-                return (
-                  filter.thread_cursor === undefined ||
-                  event.created_at > filter.thread_cursor ||
-                  (event.created_at === filter.thread_cursor &&
-                    event.id > (filter.thread_cursor_id ?? ""))
-                );
-              })
-              .sort(
-                (a, b) =>
-                  a.created_at - b.created_at || a.id.localeCompare(b.id),
-              )
-              .slice(0, filter.limit);
+            const page = await threadWindowPage(
+              { relay, scope: "https://fixture.test", viewer: viewer.pubkey },
+              filter,
+              events,
+            );
+            report.answered++;
+            return page;
           }
           return [];
         }),
@@ -486,6 +414,16 @@ Object.assign(window, {
     },
     releaseReconnectRepair() {
       holdRepair?.();
+    },
+    dropStream() {
+      liveState({ status: "retrying", routes: [] });
+    },
+    reconnectStream() {
+      failRepair = false;
+      repairGate = false;
+      holdRepair?.();
+      liveState({ status: "connected", routes: [] });
+      established(channelOne);
     },
     async activate() {
       await plugins.retry();
@@ -546,7 +484,7 @@ Object.assign(window, {
           ? signed(agent, {
               kind,
               content: JSON.stringify({ content }),
-              created_at: 2_000,
+              created_at: 2_001,
               tags: [
                 ["h", channelOne],
                 ["e", roots[0].id, "", "reply"],
@@ -557,6 +495,7 @@ Object.assign(window, {
             ]);
       events.push(event);
       incoming([event]);
+      return event.id;
     },
     live() {
       const event = message(viewer, channelOne, "Live reply", 1000, [
@@ -564,6 +503,20 @@ Object.assign(window, {
       ]);
       events.push(event);
       incoming([event]);
+    },
+    // The ids of a root's direct replies, in the order a thread shows them.
+    replyIds(rootId: string) {
+      return events
+        .filter(
+          (event) =>
+            (event.kind === 9 || event.kind === 40002) &&
+            event.tags.some(
+              (tag) =>
+                tag[0] === "e" && tag[1] === rootId && tag[3] === "reply",
+            ),
+        )
+        .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+        .map((event) => event.id);
     },
     styles,
   },

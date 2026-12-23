@@ -27,7 +27,11 @@ const ACQUISITION_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::fro
 fn transient_acquisition_failure(code: &str) -> bool {
     matches!(
         code,
-        "clock-unavailable" | "identity-unavailable" | "network-unavailable" | "network-timeout"
+        "clock-unavailable"
+            | "device-key-signing-unavailable"
+            | "identity-unavailable"
+            | "network-unavailable"
+            | "network-timeout"
     )
 }
 
@@ -119,6 +123,10 @@ pub(crate) struct Assertion {
 /// The sign-in reason a request carries when this device has no sign-in for a
 /// community that needs one; relay.rs reports it as that community's refusal.
 pub(crate) const SIGNED_OUT: &str = "Federated sign-in is required";
+/// A request's failure while this device holds a saved sign-in it could not
+/// check just now (`Snapshot::unconfirmed`). `errors.ts` retries it; the
+/// relay never sees the request, so it is not a community refusal.
+pub(crate) const UNCONFIRMED: &str = "Saved sign-in could not be confirmed";
 #[derive(Clone)]
 pub(crate) struct Authorization {
     pub(crate) assertion: Option<Assertion>,
@@ -190,6 +198,33 @@ pub(crate) async fn test_live_authorization(
         server: Arc::downgrade(&host.0),
     };
     (host, authorization)
+}
+/// Keeps `authorization`'s assertion as the one issued for its relay, as
+/// acquisition would; true while it is still kept.
+#[cfg(test)]
+pub(crate) async fn test_issued(
+    host: &FederatedIdentity,
+    authorization: &Authorization,
+    keep: bool,
+) -> bool {
+    let assertion = authorization.assertion.as_ref().unwrap();
+    let key = format!(
+        "{}:{}:{}",
+        assertion.revision, assertion.viewer, assertion.relay
+    );
+    let entry = host
+        .0
+        .assertions
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_default()
+        .clone();
+    let mut result = entry.result.lock().await;
+    if keep {
+        *result = Some(Ok(assertion.clone()));
+    }
+    matches!(&*result, Some(Ok(kept)) if kept.header == assertion.header)
 }
 impl Assertion {
     fn server(&self) -> Option<FederatedIdentity> {
@@ -498,22 +533,36 @@ impl FederatedIdentity {
             authorization.unsigned = Some(UNCONFIGURED);
             return Ok(authorization);
         }
-        self.restore().await;
         let viewer = identity.viewer().await?;
-        let signed_in = {
-            let state = self.state();
-            state
-                .session
-                .clone()
-                .filter(|_| !state.closed && state.snapshot.status == Status::SignedIn)
-                .map(|session| {
-                    (
+        // Whether to send with the session, hold, or send without one is
+        // decided in one read, in the restore's own step: a restore another
+        // request starts meanwhile can't leave this one reading its
+        // `Restoring` and going unsigned.
+        let signed_in = self
+            .restore_then(|state| {
+                if state.closed {
+                    return Ok(None);
+                }
+                match &state.session {
+                    Some(session) if state.snapshot.status == Status::SignedIn => Ok(Some((
                         state.snapshot.revision.clone(),
-                        session,
+                        session.clone(),
                         state.cancellation.clone(),
-                    )
-                })
-        };
+                    ))),
+                    // A saved sign-in that this device could not check just
+                    // now is not a sign-out: sending without a token would
+                    // only earn the relay's sign-in refusal and blank the
+                    // community. Fail the request as retryable instead; the
+                    // next try checks again.
+                    _ if state.snapshot.status == Status::Restoring
+                        || state.snapshot.unconfirmed() =>
+                    {
+                        Err(UNCONFIRMED)
+                    }
+                    _ => Ok(None),
+                }
+            })
+            .await?;
         let Some((revision, session, cancel)) = signed_in else {
             authorization.unsigned = Some(SIGNED_OUT);
             return Ok(authorization);
@@ -598,6 +647,10 @@ impl FederatedIdentity {
                     if !state.closed && state.snapshot.revision == revision {
                         if failure.session_denied {
                             self.signal(super::SessionChange::Expired);
+                            let reason = super::denial_reason(&session.record);
+                            let code = (reason == super::endings::Reason::EndedByServer)
+                                .then_some(failure.code);
+                            state.ending = Some(super::Ended::of(&session, reason, code));
                             let retired = self.retire_state(
                                 &mut state,
                                 Status::ReauthenticationRequired,
@@ -812,7 +865,7 @@ impl FederatedIdentity {
             .ok_or("unconfigured")?
             .endpoint("/v1/identity/assertions");
         let client = protocol::client()?;
-        let payload = format!("{:x}", Sha256::digest(body.as_bytes()));
+        let payload = hex::encode(Sha256::digest(body.as_bytes()));
         // Every transmitted attempt carries its own proof: the issuer accepts
         // each proof once, so a retry resending one would be refused as a
         // replay. The nonce keeps two attempts in one second distinct.
@@ -853,10 +906,17 @@ impl FederatedIdentity {
         }
         let proof = &proof;
         let (issued, request_start): (Issued, _) = protocol::json_with(move || async move {
-            Ok(client
-                .post(endpoint.clone())
-                .bearer_auth(token)
-                .header("Nostr-Authorization", proof().await?)
+            let proof = proof().await?;
+            // The proof binds this session's token; a session replaced since
+            // the call started refuses instead of sending the new one.
+            let (auth, current) = self.authorization().ok_or("session-changed")?;
+            if current != revision || auth.token.as_str() != token {
+                return Err("session-changed".into());
+            }
+            Ok(auth
+                .authorize(client.post(endpoint.clone()), "POST", endpoint)
+                .await?
+                .header("Nostr-Authorization", proof)
                 .header("Content-Type", "application/json")
                 .body(body.clone()))
         })
@@ -905,7 +965,8 @@ impl FederatedIdentity {
 /// not retried automatically; the refusal stands for its session revision,
 /// viewer and relay until one of them changes or the app restarts. A 401
 /// `invalid_grant` decodes as `grant-refused`; on this route it is an
-/// undefined 401 code, so it is terminal too (NIP-FA).
+/// undefined 401 code, so it is terminal too (NIP-FA). A failure to sign
+/// here is not the issuer's answer and is retried (`transient_acquisition_failure`).
 fn refused(failure: &Failure) -> bool {
     matches!(
         failure.code,
@@ -913,11 +974,14 @@ fn refused(failure: &Failure) -> bool {
             | "authorization-denied"
             | "binding-mismatch"
             | "clock-skew"
+            | "fresh-authentication-required"
             | "grant-refused"
+            | "invalid-dpop-proof"
             | "invalid-proof"
             | "invalid-response"
             | "invalid-assertion"
             | "response-too-large"
+            | "sign-in-again"
     )
 }
 fn validate_jwt(
@@ -1578,6 +1642,10 @@ mod tests {
                     body.len()
                 );
                 let _ = socket.write_all(reply.as_bytes()).await;
+                // Read the unread request body before closing: Windows resets a
+                // socket closed with data unread, losing the reply.
+                let _ = socket.shutdown().await;
+                let _ = socket.read_to_end(&mut Vec::new()).await;
             }
         });
         (base, requests)
@@ -1647,6 +1715,56 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
     #[tokio::test]
+    async fn human_issuance_retry_after_lost_response_signs_a_new_body_bound_proof() {
+        use super::super::tests::{adapter_with_status, at_adapter, Memory};
+        let identity = IdentityHost::fixture();
+        let viewer = identity.viewer().await.unwrap();
+        let relay = "wss://relay.example:8443";
+        let minted = now().unwrap() as u64;
+        let expires = minted + 86400;
+        let (base, server) = adapter_with_status(vec![
+            (0, serde_json::json!({})),
+            (200, serde_json::json!({"assertion":jwt(&viewer,relay,minted,expires),"nostr_pubkey":viewer,"expires_at":expires})),
+        ]).await;
+        let host = at_adapter(Arc::new(Memory::default()), base);
+        host.install_session(&mut host.state(), super::super::tests::record());
+        host.issue(
+            &identity,
+            relay,
+            &viewer,
+            &host.snapshot().revision,
+            "fixture-session-token",
+            expires + 100,
+        )
+        .await
+        .unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].body, seen[1].body);
+        let events: Vec<nostr::event::Event> = seen
+            .iter()
+            .map(|wire| {
+                let header = &wire
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == "nostr-authorization")
+                    .unwrap()
+                    .1;
+                serde_json::from_slice(
+                    &STANDARD
+                        .decode(header.strip_prefix("Nostr ").unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        for event in &events {
+            event.verify().unwrap();
+        }
+        assert_ne!(events[0].id, events[1].id);
+    }
+
+    #[tokio::test]
     async fn issuance_wire_has_separate_session_and_body_bound_same_key_nostr_proof() {
         use super::super::tests::{adapter, at_adapter, Memory};
         let identity = IdentityHost::fixture();
@@ -1657,6 +1775,7 @@ mod tests {
         let (base,server)=adapter(vec![serde_json::json!({"assertion":jwt(&viewer,relay,minted,expires),"nostr_pubkey":viewer,"expires_at":expires})]).await;
         let endpoint = format!("{base}/v1/identity/assertions");
         let host = at_adapter(Arc::new(Memory::default()), base);
+        host.install_session(&mut host.state(), super::super::tests::record());
         let assertion = host
             .issue(
                 &identity,
@@ -1708,10 +1827,7 @@ mod tests {
             serde_json::json!([
                 ["u", endpoint],
                 ["method", "POST"],
-                [
-                    "payload",
-                    format!("{:x}", Sha256::digest(expected.as_bytes()))
-                ]
+                ["payload", hex::encode(Sha256::digest(expected.as_bytes()))]
             ])
             .as_array()
             .unwrap()[..]
@@ -1977,33 +2093,52 @@ mod tests {
     #[tokio::test]
     async fn a_manual_retry_asks_again_after_a_cached_refusal() {
         use super::super::tests::{adapter_with_status, at_adapter, Memory};
-        let denied = serde_json::json!({"error":"authorization_denied"});
-        let (base, server) = adapter_with_status(vec![(403, denied.clone()), (403, denied)]).await;
-        let host = at_adapter(Arc::new(Memory::default()), base);
-        signed_in(&host);
-        let identity = IdentityHost::fixture();
-        let relay = "wss://relay.example";
-        host.discovered(relay, true);
-        let url = Url::parse(relay).unwrap();
-        let ask = || async {
-            host.assertion_for_relay(&identity, &url)
+        for (status, error, code) in [
+            (403, "authorization_denied", "authorization-denied"),
+            (400, "invalid_grant", "sign-in-again"),
+            (401, "invalid_dpop_proof", "invalid-dpop-proof"),
+            (
+                401,
+                "fresh_authentication_required",
+                "fresh-authentication-required",
+            ),
+        ] {
+            let denied = serde_json::json!({ "error": error });
+            let (base, server) =
+                adapter_with_status(vec![(status, denied.clone()), (status, denied)]).await;
+            let host = at_adapter(Arc::new(Memory::default()), base);
+            signed_in(&host);
+            let identity = IdentityHost::fixture();
+            let relay = "wss://relay.example";
+            host.discovered(relay, true);
+            let url = Url::parse(relay).unwrap();
+            let ask = || async {
+                host.assertion_for_relay(&identity, &url)
+                    .await
+                    .err()
+                    .as_deref()
+                    .map(str::to_owned)
+            };
+            assert_eq!(ask().await.as_deref(), Some(code));
+            // Another community's retry, or an automatic one, repeats the refusal.
+            host.forget_refusals("wss://other.example");
+            assert_eq!(ask().await.as_deref(), Some(code));
+            // This community's manual retry asks the issuer again, once.
+            host.forget_refusals(relay);
+            assert_eq!(ask().await.as_deref(), Some(code));
+            assert_eq!(ask().await.as_deref(), Some(code));
+            let served = tokio::time::timeout(std::time::Duration::from_secs(5), server)
                 .await
-                .err()
-                .as_deref()
-                .map(str::to_owned)
-        };
-        assert_eq!(ask().await.as_deref(), Some("authorization-denied"));
-        // Another community's retry, or an automatic one, repeats the refusal.
-        host.forget_refusals("wss://other.example");
-        assert_eq!(ask().await.as_deref(), Some("authorization-denied"));
-        // This community's manual retry asks the issuer again, once.
-        host.forget_refusals(relay);
-        assert_eq!(ask().await.as_deref(), Some("authorization-denied"));
-        assert_eq!(ask().await.as_deref(), Some("authorization-denied"));
-        let served = tokio::time::timeout(std::time::Duration::from_secs(5), server)
-            .await
-            .expect("the manual retry asks the issuer again");
-        assert_eq!(served.unwrap().len(), 2);
+                .expect("the manual retry asks the issuer again");
+            assert_eq!(served.unwrap().len(), 2, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_local_signing_failure_is_retried_not_cached_as_a_refusal() {
+        let failure = Failure::from("device-key-signing-unavailable");
+        assert!(transient_acquisition_failure(failure.code));
+        assert!(!refused(&failure));
     }
 
     #[tokio::test]
@@ -2316,5 +2451,758 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+    }
+    /// A saved sign-in the issuer could not be asked about is not a
+    /// sign-out: the request fails as retryable, never goes without a token
+    /// (which the relay would refuse and the window would show as signed
+    /// out), and a later restore signs in without the browser.
+    #[tokio::test]
+    async fn a_saved_sign_in_that_could_not_be_checked_holds_the_request_then_recovers() {
+        use super::super::tests::{adapter_with_status, at_adapter, record, Memory};
+        let store = Arc::new(Memory::default());
+        let session = record();
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        let mut replies = vec![(503, serde_json::json!({"error": "unavailable"})); 3];
+        replies.push((
+            200,
+            serde_json::json!({"expires_at": "2099-01-01T00:00:00Z", "email": null}),
+        ));
+        let (base, server) = adapter_with_status(replies).await;
+        let host = at_adapter(store.clone(), base);
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        let held = host.assertion_for_relay(&identity, &url).await;
+        assert_eq!(held.err().as_deref(), Some(UNCONFIRMED));
+        let snapshot = host.snapshot();
+        assert!(snapshot.status == Status::Unavailable);
+        assert_eq!(snapshot.failure, Some("network-unavailable"));
+        // The saved session stays; nothing asked to sign in again.
+        assert_eq!(store.raw.lock().unwrap().as_deref(), Some(&*session.raw));
+        // Within the restore cooldown the next request is held as well.
+        assert_eq!(
+            host.assertion_for_relay(&identity, &url)
+                .await
+                .err()
+                .as_deref(),
+            Some(UNCONFIRMED)
+        );
+        host.state().restore_retry_at = None;
+        let restored = host.restore().await;
+        assert!(restored.status == Status::SignedIn);
+        assert_eq!(restored.revision, session.record.revision);
+        server.await.unwrap();
+    }
+    /// A session past its fixed lifetime still signs out: the request goes
+    /// unsigned, so the relay's refusal reads as sign-in required.
+    #[tokio::test]
+    async fn an_expired_session_still_signs_out_and_says_why() {
+        use super::super::endings::Reason;
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        let mut expired = record();
+        let session = Arc::get_mut(&mut expired).unwrap();
+        session.record.expires_at = "2000-01-01T00:00:00Z".into();
+        session.raw = zeroize::Zeroizing::new(serde_json::to_vec(&session.record).unwrap());
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        let host = host(store.clone());
+        {
+            let mut state = host.state();
+            state.session = Some(expired);
+            state.snapshot.status = Status::SignedIn;
+            state.restored = true;
+        }
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(unsigned.assertion.is_none());
+        assert_eq!(unsigned.refusal(401), Some(SIGNED_OUT));
+        let snapshot = host.snapshot();
+        assert!(snapshot.status == Status::ReauthenticationRequired);
+        assert_eq!(snapshot.endings.last().unwrap().reason, Reason::Expired);
+        assert!(store.raw.lock().unwrap().is_none());
+    }
+    /// The issuer ending the session still signs out, whatever this device
+    /// last saw, and the ending names the server.
+    #[tokio::test]
+    async fn a_session_the_server_ended_still_signs_out_and_says_why() {
+        use super::super::endings::Reason;
+        use super::super::tests::{adapter_with_status, at_adapter, record, Memory};
+        let store = Arc::new(Memory::default());
+        *store.raw.lock().unwrap() = Some(record().raw.clone());
+        let (base, server) =
+            adapter_with_status(vec![(401, serde_json::json!({"error": "session_expired"}))]).await;
+        let host = at_adapter(store.clone(), base);
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert_eq!(unsigned.refusal(401), Some(SIGNED_OUT));
+        let snapshot = host.snapshot();
+        assert!(snapshot.status == Status::ReauthenticationRequired);
+        assert_eq!(snapshot.failure, Some("reauthentication-required"));
+        let ending = snapshot.endings.last().unwrap();
+        assert_eq!(ending.reason, Reason::EndedByServer);
+        assert_eq!(ending.failure.as_deref(), Some("reauthentication-required"));
+        assert!(store.raw.lock().unwrap().is_none());
+        server.await.unwrap();
+    }
+    /// A request that decides while another request's restore is checking
+    /// the saved sign-in waits for that check instead of reading its
+    /// `Restoring` as signed out and going without a token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_never_goes_unsigned_while_another_restore_checks() {
+        use super::super::tests::{adapter_with_status, at_adapter, record, Memory};
+        let store = Arc::new(Memory::default());
+        *store.raw.lock().unwrap() = Some(record().raw.clone());
+        let (base, server) =
+            adapter_with_status(vec![(503, serde_json::json!({"error": "unavailable"}))]).await;
+        let host = at_adapter(store.clone(), base);
+        host.discovered("wss://relay.example", true);
+        {
+            // An earlier check failed on the network; its cooldown runs.
+            let mut state = host.state();
+            state.snapshot.status = Status::Unavailable;
+            state.snapshot.failure = Some("network-unavailable");
+            state.restore_retry_at =
+                Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        }
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        // The first request stops in its viewer lookup.
+        let release = identity.hold();
+        let (worker, held, target) = (host.clone(), identity.clone(), url.clone());
+        let before = identity.handles();
+        let first = tokio::spawn(async move { worker.assertion_for_relay(&held, &target).await });
+        while identity.handles() <= before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        // Meanwhile the cooldown ends and a second restore starts checking.
+        host.state().restore_retry_at = None;
+        let (gate, reading) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        *store.read_gate.lock().unwrap() = Some((gate, resumed));
+        let second = host.clone();
+        let restoring = tokio::spawn(async move { second.restore().await });
+        tokio::task::spawn_blocking(move || reading.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(host.snapshot().status == Status::Restoring);
+        release.send(()).unwrap();
+        // The first request waits for that restore; then the check fails.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!first.is_finished());
+        resume.send(()).unwrap();
+        assert!(restoring.await.unwrap().status == Status::Unavailable);
+        let decided = first.await.unwrap();
+        assert_eq!(decided.err().as_deref(), Some(UNCONFIRMED));
+        server.await.unwrap();
+    }
+    /// A session that has ended stays ended when secure storage can't remove
+    /// its record: requests go without a token, so the relay asks to sign in
+    /// again, instead of waiting for a check that can't change the answer.
+    #[tokio::test]
+    async fn an_ended_session_stays_ended_when_its_record_cannot_be_removed() {
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        let mut expired = record();
+        let session = Arc::get_mut(&mut expired).unwrap();
+        session.record.expires_at = "2000-01-01T00:00:00Z".into();
+        session.raw = zeroize::Zeroizing::new(serde_json::to_vec(&session.record).unwrap());
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        store.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let host = host(store.clone());
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(unsigned.assertion.is_none());
+        assert_eq!(unsigned.refusal(401), Some(SIGNED_OUT));
+        let snapshot = host.snapshot();
+        assert!(snapshot.status == Status::Unavailable);
+        assert_eq!(snapshot.failure, Some("storage-busy"));
+        assert!(snapshot.cleanup);
+        assert!(!snapshot.unconfirmed());
+        // The record stays marked as refused, so no later restore takes it.
+        assert!(store.raw.lock().unwrap().is_some());
+        assert!(host.restore().await.cleanup);
+        // A restore dropped while its read is pending (a cancelled relay
+        // request) doesn't forget the end either.
+        let (held, reading) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *store.read_gate.lock().unwrap() = Some((held, released));
+        let worker = host.clone();
+        let target = url.clone();
+        let restoring = tokio::spawn(async move {
+            let identity = IdentityHost::fixture();
+            let _ = worker.assertion_for_relay(&identity, &target).await;
+        });
+        tokio::task::spawn_blocking(move || reading.recv().unwrap())
+            .await
+            .unwrap();
+        restoring.abort();
+        assert!(restoring.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        // A later read that finds storage busy too leaves the end standing:
+        // requests go unsigned instead of waiting on a check.
+        store.load_busy.store(true, Ordering::SeqCst);
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(unsigned.assertion.is_none());
+        let snapshot = host.snapshot();
+        assert!(snapshot.cleanup);
+        assert!(!snapshot.unconfirmed());
+        // Once storage answers, the record is removed and the session ends.
+        store.load_busy.store(false, Ordering::SeqCst);
+        store.busy.store(false, Ordering::SeqCst);
+        let snapshot = host.restore().await;
+        assert!(snapshot.status == Status::SignedOut);
+        assert!(!snapshot.cleanup);
+        assert!(store.raw.lock().unwrap().is_none());
+    }
+    /// Signing out removes an ended session's record, and the end goes with
+    /// it: a record another Buzz copy saves next, read while storage is busy,
+    /// holds requests as unconfirmed instead of sending them unsigned.
+    #[tokio::test]
+    async fn a_sign_out_that_removes_an_ended_record_forgets_the_end() {
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        let mut expired = record();
+        let session = Arc::get_mut(&mut expired).unwrap();
+        session.record.expires_at = "2000-01-01T00:00:00Z".into();
+        session.raw = zeroize::Zeroizing::new(serde_json::to_vec(&session.record).unwrap());
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        store.busy.store(true, Ordering::SeqCst);
+        let host = host(store.clone());
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        // The ended session's record can't be removed.
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(unsigned.assertion.is_none());
+        assert!(host.snapshot().cleanup);
+        // Signing out again removes it.
+        store.busy.store(false, Ordering::SeqCst);
+        let snapshot = host.sign_out(None).await;
+        assert!(snapshot.status == Status::SignedOut);
+        assert!(!snapshot.cleanup);
+        assert!(store.raw.lock().unwrap().is_none());
+        // Another copy signs in and saves its session; this copy then finds
+        // storage busy. Nothing is known to have ended now.
+        *store.raw.lock().unwrap() = Some(record().raw.clone());
+        store.load_busy.store(true, Ordering::SeqCst);
+        let held = host.assertion_for_relay(&identity, &url).await;
+        assert_eq!(held.err().as_deref(), Some(UNCONFIRMED));
+        let snapshot = host.snapshot();
+        assert!(!snapshot.cleanup);
+        assert!(snapshot.unconfirmed());
+    }
+    /// A removal that fails while a restore of the same revision runs (a
+    /// session denied, then signing in again) keeps the end it reports: the
+    /// restore settling on a failed read doesn't drop it.
+    #[tokio::test]
+    async fn a_removal_that_fails_during_a_restore_keeps_the_end() {
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        let session = record();
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        let host = host(store.clone());
+        {
+            let mut state = host.state();
+            host.install_session(&mut state, session);
+            state.restored = true;
+        }
+        // The session is denied and retired; its removal waits its turn.
+        let (retired, revision) = host.retire(Status::ReauthenticationRequired, None);
+        let retired = retired.unwrap();
+        host.state().restored = false;
+        // Signing in again restores first, and that restore's read is held.
+        let (held, loading) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *store.load_gate.lock().unwrap() = Some((held, released));
+        let worker = host.clone();
+        let restoring = tokio::spawn(async move { worker.restore().await });
+        tokio::task::spawn_blocking(move || loading.recv().unwrap())
+            .await
+            .unwrap();
+        // Meanwhile removing the denied session's record fails.
+        store.busy.store(true, Ordering::SeqCst);
+        host.remove_retired(retired, &revision).await;
+        assert!(host.snapshot().cleanup);
+        // Then the restore's read finds storage busy too.
+        store.load_busy.store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+        let snapshot = restoring.await.unwrap();
+        assert!(snapshot.cleanup);
+        assert!(host.state().ended);
+        assert!(!snapshot.unconfirmed());
+        // The next restore, storage still busy, still reports the end.
+        let snapshot = host.restore().await;
+        assert!(snapshot.cleanup);
+        assert!(!snapshot.unconfirmed());
+    }
+
+    /// Every way a restore can settle while a denied session's removal runs
+    /// outside `operation` (from `recheck` or a refused assertion), crossed
+    /// with when that removal finishes and how. Each cell checks the end,
+    /// the cleanup flag, the failure and the status the settle leaves, then
+    /// what the next sign-in finds once another copy has saved its session
+    /// and storage is busy, directly or after a sign-out. An end stands only
+    /// while the retired record may still be stored: a removal failed, and
+    /// nothing since found the record gone or replaced, or removed it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_restore_settle_keeps_an_end_only_while_its_record_may_remain() {
+        use ends::{Cell, Path, Removal, Settle, Then};
+        let mut wrong = Vec::new();
+        let mut cells = 0;
+        for path in [Path::Recheck, Path::Assertion] {
+            for removal in Removal::ALL {
+                for settle in Settle::ALL {
+                    for then in [Then::SignIn, Then::SignOut] {
+                        cells += 1;
+                        let cell = Cell {
+                            path,
+                            removal,
+                            settle,
+                            then,
+                        };
+                        let run = tokio::spawn(cell.run());
+                        let limit = std::time::Duration::from_secs(20);
+                        match tokio::time::timeout(limit, run).await {
+                            Ok(Ok(Ok(()))) => {}
+                            Ok(Ok(Err(why))) => wrong.push(format!("{cell:?}: {why}")),
+                            Ok(Err(panic)) => {
+                                wrong.push(format!("{cell:?}: panicked: {}", ends::message(panic)))
+                            }
+                            Err(_) => wrong.push(format!("{cell:?}: timed out")),
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cells, 220);
+        assert!(
+            wrong.is_empty(),
+            "{} of {cells} cells wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+    /// A sign-out with no session removes whatever record is stored. One
+    /// replaced or removed since its read is not a failed removal: nothing
+    /// is reported as left to clean up, so requests aren't sent unsigned
+    /// and "Try again" can't delete the other copy's record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sign_out_that_finds_the_record_replaced_reports_no_cleanup() {
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        *store.raw.lock().unwrap() = Some(record().raw.clone());
+        let host = host(store.clone());
+        host.state().restored = true;
+        let (held, reading) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *store.read_gate.lock().unwrap() = Some((held, released));
+        let worker = host.clone();
+        let signing_out = tokio::spawn(async move { worker.sign_out(None).await });
+        tokio::task::spawn_blocking(move || reading.recv().unwrap())
+            .await
+            .unwrap();
+        let newer = record();
+        *store.raw.lock().unwrap() = Some(newer.raw.clone());
+        release.send(()).unwrap();
+        let snapshot = signing_out.await.unwrap();
+        assert!(snapshot.status == Status::SignedOut);
+        assert_eq!(snapshot.failure, None);
+        assert!(!snapshot.cleanup);
+        assert!(!host.state().ended);
+        assert_eq!(store.raw.lock().unwrap().as_deref(), Some(&*newer.raw));
+    }
+    mod ends {
+        use super::super::super::tests::{adapter_with_status, at_adapter, record, Memory};
+        use super::super::super::{Session, Status};
+        use crate::identity::IdentityHost;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        use std::sync::Arc;
+        use url::Url;
+        type Slot = std::sync::Mutex<Option<super::super::super::agent::grant::tests::Gate>>;
+
+        /// What denied the session, then removed its record outside `operation`.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Path {
+            Recheck,
+            Assertion,
+        }
+        /// When the denied session's removal finishes, and how.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Removal {
+            /// Removed before the restore began.
+            Done,
+            /// Failed before the restore began: the end is known when it starts.
+            Before,
+            /// Removed while the restore's read was held.
+            Succeeds,
+            /// Failed while the restore's read was held.
+            Fails,
+            /// Failed after the restore settled, finding the item's lock held.
+            Late,
+        }
+        impl Removal {
+            pub(super) const ALL: [Self; 5] = [
+                Self::Done,
+                Self::Before,
+                Self::Succeeds,
+                Self::Fails,
+                Self::Late,
+            ];
+        }
+        /// What storage and the adapter answer the restore.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Settle {
+            /// The read finds storage busy.
+            Busy,
+            /// The item can't be read as a record.
+            Corrupt,
+            /// No record is stored.
+            Empty,
+            /// The retired record, marked refused; removing it succeeds.
+            RefusedRemoved,
+            /// The retired record, marked refused; removing it fails.
+            RefusedKept,
+            /// The retired record, marked refused, which another copy
+            /// replaces before the restore can remove it.
+            Replaced,
+            /// Another copy's session, which the adapter confirms.
+            Found,
+            /// An expired record, denied; removing it succeeds.
+            DeniedRemoved,
+            /// An expired record, denied; removing it fails.
+            DeniedKept,
+            /// Another copy's session; the adapter can't be reached.
+            Unreachable,
+            /// The restore is dropped while its read is held.
+            Cancelled,
+        }
+        impl Settle {
+            pub(super) const ALL: [Self; 11] = [
+                Self::Busy,
+                Self::Corrupt,
+                Self::Empty,
+                Self::RefusedRemoved,
+                Self::RefusedKept,
+                Self::Replaced,
+                Self::Found,
+                Self::DeniedRemoved,
+                Self::DeniedKept,
+                Self::Unreachable,
+                Self::Cancelled,
+            ];
+        }
+        /// What happens once the restore settles.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Then {
+            /// Another copy signs in; this one's sign-in finds storage busy.
+            SignIn,
+            /// This copy signs out first, then the same.
+            SignOut,
+        }
+        #[derive(Clone, Copy, Debug)]
+        pub(super) struct Cell {
+            pub(super) path: Path,
+            pub(super) removal: Removal,
+            pub(super) settle: Settle,
+            pub(super) then: Then,
+        }
+        /// What a settled cell should hold.
+        #[derive(Debug, PartialEq)]
+        struct Expected {
+            cleanup: bool,
+            ended: bool,
+            failure: Option<&'static str>,
+            status: String,
+        }
+        fn status(status: Status) -> String {
+            serde_json::to_string(&status).unwrap()
+        }
+        pub(super) fn message(error: tokio::task::JoinError) -> String {
+            match error.try_into_panic() {
+                Ok(panic) => panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                    .unwrap_or_default(),
+                Err(error) => error.to_string(),
+            }
+        }
+        /// Holds the next use of `slot`: returns its signal and its release.
+        fn hold(slot: &Slot) -> (Receiver<()>, Sender<()>) {
+            let (held, reached) = channel();
+            let (release, released) = channel();
+            *slot.lock().unwrap() = Some((held, released));
+            (reached, release)
+        }
+        async fn reached(signal: Receiver<()>) {
+            tokio::task::spawn_blocking(move || signal.recv().unwrap())
+                .await
+                .unwrap();
+        }
+        fn expired() -> Arc<Session> {
+            let mut expired = record();
+            let session = Arc::get_mut(&mut expired).unwrap();
+            session.record.expires_at = "2000-01-01T00:00:00Z".into();
+            session.raw = zeroize::Zeroizing::new(serde_json::to_vec(&session.record).unwrap());
+            expired
+        }
+        impl Cell {
+            fn expected(self) -> Expected {
+                use Settle::*;
+                // A removal reported failed since the restore cleared the flag.
+                let reported = matches!(self.removal, Removal::Fails | Removal::Late);
+                let before = self.removal == Removal::Before;
+                let ended = match self.settle {
+                    RefusedKept | DeniedKept => true,
+                    Empty | RefusedRemoved | Replaced | DeniedRemoved | Found => false,
+                    // A read that doesn't answer keeps an end known before.
+                    Busy | Cancelled => reported || before,
+                    Corrupt | Unreachable => reported,
+                };
+                let cleanup = match self.settle {
+                    // Dropped after the restore cleared the flag.
+                    Cancelled => reported,
+                    _ => ended,
+                };
+                let late = self.removal == Removal::Late;
+                let failure = match self.settle {
+                    Found | Empty | RefusedRemoved => None,
+                    DeniedRemoved => Some("reauthentication-required"),
+                    Busy | RefusedKept | DeniedKept => Some("storage-busy"),
+                    Replaced => Some("session-changed"),
+                    Corrupt if late => Some("storage-busy"),
+                    Corrupt => Some("storage-corrupt"),
+                    Unreachable if late => Some("storage-busy"),
+                    Unreachable => Some("network-unavailable"),
+                    Cancelled => reported.then_some("storage-busy"),
+                };
+                let settled = match self.settle {
+                    _ if cleanup => Status::Unavailable,
+                    Found => Status::SignedIn,
+                    Empty | RefusedRemoved => Status::SignedOut,
+                    DeniedRemoved => Status::ReauthenticationRequired,
+                    Busy | Corrupt | Unreachable | Replaced => Status::Unavailable,
+                    Cancelled | RefusedKept | DeniedKept => Status::Restoring,
+                };
+                Expected {
+                    cleanup,
+                    ended,
+                    failure,
+                    status: status(settled),
+                }
+            }
+            pub(super) async fn run(self) -> Result<(), String> {
+                let store = Arc::new(Memory::default());
+                let retired = record();
+                *store.raw.lock().unwrap() = Some(retired.raw.clone());
+                let mut replies = vec![(401, serde_json::json!({"error": "session_expired"}))];
+                match self.settle {
+                    Settle::Found => replies.push((
+                        200,
+                        serde_json::json!({"expires_at": "2099-01-01T00:00:00Z", "email": null}),
+                    )),
+                    Settle::Unreachable => {
+                        replies.push((503, serde_json::json!({"error": "unavailable"})))
+                    }
+                    _ => {}
+                }
+                let (base, server) = adapter_with_status(replies).await;
+                let host = at_adapter(store.clone(), base);
+                host.discovered("wss://relay.example", true);
+                {
+                    let mut state = host.state();
+                    host.install_session(&mut state, retired.clone());
+                    state.restored = true;
+                }
+                let url = Url::parse("https://relay.example/events").unwrap();
+
+                // The session is denied and retired; its removal starts.
+                let pending = matches!(
+                    self.removal,
+                    Removal::Succeeds | Removal::Fails | Removal::Late
+                );
+                let removal = pending.then(|| hold(&store.remove_gate));
+                store
+                    .busy
+                    .store(self.removal == Removal::Before, Ordering::SeqCst);
+                let (worker, revision, path) =
+                    (host.clone(), retired.record.revision.clone(), self.path);
+                let target = url.clone();
+                let mut denial = Some(tokio::spawn(async move {
+                    match path {
+                        Path::Recheck => worker.recheck(&revision).await,
+                        Path::Assertion => {
+                            let identity = IdentityHost::fixture();
+                            let _ = worker.assertion_for_relay(&identity, &target).await;
+                        }
+                    }
+                }));
+                let release_removal = match removal {
+                    Some((removing, release)) => {
+                        reached(removing).await;
+                        Some(release)
+                    }
+                    None => {
+                        denial.take().unwrap().await.map_err(message)?;
+                        None
+                    }
+                };
+                store.busy.store(false, Ordering::SeqCst);
+                if host.current(&retired.record.revision) {
+                    return Err("the denial did not retire the session".into());
+                }
+
+                // Signing in again restores first; the restore's read is held.
+                host.state().restored = false;
+                let (loading, release_load) = hold(&store.load_gate);
+                let worker = host.clone();
+                let restoring = tokio::spawn(async move { worker.restore().await });
+                reached(loading).await;
+                if let Removal::Succeeds | Removal::Fails = self.removal {
+                    store
+                        .busy
+                        .store(self.removal == Removal::Fails, Ordering::SeqCst);
+                    release_removal.as_ref().unwrap().send(()).unwrap();
+                    denial.take().unwrap().await.map_err(message)?;
+                    store.busy.store(false, Ordering::SeqCst);
+                }
+
+                // Then storage and the adapter answer.
+                let kept = matches!(self.settle, Settle::RefusedKept | Settle::DeniedKept);
+                let stored = match self.settle {
+                    Settle::Busy | Settle::Cancelled => None,
+                    Settle::Corrupt => Some(Some(zeroize::Zeroizing::new(b"{}".to_vec()))),
+                    Settle::Empty => Some(None),
+                    Settle::RefusedRemoved | Settle::RefusedKept | Settle::Replaced => {
+                        Some(Some(retired.raw.clone()))
+                    }
+                    Settle::Found | Settle::Unreachable => Some(Some(record().raw.clone())),
+                    Settle::DeniedRemoved | Settle::DeniedKept => Some(Some(expired().raw.clone())),
+                };
+                if let Some(stored) = stored {
+                    *store.raw.lock().unwrap() = stored;
+                    *store.refusal.lock().unwrap() = matches!(
+                        self.settle,
+                        Settle::RefusedRemoved | Settle::RefusedKept | Settle::Replaced
+                    )
+                    .then(|| retired.record.revision.clone());
+                }
+                store
+                    .load_busy
+                    .store(self.settle == Settle::Busy, Ordering::SeqCst);
+                store.busy.store(kept, Ordering::SeqCst);
+                if self.settle == Settle::Cancelled {
+                    restoring.abort();
+                    if !restoring.await.is_err_and(|error| error.is_cancelled()) {
+                        return Err("the restore was not cancelled".into());
+                    }
+                    release_load.send(()).unwrap();
+                } else if self.settle == Settle::Replaced {
+                    // The restore reads the record; then another copy saves its own.
+                    let (reading, release_read) = hold(&store.read_gate);
+                    release_load.send(()).unwrap();
+                    reached(reading).await;
+                    *store.raw.lock().unwrap() = Some(record().raw.clone());
+                    release_read.send(()).unwrap();
+                    restoring.await.map_err(message)?;
+                } else {
+                    release_load.send(()).unwrap();
+                    restoring.await.map_err(message)?;
+                }
+                store.load_busy.store(false, Ordering::SeqCst);
+                store.busy.store(false, Ordering::SeqCst);
+                if self.removal == Removal::Late {
+                    store.contended.store(true, Ordering::SeqCst);
+                    release_removal.as_ref().unwrap().send(()).unwrap();
+                    denial.take().unwrap().await.map_err(message)?;
+                    store.contended.store(false, Ordering::SeqCst);
+                }
+                let got = {
+                    let state = host.state();
+                    Expected {
+                        cleanup: state.snapshot.cleanup,
+                        ended: state.ended,
+                        failure: state.snapshot.failure,
+                        status: status(state.snapshot.status),
+                    }
+                };
+                let want = self.expected();
+                // Go on to the next sign-in either way, to show what it finds.
+                let mut wrong = Vec::new();
+                if got != want {
+                    wrong.push(format!("settled as {got:?}, want {want:?}"));
+                }
+
+                // What the next sign-in finds.
+                let ends = match self.then {
+                    Then::SignIn if self.settle == Settle::Found => {
+                        server.await.map_err(message)?;
+                        return if wrong.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(wrong.join("; "))
+                        };
+                    }
+                    Then::SignIn => want.ended,
+                    Then::SignOut => {
+                        let snapshot = host.sign_out(None).await;
+                        // Signing out with no session removes whatever is
+                        // stored; an unreadable item can't be removed.
+                        let corrupt = self.settle == Settle::Corrupt;
+                        let ended = host.state().ended;
+                        if snapshot.cleanup != corrupt || ended != corrupt {
+                            wrong.push(format!(
+                                "signed out with cleanup={} ended={ended}, want {corrupt}",
+                                snapshot.cleanup
+                            ));
+                        }
+                        corrupt
+                    }
+                };
+                *store.raw.lock().unwrap() = Some(record().raw.clone());
+                *store.refusal.lock().unwrap() = None;
+                {
+                    let mut state = host.state();
+                    // As `sign_in` does when another copy's record is stored.
+                    if state.restored && state.session.is_none() {
+                        state.restored = false;
+                    }
+                    state.restore_retry_at = None;
+                }
+                store.load_busy.store(true, Ordering::SeqCst);
+                let identity = IdentityHost::fixture();
+                let answer = host.assertion_for_relay(&identity, &url).await;
+                match (&answer, ends) {
+                    (Ok(unsigned), true) if unsigned.assertion.is_none() => {}
+                    (Err(held), false) if held == super::UNCONFIRMED => {}
+                    (Ok(sent), _) => wrong.push(format!(
+                        "the next sign-in went {}, want {}",
+                        if sent.assertion.is_none() {
+                            "unsigned"
+                        } else {
+                            "signed"
+                        },
+                        if ends { "unsigned" } else { "held" }
+                    )),
+                    (Err(held), _) => wrong.push(format!(
+                        "the next sign-in failed with {held:?}, want {}",
+                        if ends { "unsigned" } else { "held" }
+                    )),
+                }
+                server.await.map_err(message)?;
+                if wrong.is_empty() {
+                    Ok(())
+                } else {
+                    Err(wrong.join("; "))
+                }
+            }
+        }
     }
 }

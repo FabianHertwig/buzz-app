@@ -7,6 +7,7 @@ import {
   type ArtifactSyncSink,
   artifactSyncFilter,
 } from "./artifact-sync-filter.ts";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export {
   ARTIFACT_REMOVAL_KIND,
@@ -78,7 +79,7 @@ export function createArtifactSyncView(
   const listeners = new Set<() => void>();
   let snapshot: ArtifactSyncSnapshot = Object.freeze({
     status: open ? "loading" : "unsupported",
-    events: Object.freeze([]),
+    events: freezeArray([]),
   });
   let disposed = false;
   let failures = 0;
@@ -90,7 +91,7 @@ export function createArtifactSyncView(
     const { error: _error, ...rest } = snapshot;
     snapshot = Object.freeze({
       ...rest,
-      events: Object.freeze([...current.values()]),
+      events: freezeArray([...current.values()]),
       ...patch,
     });
     for (const listener of [...listeners]) notify(listener);

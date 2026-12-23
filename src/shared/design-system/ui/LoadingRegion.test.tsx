@@ -45,9 +45,18 @@ it("delays screen-reader status without a visible row and shows errors immediate
 
 it("keeps content mounted, announces only sustained loading, and never holds up completion", async () => {
   vi.useFakeTimers();
-  const content = (pending: boolean) => (
-    <LoadingRegion pending={pending} label="Loading profile…">
-      <button type="button">Existing content</button>
+  const content = (pending: boolean, error = false) => (
+    <LoadingRegion
+      pending={pending}
+      label="Loading profile…"
+      feedback={error ? <p role="alert">Read failed. Retry.</p> : undefined}
+    >
+      {(showPending) => (
+        <>
+          <button type="button">Existing content</button>
+          {showPending && <span>Profile placeholder</span>}
+        </>
+      )}
     </LoadingRegion>
   );
   const view = render(content(true));
@@ -57,6 +66,7 @@ it("keeps content mounted, announces only sustained loading, and never holds up 
     await vi.advanceTimersByTimeAsync(999);
   });
   expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByText("Profile placeholder")).toBeNull();
   view.rerender(content(false));
   expect(screen.getByRole("button")).toBe(button);
   expect(button.parentElement).toHaveAttribute("aria-busy", "false");
@@ -65,18 +75,12 @@ it("keeps content mounted, announces only sustained loading, and never holds up 
     await vi.advanceTimersByTimeAsync(1000);
   });
   expect(screen.getByRole("status")).toHaveTextContent("Loading profile…");
+  expect(screen.getByText("Profile placeholder")).toBeVisible();
   view.rerender(content(false));
   expect(screen.queryByRole("status")).toBeNull();
+  expect(screen.queryByText("Profile placeholder")).toBeNull();
   expect(screen.getByRole("button")).toBe(button);
-  view.rerender(
-    <LoadingRegion
-      pending={false}
-      label="Loading profile…"
-      feedback={<p role="alert">Read failed. Retry.</p>}
-    >
-      <button type="button">Existing content</button>
-    </LoadingRegion>,
-  );
+  view.rerender(content(false, true));
   expect(screen.getByRole("alert")).toHaveTextContent("Read failed. Retry.");
   expect(screen.getByRole("button")).toBe(button);
 });

@@ -18,7 +18,7 @@ export type DraftAttachment = Readonly<{
   status: "queued" | "preparing" | "uploading" | "ready" | "error";
   uploaded?: UploadedAttachment;
   error?: string | undefined;
-  missingEncoder?: boolean | undefined;
+  encoderIssue?: "ffmpeg" | "broken_ffmpeg" | undefined;
   /** The relay refused this file's type, so the same bytes cannot upload. */
   unsupported?: true | undefined;
   /** Host-reported bytes for the current prepared transfer. */
@@ -42,6 +42,9 @@ export type AttachmentDraft = {
   retry(id: string): void;
   cancel(): void;
   resume(): void;
+  /** Keeps queued uploads waiting until every hold is released. Each view
+   * releases only its own hold, so another view's resume starts nothing. */
+  hold(): () => void;
   clear(): void;
 };
 type UploadTask = {
@@ -83,6 +86,20 @@ export function transferAttachmentDraft(
 
 const drafts = new WeakMap<ComposerSession, Map<string, AttachmentDraft>>();
 
+/** Each session's drafts holding a file that an app restart would lose. A
+ * saved draft counts while it holds a file not yet uploaded, or uploaded files
+ * whose save failed, since a composer can reopen it after navigation. A draft
+ * with no saved place (a scheduled edit, or no host) counts only while a
+ * composer shows it and it holds a file not yet uploaded: closing it discards
+ * the draft. A replaced session's drafts no composer can reopen, so they drop
+ * with it. */
+const unsaved = new WeakMap<ComposerSession, Set<AttachmentDraft>>();
+
+/** Whether a draft in `session` holds a file only in memory. */
+export function hasUnsavedAttachment(session?: ComposerSession) {
+  return !!session && !!unsaved.get(session)?.size;
+}
+
 /** Files held for a composer `key`, without creating its draft. */
 export function attachmentDraftCount(session: ComposerSession, key: string) {
   return drafts.get(session)?.get(key)?.snapshot().length ?? 0;
@@ -121,7 +138,10 @@ export const unsupportedTypes = (names: readonly string[]) =>
 /** A composer's view scope and key for its uploaded files. */
 type SavedFiles = readonly [scope: string, key: string];
 
-const uploadedItem = (attachment: UploadedAttachment): DraftAttachment => ({
+/** A chip for a file that is already uploaded. */
+export const uploadedItem = (
+  attachment: UploadedAttachment,
+): DraftAttachment => ({
   id: crypto.randomUUID(),
   file: new File([], attachment.name, { type: attachment.type }),
   status: "ready",
@@ -140,6 +160,21 @@ function restoreFiles([scope, key]: SavedFiles) {
 /** Tab-local files survive navigation. With `saved`, uploaded files also
  * survive reload; local bytes still upload in this tab only. Delivery remains
  * outbox-owned. A new chat's draft uploads before its channel exists. */
+function trackUnsaved(
+  session: ComposerSession,
+  store: AttachmentDraft,
+  atRisk: boolean,
+) {
+  let stores = unsaved.get(session);
+  if (!stores) {
+    if (!atRisk) return;
+    stores = new Set();
+    unsaved.set(session, stores);
+  }
+  if (atRisk) stores.add(store);
+  else stores.delete(store);
+}
+
 export function attachmentDraft(
   session: ComposerSession,
   key: string,
@@ -158,29 +193,39 @@ export function attachmentDraft(
   let items: readonly DraftAttachment[] = saved ? restoreFiles(saved) : [];
   const listeners = new Set<() => void>();
   let paused = false;
+  let holds = 0;
   let active = new Map<string, UploadTask>();
   let pending = new Map<string, Promise<UploadedAttachment>>();
   const uploadedFiles = () =>
     items.flatMap((item) => (item.uploaded ? [item.uploaded] : []));
   // Save only this store's changes, so a stale window cannot rewrite a clear.
   let savedFiles = JSON.stringify(uploadedFiles());
+  /** Whether storage holds `savedFiles`; a failed write leaves them only here. */
+  let persisted = true;
   const save = () => {
     if (!saved) return;
     const files = uploadedFiles();
     const revision = JSON.stringify(files);
     if (revision === savedFiles) return;
     savedFiles = revision;
+    persisted = !files.length;
     try {
-      if (files.length) writeView(...saved, files);
+      if (files.length) persisted = writeView(...saved, files);
       else clearView(...saved);
     } catch {
       /* Storage unavailable; the files remain in this tab. */
     }
   };
+  /** Whether a restart now would lose a file this draft holds. */
+  const atRisk = () => {
+    const local = items.some((item) => !item.uploaded);
+    return saved ? local || !persisted : local && listeners.size > 0;
+  };
   let count = items.length;
   const emit = () => {
     for (const listener of listeners) listener();
     save();
+    trackUnsaved(session, store, atRisk());
     if (items.length === count) return;
     count = items.length;
     for (const listener of countListeners.get(session) ?? []) listener();
@@ -201,6 +246,9 @@ export function attachmentDraft(
   };
   function cancelActive(retryRequired = true) {
     paused = true;
+    requeueActive(retryRequired);
+  }
+  function requeueActive(retryRequired: boolean) {
     for (const task of active.values()) task.controller.abort();
     active.clear();
     pending.clear();
@@ -307,8 +355,11 @@ export function attachmentDraft(
             error instanceof Error
               ? error.message
               : "Upload failed. Retry or remove this file.",
-          missingEncoder:
-            error instanceof UploadError && error.code === "ffmpeg",
+          encoderIssue:
+            error instanceof UploadError &&
+            (error.code === "ffmpeg" || error.code === "broken_ffmpeg")
+              ? error.code
+              : undefined,
           unsupported:
             (error instanceof UploadError && error.code === "type") ||
             undefined,
@@ -320,7 +371,7 @@ export function attachmentDraft(
     }
   }
   function pump() {
-    if (paused || active.size) return;
+    if (paused || holds || active.size) return;
     const next = items.find((item) => item.status === "queued");
     if (next) start(next);
   }
@@ -348,10 +399,11 @@ export function attachmentDraft(
       owners.set(key, store);
       listeners.add(listener);
       if (listeners.size === 1) store.resume();
+      trackUnsaved(session, store, atRisk());
       return () => {
         listeners.delete(listener);
         if (!listeners.size) {
-          cancelActive(false);
+          cancelActive(false); // its emit drops a closed unsaved-place draft
           if (!items.length && owners.get(key) === store) owners.delete(key);
         }
       };
@@ -492,7 +544,7 @@ export function attachmentDraft(
         status: "queued",
         error: undefined,
         transfer: undefined,
-        missingEncoder: undefined,
+        encoderIssue: undefined,
         unsupported: undefined,
       });
       paused = false;
@@ -502,6 +554,16 @@ export function attachmentDraft(
     resume() {
       paused = false;
       pump();
+    },
+    hold() {
+      if (!holds++) requeueActive(false);
+      let held = true;
+      return () => {
+        if (!held) return;
+        held = false;
+        // With no view left, the store stays paused until one subscribes.
+        if (!--holds && listeners.size) pump();
+      };
     },
     clear() {
       for (const item of items)

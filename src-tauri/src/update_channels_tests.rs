@@ -31,7 +31,7 @@ const SIGNATURE: &str = concat!(
 );
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn selected_update_feed_returns_only_newer_releases_with_downloadable_resources() {
+async fn explicit_selected_feed_check_can_download_an_older_signed_release() {
     let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let key = rustls::pki_types::PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
     let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
@@ -60,17 +60,22 @@ async fn selected_update_feed_returns_only_newer_releases_with_downloadable_reso
                 let mut response = Response::builder();
                 let body = match path {
                     "/artifact" => Bytes::from_static(b"test"),
-                    "/stable" | "/equal" | "/beta" => {
+                    "/stable" | "/equal" | "/beta" | "/unverified" | "/mismatched" => {
                         let version = match path {
-                            "/stable" => "0.9.0",
-                            "/equal" => "1.0.0",
-                            _ => "2.0.0",
+                            "/stable" => "2.0.0",
+                            "/equal" => "2.1.0",
+                            "/beta" => "3.0.0",
+                            "/unverified" => "2.0.1",
+                            _ => "1.9.0",
                         };
                         response = response.header("content-type", "application/json");
-                        Bytes::from(
-                            json!({ "version": version, "url": download_url, "signature": signature })
-                                .to_string(),
-                        )
+                        let mut manifest = json!({
+                            "version": version, "url": download_url, "signature": signature,
+                        });
+                        if matches!(path, "/stable" | "/mismatched") {
+                            manifest["preservesCalendarTimerHistory"] = true.into();
+                        }
+                        Bytes::from(manifest.to_string())
                     }
                     _ => {
                         response = response.status(404);
@@ -92,17 +97,18 @@ async fn selected_update_feed_returns_only_newer_releases_with_downloadable_reso
         { "id": "stable", "label": "Stable", "endpoint": stable },
         { "id": "equal", "label": "Equal", "endpoint": format!("{origin}/equal") },
         { "id": "beta", "label": "Beta", "endpoint": format!("{origin}/beta") },
+        { "id": "unverified", "label": "Unverified", "endpoint": format!("{origin}/unverified") },
+        { "id": "mismatched", "label": "Mismatched", "endpoint": format!("{origin}/mismatched") },
     ]);
     let config = super::parse(Some(&channels.to_string()), Some(&stable), true).unwrap();
     let mut context = crate::app_context();
-    context.package_info_mut().version = "1.0.0".parse().unwrap();
+    context.package_info_mut().version = "2.1.0".parse().unwrap();
     context.config_mut().plugins.0.insert(
         "updater".into(),
         json!({
             "endpoints": [stable],
             "pubkey": STANDARD.encode(PUBLIC_KEY),
             "dangerousAcceptInvalidCerts": true,
-            "allowDowngrades": true,
             "requireSignedVersion": true,
         }),
     );
@@ -137,28 +143,125 @@ async fn selected_update_feed_returns_only_newer_releases_with_downloadable_reso
             Err(error) => panic!("{command} did not return a response: {error}"),
         }
     };
-    let check = |channel: &str| invoke("update_channel_check", json!({ "channel": channel }));
-    assert!(check(&artifact).is_err());
-    assert_eq!(check("stable").unwrap(), Value::Null);
-    assert_eq!(check("equal").unwrap(), Value::Null);
-    let update = check("beta").unwrap();
-    assert_eq!(update["currentVersion"], "1.0.0");
+    let check = |channel: &str, allow_older: bool| {
+        invoke(
+            "update_channel_check",
+            json!({ "channel": channel, "allowOlder": allow_older }),
+        )
+    };
+    assert!(check(&artifact, true).is_err());
+    assert_eq!(
+        invoke("plugin:updater|check", json!({})).unwrap(),
+        Value::Null
+    );
+    assert_eq!(check("stable", false).unwrap(), Value::Null);
+    assert_eq!(check("equal", true).unwrap(), Value::Null);
+    assert_eq!(
+        check("unverified", true).unwrap(),
+        json!({ "blocked": true, "version": "2.0.1" })
+    );
+    let newer = check("beta", false).unwrap();
+    assert_eq!(newer["version"], "3.0.0");
+    assert_eq!(newer["isOlder"], false);
+    let update = check("stable", true).unwrap();
+    assert_eq!(update["currentVersion"], "2.1.0");
     assert_eq!(update["version"], "2.0.0");
+    assert_eq!(update["isOlder"], true);
 
     let rid = update["rid"].as_u64().unwrap();
-    let download = || {
+    let download = |rid: u64| {
         invoke(
             "plugin:updater|download",
             json!({ "rid": rid, "onEvent": "__CHANNEL__:2", "timeout": 5_000 }),
         )
     };
-    let bytes_rid = download().unwrap().as_u64().unwrap();
-    for resource in [bytes_rid, rid] {
+    let bytes_rid = download(rid).unwrap().as_u64().unwrap();
+    let mismatched = check("mismatched", true).unwrap()["rid"].as_u64().unwrap();
+    assert!(download(mismatched).is_err());
+    for resource in [bytes_rid, rid, mismatched, newer["rid"].as_u64().unwrap()] {
         invoke("plugin:resources|close", json!({ "rid": resource })).unwrap();
     }
-    assert!(download().is_err());
+    assert!(download(rid).is_err());
     assert_eq!(
         *requests.lock().unwrap(),
-        ["/stable", "/equal", "/beta", "/artifact"]
+        [
+            "/stable",
+            "/stable",
+            "/equal",
+            "/unverified",
+            "/beta",
+            "/stable",
+            "/artifact",
+            "/mismatched",
+            "/artifact"
+        ]
     );
+}
+
+#[test]
+fn package_installs_that_ask_for_a_password_stay_manual() {
+    use super::installs_unattended;
+    use tauri::utils::config::BundleType;
+
+    for (bundle, unattended) in [
+        (Some(BundleType::Deb), false),
+        (Some(BundleType::Rpm), false),
+        (Some(BundleType::AppImage), true),
+        (Some(BundleType::Nsis), true),
+        (Some(BundleType::App), true),
+        (None, true),
+    ] {
+        assert_eq!(
+            installs_unattended(bundle.clone()),
+            unattended,
+            "{bundle:?}"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_bundle_this_user_cannot_move_stays_manual() {
+    use super::bundle_writable;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    let folder = tempfile::tempdir().unwrap();
+    let bundle = folder.path().join("Buzz.app");
+    std::fs::create_dir(&bundle).unwrap();
+    assert!(bundle_writable(&bundle));
+    assert!(!bundle_writable(&folder.path().join("Missing.app")));
+    // Root can write and delete anything, so the refusals only show for other users.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+
+    let mode = |path: &Path, mode| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap()
+    };
+    mode(&bundle, 0o555);
+    assert!(!bundle_writable(&bundle), "read-only bundle");
+    mode(&bundle, 0o755);
+    mode(folder.path(), 0o555);
+    assert!(!bundle_writable(&bundle), "read-only folder");
+    mode(folder.path(), 0o755);
+
+    // A writable folder can still deny removing what it holds.
+    let user = std::env::var("USER").unwrap();
+    let acl = |op: &str, path: &Path, entry: &str| {
+        let status = std::process::Command::new("chmod")
+            .arg(op)
+            .arg(format!("{user} deny {entry}"))
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "chmod {op} {entry}");
+    };
+    acl("+a", folder.path(), "delete_child");
+    assert!(!bundle_writable(&bundle), "folder denies delete_child");
+    acl("-a", folder.path(), "delete_child");
+    acl("+a", &bundle, "delete");
+    assert!(!bundle_writable(&bundle), "bundle denies delete");
+    acl("-a", &bundle, "delete");
+    assert!(bundle_writable(&bundle));
 }

@@ -2,14 +2,20 @@ import { useEffect, useEffectEvent, useState } from "react";
 import { isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
-import { useToastNotification } from "../../shared/design-system/ui/Toast";
+import { MenuIcon, MenuItem } from "../../shared/design-system/ui/Menu";
+import {
+  useToastDismiss,
+  useToastNotification,
+} from "../../shared/design-system/ui/Toast";
 import {
   ArrowsClockwiseIcon,
   CheckIcon,
   DownloadIcon,
 } from "../../shared/design-system/icons";
 import { useNativeDownload } from "./use-native-download";
+import { downloadNativeMedia } from "./native-download";
 import { isNativeMediaSource } from "./attachment-source";
+import type { Attachment } from "../relay/contracts";
 
 const FAILURE_DURATION = 6000;
 const SAVED = "Saved to Downloads";
@@ -150,4 +156,56 @@ export function MediaMenuDownloadNotice() {
     };
   }, []);
   return null;
+}
+
+// Messages whose batch is saving. The menu item remounts with each menu.
+const batches = new Set<string>();
+
+/** The message menu's item that saves each of a message's images to
+ * Downloads in turn, as each image's own Download does. */
+export function DownloadImagesMenuItem({
+  messageId,
+  attachments,
+  drawn,
+  media,
+}: {
+  messageId: string;
+  attachments: readonly Attachment[];
+  /** A plugin draws it as a card, not as an image. */
+  drawn(attachment: Attachment): boolean;
+  media(url: string): string | undefined;
+}) {
+  const notify = useToastNotification();
+  const dismiss = useToastDismiss();
+  const images = attachments
+    .filter((attachment) => attachment.kind === "image" && !drawn(attachment))
+    .map(({ url, name = "" }) => ({ source: media(url) ?? "", name }))
+    .filter(({ source }) => isNativeMediaSource(source));
+  if (images.length < 2) return null;
+  const download = async () => {
+    if (batches.has(messageId)) return;
+    batches.add(messageId);
+    const notice = notify(
+      `Downloading ${images.length} images…`,
+      "info",
+      undefined,
+      Infinity,
+    );
+    let failed = 0;
+    for (const { source, name } of images)
+      await downloadNativeMedia(source, name).catch(() => failed++);
+    batches.delete(messageId);
+    dismiss(notice);
+    if (failed)
+      notify(`Couldn’t download ${failed} of ${images.length} images`, "error");
+    else notify(`Saved ${images.length} images to Downloads`, "success");
+  };
+  return (
+    <MenuItem onClick={() => void download()}>
+      <MenuIcon>
+        <DownloadIcon />
+      </MenuIcon>
+      Download all images
+    </MenuItem>
+  );
 }

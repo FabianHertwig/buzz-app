@@ -1,5 +1,5 @@
 import type { Navigation } from "../../features/navigation/controller";
-import { useChannelList } from "../../features/relay/react";
+import { useChannelRoster } from "../../features/relay/react";
 import type { RelaySession } from "../../features/relay/session";
 import { Button } from "../../shared/design-system/ui/Button";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
@@ -20,7 +20,7 @@ export function ProfileChannels({
   viewer: string | undefined;
   navigation: Navigation | undefined;
 }) {
-  const list = useChannelList(session.channels);
+  const list = useChannelRoster(session.channels);
   const channels = (
     list.status === "ready" || list.status === "error" ? list.channels : []
   ).filter(

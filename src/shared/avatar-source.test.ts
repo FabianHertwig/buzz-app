@@ -1,5 +1,12 @@
 import { expect, it } from "vitest";
-import { avatarMedia, avatarSource, legacyEmojiPicture } from "./avatar-source";
+import {
+  animatedAvatar,
+  animatedAvatarPicture,
+  avatarMedia,
+  avatarSource,
+  identityPicture,
+  legacyEmojiPicture,
+} from "./avatar-source";
 
 // Exact output of Buzz mobile's emojiAvatarDataUrl("🛹", 0xFFFFB84D).
 const mobile =
@@ -39,49 +46,54 @@ it.each(["\ud83d", "\udef9", "🛹\ud83d"])(
   },
 );
 
-it("authorizes the poster thumbnail and original animation independently", () => {
-  const calls: [string, string | undefined][] = [];
-  const result = avatarMedia(
-    "https://relay.example/poster.png#buzz-anim=https%3A%2F%2Frelay.example%2Fanimation.png",
-    (url, size) => {
-      calls.push([url, size]);
-      return `buzz-media://localhost/${size ?? "full"}/${encodeURIComponent(url)}`;
-    },
-  );
-  expect(calls).toEqual([
-    ["https://relay.example/poster.png", "small"],
-    ["https://relay.example/animation.png", undefined],
-  ]);
-  expect(result).toContain("#buzz-avatar-display=buzz-media%3A");
-});
-it("does not authorize invalid animation metadata", () => {
-  const calls: string[] = [];
-  avatarMedia(
-    "https://relay.example/poster.png#buzz-anim=file%3A%2F%2F%2Fprivate",
-    (url) => {
-      calls.push(url);
-      return url;
-    },
-  );
-  expect(calls).toHaveLength(1);
-  expect(calls[0]).toMatch(/^https:/);
+it("uses a loaded profile's picture, and a listed one only without a profile", () => {
+  const listed = "https://relay.example/media/listed.png";
+  const picture = "https://relay.example/media/profile.png";
+  expect(identityPicture({ picture }, listed)).toBe(picture);
+  expect(identityPicture(undefined, listed)).toBe(listed);
+  // A loaded profile without a picture shows initials, as its replies do.
+  expect(identityPicture({}, listed)).toBeUndefined();
 });
 
-it.each(["/api/relay/private", "buzz-media://localhost/private", "%bad"])(
-  "discards invalid persisted animation metadata: %s",
-  (animation) => {
-    const result = avatarMedia(
-      `https://example.org/poster.png#buzz-anim=${encodeURIComponent(animation)}`,
-      (url) => url,
-    );
-    expect(result).toBe("https://example.org/poster.png");
-  },
-);
-it("strips forged local display metadata from external profiles", () => {
-  expect(
-    avatarMedia(
-      "https://example.org/poster.png#buzz-avatar-display=%2Fapi%2Frelay%2Fprivate",
-      (url) => url,
-    ),
-  ).toBe("https://example.org/poster.png");
+const poster = `https://relay.test/media/${"a".repeat(64)}.png`;
+const animation = `https://relay.test/media/${"b".repeat(64)}.png`;
+const descriptor = `${poster}#buzz-anim=https%3A%2F%2Frelay.test%2Fmedia%2F${"b".repeat(64)}.png`;
+
+it("writes and reads old Buzz's animated avatar descriptor", () => {
+  expect(animatedAvatarPicture(poster, animation)).toBe(descriptor);
+  expect(animatedAvatar(descriptor)).toEqual({ poster, animation });
+  expect(avatarSource(descriptor)).toBe(descriptor);
+});
+
+it("reads old desktop's fully escaped animation", () => {
+  const escaped = animation.replace(
+    /[^A-Za-z0-9]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  expect(animatedAvatar(`${poster}#buzz-anim=${escaped}`)).toEqual({
+    poster,
+    animation,
+  });
+});
+
+it.each([
+  ["no mark", poster],
+  ["mark first", descriptor.slice(poster.length)],
+  ["empty payload", `${poster}#buzz-anim=`],
+  ["bad escape", `${descriptor}%zz`],
+  ["cut escape", `${descriptor}%4`],
+  ["raw #", `${descriptor}#x`],
+  ["http part", descriptor.replace("https://", "http://")],
+  ["other relay", descriptor.replace("relay.test%2F", "other.test%2F")],
+  ["query", `${descriptor}%3Fq`],
+  ["not media", descriptor.replace("%2Fmedia%2F", "%2Fother%2F")],
+  ["over 2,048 characters", descriptor.replaceAll("relay", "r".repeat(1000))],
+])("rejects an animated avatar with %s", (_, picture) => {
+  expect(animatedAvatar(picture)).toBeUndefined();
+});
+
+it("refuses to describe a non-relay animation", () => {
+  expect(() =>
+    animatedAvatarPicture(poster, "https://example.test/a.png"),
+  ).toThrow("The server did not return an animated avatar.");
 });

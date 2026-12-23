@@ -5,6 +5,7 @@ import { TrashIcon } from "../../shared/design-system/icons";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
+import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import type { Agent, Agents } from "./service";
 
 const message = (error: unknown) =>
@@ -32,6 +33,10 @@ export const sameAgent = (many = false) =>
     ? `${sharedAgentSettings} A change to them applies in every community. Their pictures and what they pay attention to are their own in each. Memory is kept per community, so anything they saved here before comes back, and so do their conversations here.`
     : `${sharedAgentSettings} A change to them applies in every community. Its picture and what it pays attention to are its own in each. Memory is kept per community, so anything it saved here before comes back, and so do its conversations here.`;
 
+/** What becomes of a channel only the agent owns: see `removeAgentFromChannels`. */
+const takesOver =
+  "You'll become the owner of channels only it owns where you're a member or admin.";
+
 /** Delete, after a confirmation that says what it does. One that cannot
  * finish keeps the dialog open with what is left; the agent stays listed.
  * A community Delete cannot reach can then be given up on. */
@@ -46,6 +51,7 @@ export function AgentDelete({
   onRemoved(): void;
   trigger?: (open: () => void) => ReactNode;
 }) {
+  const notify = useToastNotification();
   const cancel = useRef<HTMLButtonElement>(null);
   const [confirming, setConfirming] = useState(false);
   const [removing, setRemoving] = useState(false);
@@ -68,9 +74,17 @@ export function AgentDelete({
     setError("");
     setForgot(false);
     try {
-      await agents.remove(agent.key);
+      const removal = await agents.remove(agent.key);
       setConfirming(false);
       onRemoved();
+      // Gone from every channel it could check. The few the owner can no
+      // longer open are not a failure, but not a full success either.
+      const unchecked = removal?.unchecked.length ?? 0;
+      if (unchecked)
+        notify(
+          `${agent.name} was removed from all channels except ${unchecked} you can no longer open.`,
+          "info",
+        );
     } catch (reason) {
       setError(message(reason));
       setRemoving(false);
@@ -129,10 +143,10 @@ export function AgentDelete({
         title={`Delete ${agent.name}?`}
         description={
           agent.place === "hosted"
-            ? "Its provider deletes it and its key, then it leaves every channel and is archived so it no longer appears in member lists or mention suggestions. It can't be undone."
+            ? `Permanently deletes ${agent.name} and removes it from all channels. This can't be undone.`
             : several
-              ? "It stops in every community it's in. In each one it leaves every channel and is archived so it no longer appears in member lists or mention suggestions, then its key is deleted from this device. It can't be undone."
-              : "It stops, leaves every channel and is archived so it no longer appears in member lists or mention suggestions, then its key is deleted from this device. It can't be undone."
+              ? `Stops ${agent.name}, removes it from every community below and all their channels, and deletes it from this device. ${takesOver} This can't be undone.`
+              : `Stops ${agent.name}, removes it from all channels, and deletes it from this device. ${takesOver} This can't be undone.`
         }
         preventClose={busy}
         actions={
@@ -199,8 +213,8 @@ export function AgentDelete({
             {agent.strandedError && (
               <>
                 <p className="m-0 text-body-sm text-secondary">
-                  Remove from Buzz anyway takes it out of this community and
-                  this app without its provider, which may still hold it.
+                  Remove from Buzz anyway removes it from this community and
+                  this app without deleting it remotely.
                 </p>
                 <div>
                   <Button
@@ -217,8 +231,8 @@ export function AgentDelete({
             )}
             {unreachable.length > 0 && (
               <p className="m-0 text-body-sm text-secondary">
-                Forget deletes it from this device without reaching that
-                community, so it may stay in its channels there.
+                Forget removes it from this device without updating that
+                community, so it may still appear in channels there.
               </p>
             )}
             {forgot &&
@@ -226,7 +240,7 @@ export function AgentDelete({
               // A Delete marks every membership; a Remove only its own.
               memberships.every((membership) => membership.deleting) && (
                 <p className="m-0 text-body-sm text-secondary">
-                  Delete again to finish here.
+                  Try deleting again to finish.
                 </p>
               )}
             {!several && unreachable[0] && (
@@ -289,7 +303,7 @@ export function AgentRemoveHere({
         initialFocus={cancel}
         onOpenChange={setConfirming}
         title={`Remove ${agent.name} from ${place}?`}
-        description="It stops here, leaves this community's channels and is archived here. It stays in your other communities with the same name, type and settings. Add it here again and its memory and conversations here come back, but what it paid attention to here doesn't."
+        description={`It stops here, leaves this community's channels and is archived here. ${takesOver} It stays in your other communities with the same name, type and settings. Add it here again and its memory and conversations here come back, but what it paid attention to here doesn't.`}
         preventClose={removing}
         actions={
           <>

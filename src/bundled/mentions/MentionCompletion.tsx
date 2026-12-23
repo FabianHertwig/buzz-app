@@ -17,17 +17,26 @@ import {
   outsideMentionDetail,
   remoteMentionDetail,
 } from "./mention-candidates";
-import { outsideMentionReferences } from "../../features/messages/mention-admission";
+import {
+  directMessageAddsAgents,
+  FixedDirectMessage,
+  outsideMentionReferences,
+} from "../../features/messages/mention-admission";
 import { matchesMentionQuery, pendingMentionQuery } from "./mention-query";
 import {
   channelMember,
   continuedMention,
   matchingMentions,
+  withTeams,
 } from "./mention-ranking";
 import { resolveSpaceMention } from "./resolve-space-mention";
-import { SelectedMentionContext } from "../../features/messages/selected-mention-context";
+import {
+  SelectedMentionContext,
+  ToolbarAgentsContext,
+} from "../../features/messages/selected-mention-context";
 import { DraftMentionRoster } from "../../features/messages/draft-mention-roster";
 import { mentionTerminator } from "../../features/messages/mention-draft";
+import { chipLabel } from "../../features/messages/composer-token";
 import { AgentsContext } from "../../features/agents/react";
 import { avatarMedia } from "../../shared/avatar-source";
 import {
@@ -42,6 +51,9 @@ import {
 type Demand = {
   generation: number;
   evictions: number;
+  cancelledReads: number;
+  limit: number;
+  pending: number;
   ids: Set<string>;
   failed: Set<string>;
 };
@@ -53,14 +65,22 @@ function settle(
   ids: readonly string[],
   failed: boolean,
 ) {
-  // A reset demand (purge, eviction) starts over; its old outcome is stale.
+  // A reset demand starts over; its old outcome is stale.
   if (demands.get(session) !== demand) return;
+  // Don't restart on evictions from this read. At capacity, a page can trade
+  // one roster name for another without making any room for the rest.
+  if (--demand.pending === 0)
+    demand.evictions = session.profiles.evictions?.() ?? 0;
   for (const id of ids) {
     // A batch that failed may still have answered for some of its names.
     if (failed && !session.profiles.snapshot().has(id)) demand.failed.add(id);
     else demand.failed.delete(id);
   }
   for (const listener of failureListeners.get(session) ?? []) listener();
+}
+/** `@.name`: the same choices, picked as names that won't be notified. */
+export function QuietMentionCompletion(props: ComposerCompletionProps) {
+  return <MentionCompletion {...props} quiet />;
 }
 export function MentionCompletion({
   session,
@@ -70,7 +90,8 @@ export function MentionCompletion({
   inviteAgents,
   query,
   publish,
-}: ComposerCompletionProps) {
+  quiet = false,
+}: ComposerCompletionProps & { quiet?: boolean }) {
   // The host remounts this provider on every keystroke. One `@` token in one
   // composer is the chooser lifetime that keeps the last directory page.
   const model = useMentionChoices(
@@ -89,12 +110,16 @@ export function MentionCompletion({
     model,
   );
   const selected = useContext(SelectedMentionContext);
+  const toolbar = useContext(ToolbarAgentsContext);
   const roster = useContext(DraftMentionRoster);
   const community = useContext(AgentsContext);
   const draftRoster = roster?.recipients;
   const members = draftRoster?.map((p) => p.pubkey) ?? channel?.members ?? [];
   const memberKey = members.join(":");
   const parentAdmission = !!channel && channel.channelType !== "solo";
+  // A DM adds the agents tagged in it; its people stay references.
+  const fixed = useContext(FixedDirectMessage);
+  const addsAgents = directMessageAddsAgents(session, channel, fixed);
   // The shared budget is append-only for this query, including late teams and
   // directory people. Neither source may displace an already displayed choice.
   const shown = useRef<{
@@ -103,6 +128,7 @@ export function MentionCompletion({
     ids: string[];
   }>(undefined);
   const [attempt, retry] = useState(0);
+  const handledAttempt = useRef(0);
   // A failed read reports only names still unresolved: a member loaded since
   // (by any reader) or known unnamed, or one no longer in the roster, is not.
   const error = useSyncExternalStore(
@@ -130,7 +156,7 @@ export function MentionCompletion({
     },
   );
   const profileGeneration = useProfileGeneration(session.profiles);
-  // Evictions also count cancelled reads, so a shrink asks again for this roster.
+  // A shrink already notifies through evictions(), which includes cancellations.
   const readEvictions = () => session.profiles.evictions?.() ?? 0;
   const evictions = useSyncExternalStore(
     session.profiles.subscribe,
@@ -140,17 +166,27 @@ export function MentionCompletion({
   useEffect(() => {
     if (draftRoster) return;
     session.channels.ensureList();
-    // An access purge, an eviction or a cancelled read drops names, so its
-    // reads start a new budget. Names still loaded cost no read when requested
-    // again.
+    // An open channel reserves room for its whole roster (ConversationChannel).
+    // The base stays free for names outside this roster.
+    const cacheLimit = session.profiles.limit?.() ?? PROFILE_CACHE_BASE;
+    const limit = profileRosterRoom(cacheLimit);
+    // A shrink can cancel an active read even if the limit returns to its
+    // previous value. Unlike cache churn, cancellation invalidates in-flight
+    // demand and must survive settle() absorbing the combined eviction count.
+    const cancelledReads = session.profiles.cancelledReads?.() ?? 0;
     let demand = demands.get(session);
     if (
       demand?.generation !== profileGeneration ||
-      demand.evictions !== evictions
+      demand.limit !== cacheLimit ||
+      demand.cancelledReads !== cancelledReads ||
+      (!demand.pending && demand.evictions < evictions)
     ) {
       demand = {
         generation: profileGeneration,
         evictions,
+        cancelledReads,
+        limit: cacheLimit,
+        pending: 0,
         ids: new Set(),
         failed: new Set(),
       };
@@ -158,11 +194,6 @@ export function MentionCompletion({
       for (const listener of failureListeners.get(session) ?? []) listener();
     }
     const requested = demand.ids;
-    // An open channel reserves room for its whole roster (ConversationChannel).
-    // The base stays free for names outside this roster.
-    const limit = profileRosterRoom(
-      session.profiles.limit?.() ?? PROFILE_CACHE_BASE,
-    );
     // A member a completed read found no profile for stays known unnamed, so
     // reopening the menu does not read it again; Retry does.
     const unnamed = session.profiles.unnamed?.();
@@ -170,16 +201,19 @@ export function MentionCompletion({
     // Only this roster's earlier requests use its allowance: another channel's
     // members must not stop this one from loading.
     const asked = roster.filter((id) => requested.has(id)).length;
+    const explicit = attempt !== handledAttempt.current;
+    handledAttempt.current = attempt;
     const ids = roster
-      .filter((id) => attempt > 0 || (!requested.has(id) && !unnamed?.has(id)))
-      .slice(0, attempt > 0 ? limit : Math.max(0, limit - asked));
+      .filter((id) => explicit || (!requested.has(id) && !unnamed?.has(id)))
+      .slice(0, explicit ? limit : Math.max(0, limit - asked));
     if (!ids.length) return;
     for (const id of ids) requested.add(id);
     // Retry is explicit: a foreground read rereads known absences. The
     // outcome belongs to the session's demand, not this keystroke's mount.
     const current = demand;
+    current.pending++;
     void session.profiles
-      .ensure(ids, attempt > 0 ? "foreground" : "background")
+      .ensure(ids, explicit ? "foreground" : "background")
       .then(
         () => settle(session, current, ids, false),
         () => settle(session, current, ids, true),
@@ -197,8 +231,24 @@ export function MentionCompletion({
         ].flatMap((c) => [...c.aliases, c.label]),
       ) ||
       (teams.names.length > 0 && matchesMentionQuery(query.query, teams.names));
-    const matching = admitted ? choices : [];
-    const matchingTeams = admitted ? teams.choices : [];
+    // A one-to-one DM's other member gets every message there, and the Solo
+    // toolbar's agents every message sent with them picked, so they can't be
+    // named quietly; nor can you, or a team.
+    const partner =
+      channel?.channelType === "dm" && channel.members?.length === 2
+        ? channel.members.find((key) => key !== session.viewer)
+        : roster?.partner;
+    const matching = !admitted
+      ? []
+      : quiet
+        ? choices.filter(
+            ({ recipient }) =>
+              recipient.pubkey !== session.viewer &&
+              recipient.pubkey !== partner &&
+              !toolbar.includes(recipient.pubkey),
+          )
+        : choices;
+    const matchingTeams = admitted && !quiet ? teams.choices : [];
     const membershipMissing =
       !draftRoster && (!inviteAgents || !!channel) && !channel?.members;
     const membershipError = !draftRoster && list.error;
@@ -227,34 +277,50 @@ export function MentionCompletion({
           agent,
           execution,
         }) => {
-          const detail =
-            disabled ??
-            // The other verified name sits beside the detail.
-            ([
-              otherName,
-              remoteMentionDetail(execution),
-              model.managedBy.get(recipient.pubkey),
-              memberKeys.has(recipient.pubkey)
-                ? undefined
-                : inviteAgents &&
-                    !outsideMentionReferences(
-                      channel,
-                      agents.identities,
-                      recipient.pubkey,
-                    )
-                  ? parentAdmission
-                    ? "Adds to channel"
-                    : "Adds to chat"
-                  : outsideMentionDetail(channel, elsewhere),
-            ]
-              .filter(Boolean)
-              .join(" · ") ||
-              undefined);
+          const detail = quiet
+            ? [
+                otherName,
+                memberKeys.has(recipient.pubkey)
+                  ? undefined
+                  : channel?.channelType === "dm"
+                    ? "not in this DM"
+                    : "not in this channel",
+                "won't be notified",
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : (disabled ??
+              // The other verified name sits beside the detail.
+              ([
+                otherName,
+                remoteMentionDetail(execution),
+                model.managedBy.get(recipient.pubkey),
+                memberKeys.has(recipient.pubkey)
+                  ? undefined
+                  : inviteAgents &&
+                      !outsideMentionReferences(
+                        channel,
+                        agents.identities,
+                        recipient.pubkey,
+                      )
+                    ? parentAdmission
+                      ? "Adds to channel"
+                      : "Adds to chat"
+                    : outsideMentionDetail(
+                        channel,
+                        elsewhere,
+                        agent && addsAgents,
+                      ),
+              ]
+                .filter(Boolean)
+                .join(" · ") ||
+                undefined));
           return {
-            disabled,
+            // No one is added or notified, so nothing here can refuse them.
+            ...(quiet ? {} : { disabled }),
             // Every key that ends a typed name selects only the exact name.
             canSelect: (key: string) =>
-              (!mentionTerminator(key) || !teams.blocksSpace) &&
+              (quiet || !mentionTerminator(key) || !teams.blocksSpace) &&
               model.canSelect(recipient.pubkey, mentionTerminator(key)),
             id: recipient.pubkey,
             label,
@@ -275,7 +341,14 @@ export function MentionCompletion({
                 shape={agent ? "squircle" : "circle"}
               />
             ),
-            edit: { mention: recipient },
+            // An agent tag stops a DM send whose profile check fails.
+            edit: {
+              mention: {
+                ...recipient,
+                ...(agent ? { agent: true as const } : {}),
+                ...(quiet ? { quiet: true as const } : {}),
+              },
+            },
           };
         },
       ),
@@ -288,9 +361,12 @@ export function MentionCompletion({
         preview: (
           <TeamMentionAvatars session={session} recipients={team.recipients} />
         ),
+        // One chip for the team; a name no chip can hold stays one per agent.
         edit: team.disabled
           ? { text: `@${team.name}` }
-          : { mentions: team.recipients },
+          : chipLabel(team.name)
+            ? { mentions: team.recipients, team: team.name }
+            : { mentions: team.recipients },
       })),
     ];
     const key = JSON.stringify([
@@ -304,18 +380,17 @@ export function MentionCompletion({
         ? shown.current.ids
         : [];
     const known = new Set(ids);
-    // Reserve space for teams already ready at first publication. Once shown,
-    // the budget is append-only, regardless of which source arrives next.
-    const additions = ids.length
-      ? available.filter((item) => !known.has(item.id))
-      : [
-          ...available.slice(
-            0,
-            Math.min(matching.length, MENTION_ROWS - matchingTeams.length),
-          ),
-          ...available.slice(matching.length),
-        ];
-    const next = [...ids, ...additions.map((item) => item.id)].slice(
+    // Teams ready at first publication take their ranked place among the
+    // choices within the cap, so on a bare `@` they and your own agents lead.
+    // Once shown, the budget is append-only, regardless of which source
+    // arrives next; new rows keep that order among themselves.
+    const ranked = withTeams(
+      matching,
+      matchingTeams,
+      (team) => team.name,
+      query.query,
+    ).map((row) => ("team" in row ? row.team.id : row.choice.recipient.pubkey));
+    const next = [...ids, ...ranked.filter((id) => !known.has(id))].slice(
       0,
       MENTION_ROWS,
     );
@@ -333,7 +408,7 @@ export function MentionCompletion({
     const undecided =
       admitted &&
       model.spaceId === undefined &&
-      !teams.blocksSpace &&
+      (quiet || !teams.blocksSpace) &&
       (model.pending || model.directory.loading) &&
       pendingMentionQuery(query.query) &&
       !continuedMention(
@@ -347,11 +422,17 @@ export function MentionCompletion({
         query.query,
       );
     const withdraw = publish({
-      spaceId: teams.blocksSpace ? undefined : model.spaceId,
+      spaceId: quiet
+        ? matching.find(({ recipient }) => recipient.pubkey === model.spaceId)
+            ?.recipient.pubkey
+        : teams.blocksSpace
+          ? undefined
+          : model.spaceId,
       ...(undecided
         ? {
             spacePending: {
               name: query.query,
+              ...(quiet ? { quiet: true as const } : {}),
               resolve: (signal: AbortSignal) =>
                 resolveSpaceMention(
                   session,
@@ -362,6 +443,8 @@ export function MentionCompletion({
                     selected,
                     elsewhere: community?.joinable(),
                     teamNames: teams.readNames,
+                    fixed,
+                    ...(quiet ? { quiet } : {}),
                   },
                   query.query,
                   signal,
@@ -409,8 +492,12 @@ export function MentionCompletion({
             retry: () => {
               teams.retry();
               model.directory.retry();
+              // Reread the agent library only when it failed: while a reload
+              // runs, shown rows that depend on it are disabled.
               void session.agentChoices.refresh(
-                !!inviteAgents || teams.includeLegacy,
+                (model.includeLegacy &&
+                  (agents.status === "error" || !!agents.error)) ||
+                  teams.includeLegacy,
               );
               void session.archives?.refresh();
               retry((value) => value + 1);
@@ -442,8 +529,12 @@ export function MentionCompletion({
     roster,
     inviteAgents,
     parentAdmission,
+    addsAgents,
     selected,
     community,
+    fixed,
+    quiet,
+    toolbar,
   ]);
   return null;
 }

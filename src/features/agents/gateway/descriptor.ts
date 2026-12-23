@@ -2,9 +2,11 @@ import { relayOrigin } from "../../communities/destination.ts";
 import {
   foldHeader,
   GATEWAY_ROLES,
-  type GatewayRole,
+  type GatewayProfile,
   isBuzzUuid,
+  OPTIONAL_GATEWAY_ROLES,
 } from "./contract.ts";
+import { freezeArray } from "../../../shared/freeze-array.ts";
 
 /** The deployment descriptor `BUZZ_AGENT_GATEWAY`: non-secret routing data
  * for one agent gateway. It names the gateway origin, the exact communities
@@ -21,7 +23,7 @@ export type GatewayDescriptor = Readonly<{
   communities: readonly Readonly<{ id: string; origin: string }>[];
   access_path: string;
   launcher_client: string;
-  headers: Readonly<Record<GatewayRole, string>>;
+  headers: GatewayProfile["headers"];
   reserved_prefixes: readonly string[];
   upstreams: Readonly<Partial<Record<UpstreamKey, Readonly<{ base: string }>>>>;
 }>;
@@ -206,15 +208,20 @@ export function parseGatewayDescriptor(raw: string): GatewayDescriptor | null {
     fail("launcher_client");
 
   const headers = value.headers;
+  if (!plain(headers)) return fail("header_name");
+  // Every required role, and any optional role the descriptor names.
+  const roles = [
+    ...GATEWAY_ROLES,
+    ...OPTIONAL_GATEWAY_ROLES.filter((role) => role in headers),
+  ];
   if (
-    !plain(headers) ||
-    keys(headers) !== [...GATEWAY_ROLES].sort().join() ||
-    !GATEWAY_ROLES.every(
+    keys(headers) !== [...roles].sort().join() ||
+    !roles.every(
       (role) => typeof headers[role] === "string" && HEADER.test(headers[role]),
     )
   )
     return fail("header_name");
-  const names = GATEWAY_ROLES.map((role) => headers[role] as string);
+  const names = roles.map((role) => headers[role] as string);
   if (names.some(protectedName)) fail("header_protected");
   if (!unique(names)) fail("header_duplicate");
 
@@ -250,13 +257,13 @@ export function parseGatewayDescriptor(raw: string): GatewayDescriptor | null {
   return Object.freeze({
     version: 2,
     gateway,
-    communities: Object.freeze(communities),
+    communities: freezeArray(communities),
     access_path: value.access_path as string,
     launcher_client: launcherClient as string,
     headers: Object.freeze(
-      Object.fromEntries(GATEWAY_ROLES.map((role, i) => [role, names[i]])),
+      Object.fromEntries(roles.map((role, i) => [role, names[i]])),
     ) as GatewayDescriptor["headers"],
-    reserved_prefixes: Object.freeze([...(prefixes as string[])]),
+    reserved_prefixes: freezeArray([...(prefixes as string[])]),
     upstreams: Object.freeze(
       Object.fromEntries(
         UPSTREAM_KEYS.flatMap((key) =>

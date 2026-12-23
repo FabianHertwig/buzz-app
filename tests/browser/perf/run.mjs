@@ -12,6 +12,9 @@ const cases = [
   "channel-open-cold-markdown",
   "scroll-short",
   "scroll-long",
+  "scroll-emoji-first",
+  "scroll-emoji-back",
+  "scroll-emoji-again",
   "scroll-paging-fast",
   "scroll-paging-delayed",
   "scroll-paging-delayed-short",
@@ -21,22 +24,32 @@ const cases = [
   "thread-open-rich",
   "thread-close-rich",
   "thread-reopen-rich",
+  "thread-hinted-warm",
+  "thread-hinted-cold",
   "thread-scroll-open",
   "thread-scroll-fling",
   "thread-scroll-reverse",
   "background-traffic",
   "background-traffic-large-sidebar",
+  "agent-traffic-50",
+  "agent-traffic-300",
   "thread-unread-open-60",
   "thread-unread-open-200",
+  "pull-changes-open",
+  "pull-changes-reopen",
 ];
 // A case name selects only that case; a group selects every case it prefixes.
 const groups = [
   "all",
   "channel-open",
+  "scroll-emoji",
   "scroll-paging",
   "thread",
   "thread-scroll",
+  "thread-hinted",
   "background-traffic",
+  "agent-traffic",
+  "pull-changes",
 ];
 const scenarios = [...groups, ...cases];
 try {
@@ -55,7 +68,7 @@ try {
     console.log(`Usage: bin/pnpm perf [--scenario ${scenarios.join("|")}] [--repeat 5] [--cpu 4] [--browser chromium|webkit] [--out results.json]
 Runs a production build serially, with fresh state per sample.
 CPU is Chromium's slowdown factor (>=1); repeat is a positive integer.
-WebKit samples record frames only; only thread-scroll cases support it.
+WebKit samples record frames only; only thread-scroll and scroll-emoji cases support it.
 Results and evidence default to a unique test-results/perf/ directory.
 See docs/performance.md for measurement definitions and limitations.`);
   } else {
@@ -76,9 +89,15 @@ See docs/performance.md for measurement definitions and limitations.`);
       throw new Error("--browser must be chromium or webkit");
     if (
       values.browser === "webkit" &&
-      selected.some((name) => !name.startsWith("thread-scroll-"))
+      selected.some(
+        (name) =>
+          !name.startsWith("thread-scroll-") &&
+          !name.startsWith("scroll-emoji-"),
+      )
     )
-      throw new Error("WebKit runs only the thread-scroll cases");
+      throw new Error(
+        "WebKit runs only the thread-scroll and scroll-emoji cases",
+      );
     if (values.browser === "webkit" && cpu !== 4 && cpu !== 1)
       throw new Error("--cpu applies to Chromium only");
     if (!Number.isFinite(cpu) || cpu < 1)

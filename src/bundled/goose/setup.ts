@@ -14,20 +14,14 @@ import type {
   Models,
 } from "../../features/agents/service";
 import {
-  type Inherited,
-  parseInherited,
-} from "../../features/agents/gateway/forwarding";
-import {
   GooseProcess,
   REQUEST_TIMEOUT_MS,
   type Choice,
   type GooseHost,
-  type Spawn,
 } from "./goose";
-import {
-  type ConfigValue,
-  valuesOf,
-} from "../../features/agent-harness/acp/session";
+import { nativeSnapshot } from "./mcp-print";
+import { values } from "../../features/agent-harness/acp/options";
+import type { ConfigValue } from "../../features/agent-harness/acp/session";
 
 export type ConfigKey = Readonly<{
   name: string;
@@ -571,7 +565,7 @@ export class GooseSetup {
               );
               found.set(model, {
                 current: option?.currentValue ?? "",
-                levels: valuesOf(option?.options),
+                levels: values(option?.options).map(({ value }) => value),
               });
             } catch (error) {
               // One model goose cannot move to does not cost the others.
@@ -698,33 +692,17 @@ export class GooseSetup {
     }));
   }
 
+  /** The extensions goose's own config loads, which its agents run too,
+   * and their print. */
+  inheritedMcp() {
+    return this.with((goose) => nativeSnapshot(goose));
+  }
   private with<T>(
     run: (goose: GooseProcess, cwd: string) => Promise<T>,
     env: Readonly<Record<string, string>> = {},
   ): Promise<T> {
     return briefly(this.host, run, env, undefined, this.deviceEnv);
   }
-}
-
-/** NO_PROXY and no_proxy as goose's processes inherit them from the app,
- * empty where unset, and whether they inherit a proxy, from the manifest's
- * `no-proxy` step. One that can't be read fails rather than passing. */
-export async function readNoProxy(spawn: Spawn): Promise<Inherited> {
-  let stdout = "";
-  let stderr = "";
-  const process = await spawn("no-proxy", {
-    onStdout: (data) => {
-      stdout += data;
-    },
-    onStderr: (data) => {
-      stderr += data;
-    },
-  });
-  const timer = setTimeout(() => void process.kill(), REQUEST_TIMEOUT_MS);
-  const code = await process.exited.finally(() => clearTimeout(timer));
-  if (code !== 0)
-    throw new Error(stderr.trim() || "The proxy exceptions are unreadable");
-  return parseInherited(stdout);
 }
 
 /** Runs `run` against a `goose-acp` started for it in the home folder, and

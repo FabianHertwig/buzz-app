@@ -1,3 +1,4 @@
+import type { Ref } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import { Field } from "../../shared/design-system/ui/Field";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
@@ -31,6 +32,7 @@ export function ChannelDurationField({
   disabled = false,
   error,
   label: fieldLabel,
+  focusRef,
   onChange,
 }: {
   temporary: boolean;
@@ -38,6 +40,7 @@ export function ChannelDurationField({
   disabled?: boolean;
   error?: string | undefined;
   label?: string;
+  focusRef?: Ref<HTMLElement> | undefined;
   onChange(ttlSeconds: number | undefined): void;
 }) {
   const reduceMotion = useReducedMotion();
@@ -67,6 +70,7 @@ export function ChannelDurationField({
         }}
       >
         <Radio
+          ref={temporary ? undefined : focusRef}
           value="ongoing"
           variant="card"
           label="Ongoing"
@@ -74,6 +78,7 @@ export function ChannelDurationField({
         />
         <div className={styles.temporary}>
           <Radio
+            ref={temporary ? focusRef : undefined}
             value="temporary"
             variant="card"
             label={<span className={styles.temporaryLabel}>Temporary</span>}

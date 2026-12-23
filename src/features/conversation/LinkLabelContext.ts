@@ -1,5 +1,6 @@
 import { createContext, type ReactNode } from "react";
 import type { RelaySession } from "../relay/session";
+import type { LinkWritten } from "./contracts";
 
 /** Optional host-resolved display label; presentation never resolves a destination. */
 export const LinkLabelContext = createContext<string | undefined>(undefined);
@@ -20,6 +21,30 @@ export const LinkInteractiveContext = createContext(true);
 export const LinkSessionContext = createContext<RelaySession | undefined>(
   undefined,
 );
+
+/** The receiving community's normalized origin, available in both live messages
+ * and non-interactive previews so same-origin HTTPS `/open/` links render as
+ * Buzz links without triggering network reads in drafts. */
+export const LinkCommunityOriginContext = createContext<string | undefined>(
+  undefined,
+);
+
+/** The message that holds the link; absent outside a message, such as a draft. */
+export const LinkMessageIdContext = createContext<string | undefined>(
+  undefined,
+);
+
+/** The link to rewrite: by its written address, form and place among links
+ * written that way, or by where it begins in the text a card was found in. */
+export type LinkDismissal =
+  | Readonly<{ url: string; written: LinkWritten; occurrence: number }>
+  | Readonly<{ url: string; at: number }>;
+
+/** Rewrites one link of the surrounding message to angle brackets, or is absent
+ * when the viewer may not edit that message. */
+export const LinkDismissContext = createContext<
+  ((link: LinkDismissal) => Promise<void>) | undefined
+>(undefined);
 
 /** Sets the host anchor's description, such as a pull request's state, so a
  * renderer's status reaches assistive technology without joining the link's

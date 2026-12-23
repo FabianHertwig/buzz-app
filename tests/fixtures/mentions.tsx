@@ -2,8 +2,21 @@ import { hostComposerProvenance } from "../../src/features/messages/mention-draf
 import { MessageComposer } from "../../src/features/messages/MessageComposer";
 import "../../src/shared/styles/globals.css";
 import { useKeyboardFocusVisibility } from "../../src/shared/design-system/useKeyboardFocusVisibility";
+import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { AgentSettings } from "../../src/app/AgentSettings";
-import { StrictMode, useEffect, useState, useLayoutEffect } from "react";
+import {
+  StrictMode,
+  useEffect,
+  useState,
+  useLayoutEffect,
+  type ReactNode,
+} from "react";
+import {
+  ClaimMainDraft,
+  HeldReplies,
+  MainComposer,
+  ReplyHold,
+} from "../../src/features/messages/reply-hold";
 import { createRoot } from "react-dom/client";
 import { finalizeEvent } from "nostr-tools";
 import { Context } from "@deepseek-ai/cordis";
@@ -33,14 +46,73 @@ import {
   bounds,
 } from "../../src/features/relay/testing";
 import { matchesEvent } from "../../src/features/relay/projection";
-import type { RelayEvent } from "../../src/features/relay/events";
+import { eventDto, type RelayEvent } from "../../src/features/relay/events";
+import { setNamePreference } from "../../src/features/profiles/name-preference";
 
 const showSettings = new URLSearchParams(location.search).has("settings");
-const viewer = keypair(),
-  relay = keypair(),
-  first = keypair(),
-  second = keypair(),
-  outsider = keypair();
+// With keep-identities: a reload brings back the same people, as it does for a
+// real account, so a saved draft still names current members.
+const keepIdentities = new URLSearchParams(location.search).has(
+  "keep-identities",
+);
+function person(name: string): ReturnType<typeof keypair> {
+  if (!keepIdentities) return keypair();
+  const key = `mentions-fixture:${name}`;
+  const saved = sessionStorage.getItem(key);
+  if (saved) {
+    const { secret, pubkey } = JSON.parse(saved);
+    return { secret: Uint8Array.from(secret), pubkey };
+  }
+  const created = keypair();
+  sessionStorage.setItem(
+    key,
+    JSON.stringify({ ...created, secret: [...created.secret] }),
+  );
+  return created;
+}
+// People search finds a person, shown by full name and verified as `kel`,
+// beside agents whose names start with it. The relay's search finds them by
+// that username and answers with its verified head; with `=fallback`, a
+// kind:0 name prefix query finds them by their profile name `Kelsey`, and a
+// separate read verifies them.
+const verifiedSearch = new URLSearchParams(location.search).get(
+  "verified-search",
+);
+const kindZeroSearch = verifiedSearch === "fallback";
+if (verifiedSearch !== null) setNamePreference("full-name");
+const verifiedPerson = keypair();
+const verifiedName = kindZeroSearch ? "Kelsey Ng" : "Kim Ellis";
+const kelAgents = ["Kelp", "Kelvin", "Kelso", "Kelby", "Kelpie"].map(
+  (name) => ({ name, key: keypair() }),
+);
+const verifiedHead = () =>
+  eventDto(
+    signed(relay, {
+      kind: 30382,
+      content: "",
+      tags: [
+        ["d", verifiedPerson.pubkey],
+        ["p", verifiedPerson.pubkey],
+        ["active", "true"],
+        ["display_name", verifiedName],
+        ["username", "kel"],
+        ["issuer_label", "Example"],
+        ["verified_at", "1000000"],
+        ["full_name", verifiedName],
+      ],
+    }),
+  );
+const kelProfiles = () => [
+  profile(verifiedPerson, { name: kindZeroSearch ? "Kelsey" : "Kim Ellis" }),
+  ...kelAgents.map(({ name, key }) => profile(key, { name, is_agent: true })),
+];
+const viewer = person("viewer"),
+  relay = person("relay"),
+  first = person("first"),
+  second = person("second"),
+  outsider = keypair(),
+  outsiderTwo = keypair(),
+  ownAgent = keypair();
 let members = [viewer.pubkey, first.pubkey, second.pubkey];
 let time = 1700000000;
 const publications: RelayEvent[] = [];
@@ -79,6 +151,12 @@ const admission = new URLSearchParams(location.search).has(
 );
 // With nonmember-admission: make "General" a DM, which can never add members.
 const dm = new URLSearchParams(location.search).has("dm");
+// With dm: the relay adds agents to the DM in place, and "Scout" is an agent
+// who isn't in it.
+const dmAgents = dm && new URLSearchParams(location.search).has("dm-agents");
+// With nonmember-admission: "General" is private, the viewer can add members,
+// and the relay applies each addition. The viewer owns the agent "Scout".
+const adding = admission && new URLSearchParams(location.search).has("add");
 const naming = new URLSearchParams(location.search).has("identity-names");
 let colliding = false;
 const secondProfile = () =>
@@ -93,6 +171,18 @@ const secondProfile = () =>
   );
 const delayed = new URLSearchParams(location.search).has("delayed-profiles");
 const testControls = new URLSearchParams(location.search).has("test-controls");
+const recipientSets = new URLSearchParams(location.search).has(
+  "recipient-sets",
+);
+const heldRecipients = new URLSearchParams(location.search).has(
+  "held-recipients",
+);
+let contactRecipients: readonly string[] | undefined;
+const recipientListeners = new Set<() => void>();
+function setContactRecipients(value: readonly string[] | undefined) {
+  contactRecipients = value;
+  for (const listener of recipientListeners) listener();
+}
 const supplement = new URLSearchParams(location.search).get("supplement");
 const channels = new URLSearchParams(location.search).has("channels");
 const stream = new URLSearchParams(location.search).has("stream");
@@ -110,20 +200,10 @@ const extraChannels = Array.from({ length: channelCount }, (_, index) => [
     ["t", "stream"],
   ]),
 ]).flat();
-// An open channel the viewer has not joined, for `#` public channel search.
-const openChannels = new URLSearchParams(location.search).has("open-channels")
-  ? [
-      roster(relay, "open", [first.pubkey], time),
-      metadata(relay, "open", "Gemstones", time, [["t", "stream"], ["public"]]),
-    ]
-  : [];
 const searches: string[] = [];
 const heldSearches: string[] = [];
 let searchGate: Promise<void> | undefined;
 let releaseSearch = () => {};
-// Exact channel resolves (39000 by `#d`), held to observe a pending lookup.
-let channelGate: Promise<void> | undefined;
-let releaseChannels = () => {};
 // Optional visual preview: real GIF search, with messages still local to this fixture.
 const gifRelay = new URLSearchParams(location.search).get("gif-community");
 const gifCommunity = gifRelay ? relayOrigin(gifRelay) : undefined;
@@ -138,6 +218,31 @@ const owner = createRelaySession(
   {
     viewer: viewer.pubkey,
     relayAuthor: relay.pubkey,
+    ...(dmAgents
+      ? {
+          directMessageAgents: true as const,
+          async openDirectMessage(pubkeys: readonly string[]) {
+            publications.push(
+              finalizeEvent(
+                {
+                  kind: 41011,
+                  content: "",
+                  created_at: time,
+                  tags: [
+                    ["h", "c"],
+                    ["history", "agents"],
+                    ...pubkeys.map((key) => ["p", key]),
+                  ],
+                },
+                viewer.secret,
+              ),
+            );
+            members = [...members, ...pubkeys];
+            time++;
+            return "c";
+          },
+        }
+      : {}),
     media: (url) =>
       url.startsWith("https://avatars.test/") ? new URL(url).pathname : url,
     ...(new URLSearchParams(location.search).has("attachments")
@@ -162,9 +267,35 @@ const owner = createRelaySession(
             ]
           : libraryIncludesFirst
             ? [{ pubkey: first.pubkey, name: "Honey" }]
-            : [],
+            : adding
+              ? [{ pubkey: ownAgent.pubkey, name: "Scout" }]
+              : [],
       };
     },
+    ...(verifiedSearch !== null
+      ? {
+          verifiedProfiles: {
+            pubkey: relay.pubkey,
+            multipleIssuers: false,
+            ...(kindZeroSearch ? {} : { searchable: true as const }),
+          },
+        }
+      : {}),
+    ...(verifiedSearch === ""
+      ? {
+          async searchProfiles(query: string) {
+            const text = query.toLowerCase();
+            return [
+              ...("kel".startsWith(text) ? [verifiedHead()] : []),
+              ...kelProfiles().filter(
+                (event) =>
+                  "kel".startsWith(text) ||
+                  JSON.parse(event.content).name.toLowerCase().startsWith(text),
+              ),
+            ];
+          },
+        }
+      : {}),
     subscribe(callbacks) {
       incoming = callbacks.receive;
       callbacks.state({ status: "connected", routes: [] });
@@ -189,13 +320,6 @@ const owner = createRelaySession(
       try {
         if (filters.some((filter) => filter.kinds?.includes(0)))
           await profileGate;
-        if (
-          channelGate &&
-          filters.some(
-            (filter) => filter.kinds?.includes(39000) && filter["#d"],
-          )
-        )
-          await channelGate;
         const search = filters.find((filter) => filter.search)?.search;
         if (search !== undefined) {
           searches.push(search);
@@ -219,6 +343,7 @@ const owner = createRelaySession(
                   ["d", "c"],
                   ["name", "General"],
                   ["t", dm ? "dm" : "stream"],
+                  ...(adding ? [["private"]] : []),
                 ],
               })
             : metadata(
@@ -239,12 +364,22 @@ const owner = createRelaySession(
           profile(viewer, { name: "Viewer" }),
           profile(first, {
             name: delayed ? "Mary Jane" : "Honey",
+            ...(recipientSets ? { is_agent: true } : {}),
             picture: "https://avatars.test/bestie.png",
           }),
           secondProfile(),
           ...(admission ? [profile(outsider, { name: "Outside Person" })] : []),
+          ...(kindZeroSearch ? [...kelProfiles(), verifiedHead()] : []),
+          ...(dmAgents
+            ? [profile(ownAgent, { name: "Scout", is_agent: true })]
+            : []),
+          ...(adding
+            ? [
+                profile(outsiderTwo, { name: "Outside Two" }),
+                profile(ownAgent, { name: "Scout", is_agent: true }),
+              ]
+            : []),
           ...extraChannels,
-          ...openChannels,
           ...publications,
           ...history,
         ];
@@ -278,7 +413,7 @@ const owner = createRelaySession(
       }
     },
     writer: {
-      kinds: [9],
+      kinds: adding ? [9, 9000] : [9],
       async sign(event) {
         return finalizeEvent(
           { ...event, tags: event.tags.map((tag) => [...tag]) },
@@ -287,6 +422,16 @@ const owner = createRelaySession(
       },
       async publish(event) {
         publications.push(event);
+        if (recipientSets && event.kind === 9) {
+          history.push(event);
+          incoming([event]);
+        }
+        // The relay applies an addition to the roster it serves next.
+        const added = event.tags.find(([name]) => name === "p")?.[1];
+        if (event.kind === 9000 && added && !members.includes(added)) {
+          members = [...members, added];
+          time++;
+        }
       },
     },
   },
@@ -346,6 +491,47 @@ const plugins = createPluginManager(context, {
       ({ manifest }) =>
         channels && ["buzz.channels", "buzz.links"].includes(manifest.id),
     ),
+    ...(recipientSets
+      ? [
+          {
+            manifest: {
+              id: "test.contacts",
+              name: "Contacts example",
+              apiVersion: 1,
+            },
+            module: {
+              inject: ["conversation"],
+              apply(ctx) {
+                ctx.conversation.registerComposerDefault({
+                  id: "recipients",
+                  recipient: () => contactRecipients,
+                  subscribe(listener) {
+                    recipientListeners.add(listener);
+                    return () => recipientListeners.delete(listener);
+                  },
+                });
+              },
+            },
+          },
+          {
+            manifest: {
+              id: "test.handoff",
+              name: "Handoff example",
+              apiVersion: 1,
+            },
+            module: {
+              inject: ["conversation"],
+              apply(ctx) {
+                ctx.conversation.registerComposerDefault({
+                  id: "recipients",
+                  recipient: () => ({ source: "latest-message" }),
+                  subscribe: () => () => {},
+                });
+              },
+            },
+          },
+        ]
+      : []),
     ...(supplement !== null
       ? [
           {
@@ -477,6 +663,8 @@ Object.assign(window, {
     },
     qualifier: (key: string) => names?.lookup(key)?.qualifier,
     outsider: outsider.pubkey,
+    outsiderTwo: outsiderTwo.pubkey,
+    ownAgent: ownAgent.pubkey,
     first: first.pubkey,
     second: second.pubkey,
     invocation,
@@ -521,15 +709,6 @@ Object.assign(window, {
       searchGate = undefined;
       releaseSearch();
     },
-    holdChannelReads() {
-      channelGate = new Promise((resolve) => {
-        releaseChannels = resolve;
-      });
-    },
-    releaseChannelReads() {
-      channelGate = undefined;
-      releaseChannels();
-    },
     setLibraryAgent(included: boolean) {
       libraryIncludesFirst = included;
       return owner.session.agentLibrary.refresh();
@@ -540,12 +719,39 @@ Object.assign(window, {
     },
   },
 });
+function HeldComposer({
+  held,
+  children,
+}: {
+  held: boolean;
+  children: ReactNode;
+}) {
+  if (!heldRecipients) return children;
+  return (
+    <ReplyHold
+      id="recipient-example"
+      held={held}
+      target={invocation?.anchorId ?? "c"}
+      session={owner.session}
+      channelId="c"
+      composerDefault={[second.pubkey]}
+    >
+      <HeldReplies>
+        <ClaimMainDraft>
+          <MainComposer>{children}</MainComposer>
+        </ClaimMainDraft>
+      </HeldReplies>
+    </ReplyHold>
+  );
+}
 function Fixture() {
   useKeyboardFocusVisibility();
   const [thread, setThread] = useState(false);
   const [replyParent, setReplyParent] = useState(invocation?.anchorId);
   const [disabled, setDisabled] = useState(false);
   const [focusRequest, setFocusRequest] = useState(0);
+  const [composerVisit, setComposerVisit] = useState(0);
+  const [held, setHeld] = useState(false);
   return (
     <main
       style={
@@ -560,12 +766,36 @@ function Fixture() {
             }
       }
     >
+      {recipientSets && (
+        <nav aria-label="Recipient examples">
+          <button
+            type="button"
+            onClick={() => setContactRecipients([first.pubkey])}
+          >
+            Use contact
+          </button>
+          <button type="button" onClick={() => setContactRecipients(undefined)}>
+            Use latest message
+          </button>
+          <button type="button" onClick={() => setContactRecipients([])}>
+            No recipients
+          </button>
+          <button type="button" onClick={() => setComposerVisit((n) => n + 1)}>
+            Reopen composer
+          </button>
+        </nav>
+      )}
       {invocation && (
         <button
           type="button"
           onClick={() => setReplyParent(publications[0]?.id)}
         >
           Reply to first invocation message
+        </button>
+      )}
+      {heldRecipients && (
+        <button type="button" onClick={() => setHeld(!held)}>
+          {held ? "Confirm reply" : "Hold reply"}
         </button>
       )}
       {testControls && (
@@ -589,11 +819,20 @@ function Fixture() {
           <button
             type="button"
             onClick={() => {
-              // The viewer's latest message tagged an agent, as when the
+              // The viewer's latest message tagged agents, as when the
               // channel's history lands after its composer mounted.
-              const sent = message(viewer, "c", "@Honey hi", ++time, [
-                ["p", second.pubkey],
-              ]);
+              const sent = message(
+                viewer,
+                "c",
+                recipientSets ? "Hello" : "@Honey hi",
+                ++time,
+                recipientSets
+                  ? [
+                      ["p", first.pubkey],
+                      ["p", second.pubkey],
+                    ]
+                  : [["p", second.pubkey]],
+              );
               history.push(sent);
               owner.session.channels.ensure("c");
               incoming([sent]);
@@ -607,29 +846,32 @@ function Fixture() {
         </>
       )}
       <div style={{ width: "100%", maxWidth: 720 }}>
-        <MessageComposer
-          evidenceOwner={hostComposerProvenance}
-          extensions={conversation}
-          disabled={disabled}
-          session={namedSession}
-          scope={
-            gifCommunity
-              ? `${gifCommunity}:${viewer.pubkey}`
-              : "mentions-fixture"
-          }
-          channelId="c"
-          channelName="General"
-          {...(focusRequest ? { focusRequest } : {})}
-          {...(invocation
-            ? {
-                threadRootId: invocation.anchorId,
-                sourceRootId: invocation.rootId,
-                replyParentId: replyParent,
-              }
-            : thread
-              ? { threadRootId: "a".repeat(64) }
-              : {})}
-        />
+        <HeldComposer held={held}>
+          <MessageComposer
+            key={composerVisit}
+            evidenceOwner={hostComposerProvenance}
+            extensions={conversation}
+            disabled={disabled}
+            session={namedSession}
+            scope={
+              gifCommunity
+                ? `${gifCommunity}:${viewer.pubkey}`
+                : "mentions-fixture"
+            }
+            channelId="c"
+            channelName="General"
+            {...(focusRequest ? { focusRequest } : {})}
+            {...(invocation
+              ? {
+                  threadRootId: invocation.anchorId,
+                  sourceRootId: invocation.rootId,
+                  replyParentId: replyParent,
+                }
+              : thread
+                ? { threadRootId: "a".repeat(64) }
+                : {})}
+          />
+        </HeldComposer>
       </div>
       {showSettings && <AgentSettings />}
     </main>
@@ -639,6 +881,12 @@ const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
 createRoot(root).render(
   <StrictMode>
-    <Fixture />
+    {adding ? (
+      <ToastProvider>
+        <Fixture />
+      </ToastProvider>
+    ) : (
+      <Fixture />
+    )}
   </StrictMode>,
 );

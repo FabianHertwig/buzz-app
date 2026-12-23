@@ -2,16 +2,29 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useConversationPresentation } from "./ConversationPresentation";
 import {
   useContext,
+  useEffect,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
+  type AnchorHTMLAttributes,
+  type HTMLAttributes,
   type ReactNode,
   type MouseEvent,
+  type Ref,
+  type SyntheticEvent,
 } from "react";
-import { resolveMatch, type Contribution } from "../../plugins/contributions";
-import type { ContributionReader, LinkRenderer } from "./contracts";
+import { flushSync } from "react-dom";
+import type { Contribution } from "../../plugins/contributions";
+import { resolveLink } from "./link-claims";
+import type {
+  ContributionReader,
+  LinkRenderer,
+  LinkWritten,
+} from "./contracts";
 import { ContributionBoundary, contributionKey } from "./ContributionBoundary";
+import { LinkPanelMenuItem } from "./LinkPanelMenuItem";
+import type { Panels, RegisteredPanel } from "../panels/service";
 import {
   ContextMenuRoot,
   ContextMenuTrigger,
@@ -32,17 +45,26 @@ import {
   fullSession,
   type ComposerSession,
 } from "../messages/composer-session";
-import { parseBuzzLink, isBuzzLink } from "../navigation/buzz-links";
+import {
+  canonicalBuzzLink,
+  parseBuzzLink,
+  isBuzzLink,
+} from "../navigation/buzz-links";
+import { isPrimaryModifiedClick } from "../navigation/use-open-modified-external-links";
+import { splitPartition } from "../relay/partition";
 import { safeLinkUrl } from "../relay/message-content";
 import { canonicalDetailsName } from "../relay/channel-details-protocol";
 import {
   LinkChannelKindContext,
   LinkDescriptionContext,
   LinkAccessibleNameContext,
+  LinkDismissContext,
   LinkInteractiveContext,
   LinkLabelContext,
   LinkContentContext,
   LinkSessionContext,
+  LinkCommunityOriginContext,
+  LinkMessageIdContext,
   LinkPreviewContext,
   LinkThreadTabContext,
   type LinkPreview,
@@ -59,50 +81,92 @@ import { linkedSoloChatName } from "../solo/labels";
 import styles from "./LinkPreview.module.css";
 import { writeClipboardText } from "../../shared/clipboard";
 
+export { resolveLink };
+
 const empty: readonly Contribution<LinkRenderer>[] = [];
 const snapshot = () => empty;
 const subscribe = () => () => {};
 
-/** Lowest `order` among active matches wins, like panels; a broken matcher
- * leaves other candidates eligible and never prevents opening a link. */
-export const resolveLink = (
-  url: string,
-  renderers: readonly Contribution<LinkRenderer>[],
-) => resolveMatch(renderers, url);
-
 const previewGap = 8;
+const noCallout = { WebkitTouchCallout: "none" } as const;
 
-/** Lift a preview above the hovered message's actions, not over them. */
-function clearMessageActions(link: HTMLElement | null) {
+type MenuGesture = Pick<
+  HTMLAttributes<HTMLElement>,
+  | "onContextMenu"
+  | "onTouchStart"
+  | "onTouchMove"
+  | "onTouchEnd"
+  | "onTouchCancel"
+>;
+
+/** The link itself. It holds the name and status its renderer reports, so a
+ * report re-renders this anchor alone: not the link's card, menu or renderer. */
+function LinkAnchor({
+  href,
+  label,
+  description,
+  children,
+  ...props
+}: AnchorHTMLAttributes<HTMLAnchorElement> & {
+  ref?: Ref<HTMLAnchorElement> | undefined;
+  href: string;
+  label: string | undefined;
+  description: string | undefined;
+}) {
+  const [reportedName, setReportedName] = useState<string>();
+  const [reportedDescription, setReportedDescription] = useState<string>();
+  return (
+    <a
+      href={href}
+      {...props}
+      aria-label={reportedName ?? label}
+      aria-description={reportedDescription ?? description}
+    >
+      <LinkDescriptionContext value={setReportedDescription}>
+        <LinkAccessibleNameContext value={setReportedName}>
+          {children}
+        </LinkAccessibleNameContext>
+      </LinkDescriptionContext>
+    </a>
+  );
+}
+
+/** Lift a preview above the hovered message's actions when its default place
+ * would cover them. A link further down a long message keeps its card beside
+ * it: the actions sit above the message, clear of a card that height. */
+function clearMessageActions(link: HTMLElement | null, cardHeight: number) {
   const actions = link
     ?.closest("[data-actions-revealed]")
     ?.querySelector("[data-message-actions]");
   if (!link || !actions) return previewGap;
-  return Math.max(
-    previewGap,
-    link.getBoundingClientRect().top -
-      actions.getBoundingClientRect().top +
-      previewGap,
-  );
+  const linkTop = link.getBoundingClientRect().top;
+  const bar = actions.getBoundingClientRect();
+  if (bar.bottom <= linkTop - previewGap - cardHeight) return previewGap;
+  return Math.max(previewGap, linkTop - bar.top + previewGap);
 }
 
 export function MessageLink({
   url,
   children,
   registry,
+  panels,
   onOpenLink,
   canOpenLink,
   label,
   directoryLabel,
   session,
   scope,
+  communityOrigin: explicitCommunityOrigin,
   interactive = true,
   channelPrivate = false,
   channelSolo = false,
+  written = "bare",
+  source,
 }: {
   url: string;
   children?: ReactNode;
   registry: ContributionReader<LinkRenderer> | undefined;
+  panels?: Pick<Panels, "resolve" | "subscribe"> | undefined;
   onOpenLink(url: string): boolean;
   canOpenLink?: ((url: string) => boolean) | undefined;
   label?: string | undefined;
@@ -111,10 +175,17 @@ export function MessageLink({
   directoryLabel?: string | undefined;
   session?: RelaySession | ComposerSession | undefined;
   scope?: string | undefined;
+  /** Community HTTPS origin when rendered without a session or partition scope
+   * (e.g. the Huddle companion window). */
+  communityOrigin?: string | undefined;
   interactive?: boolean;
   channelPrivate?: boolean;
   /** The joined list holds the destination as a Solo chat, confirmed or not. */
   channelSolo?: boolean;
+  written?: LinkWritten;
+  /** The link's address as written in the message and its position among links
+   * written that way; present only where `dismiss` may rewrite it. */
+  source?: Readonly<{ url: string; occurrence: number }> | undefined;
 }) {
   const active = useConversationPresentation();
   const renderers = useSyncExternalStore(
@@ -122,21 +193,36 @@ export function MessageLink({
     registry?.snapshot ?? snapshot,
     registry?.snapshot ?? snapshot,
   );
-  const renderer = resolveLink(url, renderers);
+  const contextCommunityOrigin = useContext(LinkCommunityOriginContext);
+  const communityOrigin =
+    explicitCommunityOrigin ??
+    splitPartition(scope ?? session?.scope ?? "")?.communityOrigin ??
+    contextCommunityOrigin;
+  const buzz = isBuzzLink(url, communityOrigin);
+  const canonical = buzz ? canonicalBuzzLink(url, communityOrigin) : null;
+  const renderer = resolveLink(canonical ?? url, renderers);
   const [unavailable, setUnavailable] = useState(false);
-  const [previewOpen, setPreviewOpen] = useState(false);
-  const [description, setDescription] = useState<string>();
-  const [accessibleName, setAccessibleName] = useState<string>();
+  // Base UI owns the rest delay and keyboard intent. Pointer entry can
+  // start the read earlier, but cannot open a card by itself.
+  const [intent, setIntent] = useState<
+    "waiting" | "prefetch" | "hover" | "focus"
+  >();
+  const previewRequested = intent === "hover" || intent === "focus";
+  useEffect(() => {
+    if (intent !== "waiting") return;
+    const timer = setTimeout(() => setIntent("prefetch"), 100);
+    return () => clearTimeout(timer);
+  }, [intent]);
   // A renderer's own hover card, such as an agent card's Add to Buzz.
   const [offered, setOffered] = useState<LinkPreview>();
   const offeredAction = useRef<HTMLDivElement>(null);
-  if (!active && previewOpen) setPreviewOpen(false);
   const trigger = useRef<HTMLAnchorElement>(null);
   // Entering the card hides the row's actions; keep its lift while it's open.
   const lift = useRef(previewGap);
-  const panelTarget = !safeLinkUrl(url) && !isBuzzLink(url) && !!canOpenLink;
-  const internal = isBuzzLink(url) || panelTarget;
-  const parsed = internal ? parseBuzzLink(url) : null;
+  const web = safeLinkUrl(url);
+  const panelTarget = !web && !buzz && !!canOpenLink;
+  const internal = buzz || panelTarget;
+  const parsed = internal ? parseBuzzLink(url, communityOrigin) : null;
   const destination = parsed?.format === "legacy" ? parsed : undefined;
   const host = fullSession(session);
   // Any Buzz link names a channel the reader may not have joined. A composer
@@ -199,7 +285,7 @@ export function MessageLink({
   // a Solo chat's title is not a channel name. The length is checked first:
   // it keeps the canonical-name scan, quadratic in whitespace, off an
   // arbitrary label.
-  const written =
+  const typedName =
     !channelSolo &&
     channelName?.startsWith("#") &&
     channelName !== `#${destination?.channelId.slice(0, 8)}` &&
@@ -208,9 +294,9 @@ export function MessageLink({
       ? children.slice(1)
       : "";
   const current =
-    written &&
-    [...written].length <= 120 &&
-    written === canonicalDetailsName(written)
+    typedName &&
+    [...typedName].length <= 120 &&
+    typedName === canonicalDetailsName(typedName)
       ? channelName
       : undefined;
   // Any other authored label is message text, so it stays; the lock marks it.
@@ -235,12 +321,31 @@ export function MessageLink({
       : (byline ?? (chatName || undefined) ?? channelName));
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuAnchor, setMenuAnchor] = useState<HTMLAnchorElement>();
+  // The menu mounts beside the link on its first use, never around it, so the
+  // anchor stays put. Base UI's own trigger, mounted with the menu, handles
+  // each gesture the link hears.
+  const [menuUsed, setMenuUsed] = useState(false);
+  const menuGesture = useRef<MenuGesture>(undefined);
+  const openingPanel = useRef<{ url: string; panel: RegisteredPanel }>(
+    undefined,
+  );
+  const changeMenuOpen = (next: boolean) => {
+    if (next) openingPanel.current = undefined;
+    setMenuOpen(next);
+  };
   const [copying, setCopying] = useState(false);
   const busy = useRef(false);
   const [notice, setNotice] = useState<{ text: string; error: boolean }>();
+  if (intent && (!active || !interactive || menuOpen)) setIntent(undefined);
   if (!active && menuOpen) setMenuOpen(false);
   if (!active && notice) setNotice(undefined);
-  const external = /^https?:\/\//i.test(url);
+  const external = !internal && /^https?:\/\//i.test(url);
+  const dismissLink = useContext(LinkDismissContext);
+  const messageId = useContext(LinkMessageIdContext);
+  const dismiss =
+    interactive && dismissLink && source
+      ? () => dismissLink({ ...source, written })
+      : undefined;
   const openThreadTab = useContext(LinkThreadTabContext);
   const thread =
     openThreadTab && destination?.messageId
@@ -251,6 +356,44 @@ export function MessageLink({
         }
       : undefined;
   const menu = active && interactive && (external || !!thread);
+  // Base UI's trigger renders nothing here: it keeps its handlers for the link.
+  const captureMenuGesture = (props: HTMLAttributes<HTMLElement>) => {
+    menuGesture.current = props;
+    // biome-ignore lint/complexity/noUselessFragments: Base UI renders an element.
+    return <></>;
+  };
+  const forwardMenuGesture =
+    <E extends SyntheticEvent>(name: keyof MenuGesture) =>
+    (event: E) => {
+      const opens = name === "onContextMenu" || name === "onTouchStart";
+      if (opens) setMenuAnchor(undefined);
+      // The first right-click or press mounts the menu before handing it over.
+      if (opens && !menuGesture.current) flushSync(() => setMenuUsed(true));
+      (menuGesture.current?.[name] as ((event: E) => void) | undefined)?.(
+        event,
+      );
+    };
+  const menuGestures: HTMLAttributes<HTMLAnchorElement> = {
+    style: noCallout,
+    // The row keeps its actions while a popup of its link is open.
+    ...(menuOpen && { "data-popup-open": "" }),
+    onContextMenu: forwardMenuGesture("onContextMenu"),
+    onTouchStart: forwardMenuGesture("onTouchStart"),
+    onTouchMove: forwardMenuGesture("onTouchMove"),
+    onTouchEnd: forwardMenuGesture("onTouchEnd"),
+    onTouchCancel: forwardMenuGesture("onTouchCancel"),
+    onKeyDown(event) {
+      if (
+        event.key === "ContextMenu" ||
+        (event.shiftKey && event.key === "F10")
+      ) {
+        event.preventDefault();
+        setMenuUsed(true);
+        setMenuAnchor(trigger.current ?? undefined);
+        changeMenuOpen(true);
+      }
+    },
+  };
   async function copy() {
     if (!active || busy.current) return;
     busy.current = true;
@@ -278,7 +421,9 @@ export function MessageLink({
       trigger.current.focus({ preventScroll: true });
     const opened = (!panelTarget || !!canOpenLink?.(url)) && onOpenLink(url);
     setUnavailable(!opened);
-    if (opened) setPreviewOpen(false);
+    // Focusing the link above can request a preview. A failed activation
+    // already has a notice, so don't announce a pending read over it.
+    if (opened || preview) setIntent(undefined);
   };
   const navigation = {
     target: "_blank",
@@ -294,8 +439,8 @@ export function MessageLink({
         openInternal();
         return;
       }
-      // Tauri's automatic external-link opener skips Command-clicks.
-      if (external && event.metaKey && event.button === 0 && isTauri()) {
+      // Tauri's automatic external-link opener skips primary-modified clicks.
+      if (external && isPrimaryModifiedClick(event) && isTauri()) {
         event.preventDefault();
         setNotice(undefined);
         void invoke("plugin:opener|open_url", { url }).catch(() => {
@@ -328,21 +473,52 @@ export function MessageLink({
         }
       : undefined,
   };
-  const anchor = (entry?: Contribution<LinkRenderer>) => {
+  const anchor = (
+    entry?: Contribution<LinkRenderer>,
+    body?: ReactNode,
+    loading = false,
+  ) => {
+    const openMessage = previewRequested && !!body;
+    // While the popup is closed Base UI has no floating surface to dismiss.
+    // Once it opens, let Base UI handle the gap and focus moving into it.
+    const prefetch: HTMLAttributes<HTMLAnchorElement> | undefined =
+      preview && active && !menuOpen && !openMessage
+        ? {
+            onPointerEnter(event) {
+              if (!intent && event.pointerType !== "touch")
+                setIntent("waiting");
+            },
+            onPointerLeave() {
+              if (intent !== "focus") setIntent(undefined);
+            },
+            onBlur: () => setIntent(undefined),
+          }
+        : undefined;
     const Content = entry?.component;
-    const content = Content ? <Content url={url} /> : (shown ?? display ?? url);
+    const content = Content ? (
+      <Content
+        url={url}
+        written={written}
+        messageId={messageId}
+        interactive={interactive}
+        dismiss={dismiss}
+      />
+    ) : (
+      (shown ?? display ?? url)
+    );
     // Selection copy reads the authored label; empty marks a raw destination.
     const element = interactive ? (
-      <a
+      <LinkAnchor
         ref={trigger}
         href={url}
-        aria-label={accessibleName ?? display}
-        aria-description={
+        label={display}
+        description={
           // A withheld message link has no title; its preview says why.
-          description ??
-          (withheld && !referenced ? previewFailures.withheld : undefined)
+          withheld && !referenced ? previewFailures.withheld : undefined
         }
         aria-disabled={withheld || undefined}
+        data-preview-loading={loading ? "" : undefined}
+        {...prefetch}
         data-link-label={current ?? label ?? ""}
         data-panel-target={panelTarget ? url : undefined}
         title={
@@ -355,32 +531,14 @@ export function MessageLink({
         className={entry?.className}
         data-link-renderer={entry?.key}
         {...navigation}
+        {...(menu && menuGestures)}
       >
         {content}
-      </a>
+      </LinkAnchor>
     ) : (
       <span className={entry?.className} data-link-renderer={entry?.key}>
         {content}
       </span>
-    );
-    const menuTrigger = menu ? (
-      <ContextMenuTrigger
-        render={element}
-        onContextMenu={() => setMenuAnchor(undefined)}
-        onTouchStart={() => setMenuAnchor(undefined)}
-        onKeyDown={(event) => {
-          if (
-            event.key === "ContextMenu" ||
-            (event.shiftKey && event.key === "F10")
-          ) {
-            event.preventDefault();
-            setMenuAnchor(trigger.current ?? undefined);
-            setMenuOpen(true);
-          }
-        }}
-      />
-    ) : (
-      element
     );
     const card =
       !active || !interactive || !host
@@ -388,14 +546,7 @@ export function MessageLink({
         : preview
           ? {
               label: "Message preview",
-              body: previewOpen && (
-                <BuzzLinkPreview
-                  key={messageViewKey(host, scope, url)}
-                  session={host}
-                  channelId={preview.channelId}
-                  messageId={preview.messageId}
-                />
-              ),
+              body,
             }
           : named
             ? {
@@ -411,7 +562,7 @@ export function MessageLink({
                         if (!active) return false;
                         const opened = onOpenLink(target);
                         setUnavailable(!opened);
-                        if (opened) setPreviewOpen(false);
+                        if (opened) setIntent(undefined);
                         return opened;
                       })}
                     </div>
@@ -434,7 +585,14 @@ export function MessageLink({
     const controls = !!card && "controls" in card;
     const linked = root ? (
       <PreviewCard
-        trigger={menuTrigger}
+        trigger={element}
+        pending={
+          preview && !openMessage && intent
+            ? intent === "waiting" || intent === "prefetch"
+              ? "rest"
+              : intent
+            : undefined
+        }
         // A withheld destination's card only explains why; it isn't a link
         // until a recheck admits the reader.
         {...(controls
@@ -455,17 +613,23 @@ export function MessageLink({
                   />
                 ),
               })}
-        open={previewOpen && !!card && !menuOpen}
-        onOpenChange={(next) => {
+        open={!menuOpen && (preview ? openMessage : previewRequested && !!card)}
+        onOpenChange={(next, details) => {
           if (next) lift.current = previewGap;
-          setPreviewOpen(next);
+          setIntent(
+            !next || menuOpen
+              ? undefined
+              : details.reason === "trigger-focus"
+                ? "focus"
+                : "hover",
+          );
         }}
         side="top"
-        sideOffset={({ side }) => {
+        sideOffset={({ side, positioner }) => {
           if (side !== "top") return previewGap;
           lift.current = Math.max(
             lift.current,
-            clearMessageActions(trigger.current),
+            clearMessageActions(trigger.current, positioner.height),
           );
           return lift.current;
         }}
@@ -475,71 +639,117 @@ export function MessageLink({
         {root.body}
       </PreviewCard>
     ) : (
-      menuTrigger
+      element
     );
-    if (!menu) return linked;
     return (
-      <ContextMenuRoot open={menuOpen} onOpenChange={setMenuOpen}>
+      <>
         {linked}
-        <MenuPopup size="compact" anchor={menuAnchor} finalFocus={trigger}>
-          {thread ? (
-            <MenuItem
-              disabled={withheld}
-              onClick={() => {
-                if (!active || withheld) return;
-                // The host records the focused link as the tab's return target.
-                if (trigger.current?.isConnected)
-                  trigger.current.focus({ preventScroll: true });
-                // A workspace that cannot show the thread opens it as a click would.
-                if (
-                  openThreadTab?.(
-                    thread.channelId,
-                    thread.messageId,
-                    thread.rootId,
-                  )
-                )
-                  setUnavailable(false);
-                else openInternal();
-              }}
-            >
-              <MenuIcon>
-                <ThreadIcon size={16} />
-              </MenuIcon>
-              Open link
-            </MenuItem>
-          ) : (
-            <MenuLinkItem
-              href={url}
-              target="_blank"
-              rel="noopener noreferrer"
-              closeOnClick
-            >
-              <MenuIcon>
-                <BrowserIcon size={16} />
-              </MenuIcon>
-              Open in browser
-            </MenuLinkItem>
-          )}
-          <MenuItem disabled={copying} onClick={() => void copy()}>
-            <MenuIcon>
-              <CopyIcon size={16} />
-            </MenuIcon>
-            Copy link
-          </MenuItem>
-        </MenuPopup>
-      </ContextMenuRoot>
+        {menu && menuUsed && (
+          <ContextMenuRoot
+            open={menuOpen}
+            onOpenChange={changeMenuOpen}
+            onOpenChangeComplete={(next) => {
+              if (next) return;
+              // Open after dismissal so the panel can take focus from the link.
+              const requested = openingPanel.current;
+              openingPanel.current = undefined;
+              if (
+                requested?.url === url &&
+                trigger.current?.isConnected &&
+                panels?.resolve(url) === requested.panel &&
+                canOpenLink?.(url)
+              )
+                openInternal();
+            }}
+          >
+            <ContextMenuTrigger render={captureMenuGesture} />
+            <MenuPopup size="compact" anchor={menuAnchor} finalFocus={trigger}>
+              {thread ? (
+                <MenuItem
+                  disabled={withheld}
+                  onClick={() => {
+                    if (!active || withheld) return;
+                    // The host records the focused link as the tab's return target.
+                    if (trigger.current?.isConnected)
+                      trigger.current.focus({ preventScroll: true });
+                    // A workspace that cannot show the thread opens it as a click would.
+                    if (
+                      openThreadTab?.(
+                        thread.channelId,
+                        thread.messageId,
+                        thread.rootId,
+                      )
+                    )
+                      setUnavailable(false);
+                    else openInternal();
+                  }}
+                >
+                  <MenuIcon>
+                    <ThreadIcon size={16} />
+                  </MenuIcon>
+                  Open link
+                </MenuItem>
+              ) : (
+                <MenuLinkItem
+                  href={url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  closeOnClick
+                >
+                  <MenuIcon>
+                    <BrowserIcon size={16} />
+                  </MenuIcon>
+                  Open in browser
+                </MenuLinkItem>
+              )}
+              <MenuItem disabled={copying} onClick={() => void copy()}>
+                <MenuIcon>
+                  <CopyIcon size={16} />
+                </MenuIcon>
+                Copy link
+              </MenuItem>
+              {external && web && panels && (
+                <LinkPanelMenuItem
+                  panels={panels}
+                  url={url}
+                  canOpenLink={canOpenLink}
+                  onOpen={(requested) => {
+                    openingPanel.current = { url, panel: requested };
+                  }}
+                />
+              )}
+            </MenuPopup>
+          </ContextMenuRoot>
+        )}
+      </>
     );
   };
-  const link = renderer ? (
-    <ContributionBoundary
-      key={`${contributionKey(renderer)}:${url}`}
-      fallback={anchor()}
-    >
-      {anchor(renderer)}
-    </ContributionBoundary>
-  ) : (
-    anchor()
-  );
+  const renderLink = (body?: ReactNode, loading = false) =>
+    renderer ? (
+      <ContributionBoundary
+        key={`${contributionKey(renderer)}:${url}`}
+        fallback={anchor(undefined, body, loading)}
+      >
+        {anchor(renderer, body, loading)}
+      </ContributionBoundary>
+    ) : (
+      anchor(undefined, body, loading)
+    );
+  const link =
+    preview && host && active && interactive ? (
+      <BuzzLinkPreview
+        key={messageViewKey(host, scope, url)}
+        session={host}
+        channelId={preview.channelId}
+        messageId={preview.messageId}
+        enabled={intent === "prefetch" || previewRequested}
+        requested={previewRequested}
+      >
+        {renderLink}
+      </BuzzLinkPreview>
+    ) : (
+      renderLink()
+    );
   const result = (
     <>
       {link}
@@ -561,23 +771,17 @@ export function MessageLink({
       <LinkLabelContext value={display}>
         <LinkContentContext value={shown}>
           <LinkInteractiveContext value={interactive}>
-            <LinkDescriptionContext
-              value={interactive ? setDescription : undefined}
+            <LinkPreviewContext
+              value={interactive && host ? setOffered : undefined}
             >
-              <LinkPreviewContext
-                value={interactive && host ? setOffered : undefined}
+              <LinkSessionContext
+                value={active && interactive ? host : undefined}
               >
-                <LinkAccessibleNameContext
-                  value={interactive ? setAccessibleName : undefined}
-                >
-                  <LinkSessionContext
-                    value={active && interactive ? host : undefined}
-                  >
-                    {result}
-                  </LinkSessionContext>
-                </LinkAccessibleNameContext>
-              </LinkPreviewContext>
-            </LinkDescriptionContext>
+                <LinkCommunityOriginContext value={communityOrigin}>
+                  {result}
+                </LinkCommunityOriginContext>
+              </LinkSessionContext>
+            </LinkPreviewContext>
           </LinkInteractiveContext>
         </LinkContentContext>
       </LinkLabelContext>

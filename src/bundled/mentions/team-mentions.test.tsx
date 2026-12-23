@@ -46,7 +46,9 @@ import type { MentionRecipient } from "../../features/messages/mention-draft";
 import { SelectedMentionContext } from "../../features/messages/selected-mention-context";
 import type { RelaySession } from "../../features/relay/session";
 import type { Contribution } from "../../plugins/contributions";
+import { bundledContribution } from "../../plugins/provenance";
 import * as personMatch from "../../features/search/person-match";
+import { MENTION_END_KEYS } from "../../features/messages/mention-draft";
 
 // jsdom lacks scrollIntoView; the search highlight keeps its row in view.
 beforeEach(() => {
@@ -73,6 +75,8 @@ function fixture({
   const people = Array.from({ length: count }, (_, i) => ({
     pubkey: (i + 1).toString(16).padStart(64, "0"),
     name: `Person ${String(i).padStart(2, "0")}`,
+    // A team's recipients carry the chooser's agent evidence.
+    agent: true as const,
   }));
   const agent = people[0];
   if (!agent) throw new Error("Fixture needs at least one person");
@@ -260,11 +264,15 @@ it("late teams preserve the highlighted recipient and all 50 installed people", 
     id: "typeahead",
     key: "buzz.mentions/typeahead",
     pluginId: "buzz.mentions",
+    endKeys: MENTION_END_KEYS,
+    style: "mention",
     revision: "1",
     title: "Mention",
     match: ({ text, start }) => mentionQuery(text, start),
     component: MentionCompletion,
   };
+  // The real bundled provider, so the agent mark still draws.
+  bundledContribution(provider);
   const providers = [provider];
   const input = document.createElement(
     "div",
@@ -318,7 +326,9 @@ it("late teams preserve the highlighted recipient and all 50 installed people", 
       "Person 49",
     );
     press("Enter");
-    expect(replace.mock.lastCall?.[0]).toEqual({ mention: h.people[49] });
+    // Picked as a person, Person 49 carries no agent evidence.
+    const { agent: _, ...person } = h.people[49] ?? {};
+    expect(replace.mock.lastCall?.[0]).toEqual({ mention: person });
     expect(screen.queryByText(/Narrow your search/)).not.toBeInTheDocument();
   } finally {
     view.unmount();
@@ -421,11 +431,130 @@ it("a team pick in an agents-only audience replaces the audience with the team",
     await waitFor(() => expect(team).toBeEnabled());
     await user.click(team);
     const [first, second] = [
-      { pubkey: "1".padStart(64, "0"), name: "Person 00" },
-      { pubkey: "2".padStart(64, "0"), name: "Person 01" },
+      { pubkey: "1".padStart(64, "0"), name: "Person 00", agent: true },
+      { pubkey: "2".padStart(64, "0"), name: "Person 01", agent: true },
     ];
     expect(only).toHaveBeenCalledExactlyOnceWith([first, second]);
     await waitFor(() => expect(screen.queryByRole("searchbox")).toBeNull());
+  } finally {
+    view.unmount();
+    h.library.dispose();
+  }
+});
+
+it("the picker lists teams first, then your agents, and Enter picks the first row", async () => {
+  const h = fixture({ count: 3 }),
+    user = userEvent.setup(),
+    selectTeam = vi.fn(() => true);
+  const view = render(
+    <MentionPicker
+      session={h.session}
+      scope="test"
+      channelId="parent"
+      disabled={false}
+      select={() => true}
+      selectTeam={selectTeam}
+    />,
+  );
+  // A team row has no key; a person or agent row carries its own.
+  const rows = () =>
+    [...document.querySelectorAll("[data-mention-choice]")].map(
+      (row) => row.getAttribute("data-mention-choice") || "team",
+    );
+  try {
+    await user.click(screen.getByRole("button", { name: "Mention a member" }));
+    const team = await screen.findByRole("button", {
+      name: /Team.*Saved team/,
+    });
+    await waitFor(() => expect(team).toBeEnabled());
+    expect(rows()).toEqual(["team", ...h.people.map((p) => p.pubkey)]);
+    await user.keyboard("{Enter}");
+    expect(selectTeam).toHaveBeenCalledExactlyOnceWith([h.agent], "Team");
+  } finally {
+    view.unmount();
+    h.library.dispose();
+  }
+});
+
+it("a search with no rows forgets the earlier order, so clearing it ranks afresh", async () => {
+  const h = fixture({ count: 3, loading: true }),
+    user = userEvent.setup();
+  const view = render(
+    <MentionPicker
+      session={h.session}
+      scope="test"
+      channelId="parent"
+      disabled={false}
+      select={() => true}
+      selectTeam={() => true}
+    />,
+  );
+  const rows = () =>
+    [...document.querySelectorAll("[data-mention-choice]")].map(
+      (row) => row.getAttribute("data-mention-choice") || "team",
+    );
+  const people = h.people.map((p) => p.pubkey);
+  try {
+    await user.click(screen.getByRole("button", { name: "Mention a member" }));
+    await waitFor(() => expect(rows()).toEqual(people));
+    // A team that loads late joins this search below the shown rows.
+    h.loaded();
+    await waitFor(() => expect(rows()).toEqual([...people, "team"]));
+    const search = screen.getByRole("searchbox");
+    await user.type(search, "zzz");
+    await waitFor(() => expect(rows()).toEqual([]));
+    await user.clear(search);
+    await waitFor(() => expect(rows()).toEqual(["team", ...people]));
+  } finally {
+    view.unmount();
+    h.library.dispose();
+  }
+});
+
+it("the agent menu keeps addressed agents above teams", async () => {
+  const h = fixture({ count: 3, team: 2 }),
+    user = userEvent.setup();
+  const addressed = { pubkey: h.people[1]?.pubkey ?? "", name: "Person 01" };
+  const view = render(
+    <MentionPicker
+      session={h.session}
+      scope="test"
+      channelId="parent"
+      disabled={false}
+      inviteAgents
+      audience={{
+        recipients: [addressed],
+        named: false,
+        only: vi.fn(),
+        toggle: vi.fn(),
+      }}
+      select={() => true}
+      selectTeam={() => true}
+    />,
+  );
+  const trigger = () =>
+    screen.getByRole("button", { name: /Sending to Person 01/ });
+  try {
+    // Rows shown before the agents load keep their place, so reopen.
+    await user.click(trigger());
+    const team = await screen.findByRole("button", {
+      name: /Team.*Saved team/,
+    });
+    await waitFor(() => expect(team).toBeEnabled());
+    await user.keyboard("{Escape}");
+    await user.click(trigger());
+    await waitFor(() =>
+      expect(
+        [...document.querySelectorAll("[data-mention-choice]")].map(
+          (row) => row.getAttribute("data-mention-choice") || "team",
+        ),
+      ).toEqual([
+        addressed.pubkey,
+        "team",
+        h.people[0]?.pubkey,
+        h.people[2]?.pubkey,
+      ]),
+    );
   } finally {
     view.unmount();
     h.library.dispose();
@@ -466,7 +595,7 @@ it("the team picker disables a removed member until reopened", async () => {
     });
     expect(reopened).toBeEnabled();
     await user.click(reopened);
-    expect(selectTeam).toHaveBeenCalledWith([h.agent]);
+    expect(selectTeam).toHaveBeenCalledWith([h.agent], "Team");
   } finally {
     view.unmount();
     h.library.dispose();
@@ -529,7 +658,7 @@ it.each([false, true])(
       });
       expect(team).toBeEnabled();
       await user.click(team);
-      expect(selectTeam).toHaveBeenCalledWith([h.agent]);
+      expect(selectTeam).toHaveBeenCalledWith([h.agent], "Team");
     } finally {
       view.unmount();
       h.library.dispose();
@@ -552,19 +681,17 @@ it("more members than the shown rows rank only the first rows", async () => {
   }
 });
 
-it("reserves room for teams ready when the first 50-choice budget installs", async () => {
+it("lists teams ready when the first 50-choice budget installs first, then your agents", async () => {
   const h = fixture({ count: 50 });
   const menu = inline(h.session);
   try {
     await waitFor(() => expect(menu.team()?.canSelect?.("Enter")).toBe(true));
     expect(menu.result().items).toHaveLength(50);
-    expect(
-      menu
-        .result()
-        .items.slice(0, 49)
-        .map((item) => item.id),
-    ).toEqual(h.people.slice(0, 49).map((person) => person.pubkey));
-    expect(menu.result().items[49]?.id).toBe("team:team");
+    // The team, then its agent (yours), then the other members.
+    expect(menu.result().items.map((item) => item.id)).toEqual([
+      "team:team",
+      ...h.people.slice(0, 49).map((person) => person.pubkey),
+    ]);
   } finally {
     menu.view.unmount();
     h.library.dispose();
@@ -692,7 +819,7 @@ it("directory pages rebuild the name index only for people they add", async () =
   });
   const members = h.people.slice(1, 4);
   const outsider = { pubkey: "e".repeat(64), name: "Teal Outsider" };
-  let page = members;
+  let page: { pubkey: string; name: string }[] = members;
   // Every settled search returns a new array. Pages are truncated so each
   // keystroke reads rather than deriving from the complete `p` page.
   vi.mocked(h.session.directMessages.people).mockImplementation(async () => ({
@@ -960,12 +1087,15 @@ it("offers a team created through Your teams in both mention choosers", async ()
     const choice = () =>
       completion(publish)?.items.find((item) => item.label === "ReviewCrew");
     await waitFor(() => expect(choice()?.canSelect?.("Enter")).toBe(true));
-    expect(choice()?.edit).toEqual({ mentions: h.people });
+    expect(choice()?.edit).toEqual({
+      mentions: h.people,
+      team: "ReviewCrew",
+    });
     await user.click(screen.getByRole("button", { name: "Mention a member" }));
     await user.click(
       await screen.findByRole("button", { name: /ReviewCrew.*Saved team/ }),
     );
-    expect(selectTeam).toHaveBeenCalledExactlyOnceWith(h.people);
+    expect(selectTeam).toHaveBeenCalledExactlyOnceWith(h.people, "ReviewCrew");
   } finally {
     view.unmount();
     h.library.dispose();
@@ -1019,7 +1149,10 @@ it.each(["loading", "error", "unavailable"] as const)(
       expect(choice()?.disabled).toContain("changed");
       view.rerender(content({ start: 0, end: 10, query: "Review Cr" }));
       await waitFor(() => expect(choice()?.canSelect?.("Enter")).toBe(true));
-      expect(choice()?.edit).toEqual({ mentions: h.people.slice(0, 1) });
+      expect(choice()?.edit).toEqual({
+        mentions: h.people.slice(0, 1),
+        team: "Review Crew",
+      });
       const renamed = choice();
       await act(() => h.service.saveTeam({ ...team, name: "Renamed Crew" }));
       expect(renamed?.canSelect?.("Enter")).toBe(false);
@@ -1182,7 +1315,11 @@ it.each([true, false])(
       await waitFor(() => expect(completion(publish)?.items.length).toBe(1));
       const choice = completion(publish).items[0];
       expect(choice?.canSelect?.("Enter")).toBe(canAdd);
-      if (canAdd) expect(choice?.edit).toEqual({ mentions: h.people });
+      if (canAdd)
+        expect(choice?.edit).toEqual({
+          mentions: h.people,
+          team: "ReviewCrew",
+        });
       else expect(choice?.disabled).toContain("unavailable");
     } finally {
       view.unmount();
@@ -1435,8 +1572,14 @@ it("projects confirmed synced teams through the real service without colliding w
     const choices = completion(publish).items;
     const synced = choices.find((item) => item.label === "Synced Crew");
     const legacy = choices.find((item) => item.label === "Legacy Crew");
-    expect(synced?.edit).toEqual({ mentions: h.people });
-    expect(legacy?.edit).toEqual({ mentions: [h.agent] });
+    expect(synced?.edit).toEqual({
+      mentions: h.people,
+      team: "Synced Crew",
+    });
+    expect(legacy?.edit).toEqual({
+      mentions: [h.agent],
+      team: "Legacy Crew",
+    });
     expect(synced?.id).not.toBe(legacy?.id);
     expect(synced?.canSelect?.("Enter")).toBe(true);
     expect(legacy?.canSelect?.("Enter")).toBe(true);

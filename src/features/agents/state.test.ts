@@ -5,6 +5,7 @@ import {
   loadAgentStorage,
   MOVED_KEY,
 } from "./state";
+import { StaleWrite, storeMemo, WAKES_PREFIX } from "./store";
 import { memoryStorage } from "./test-fakes";
 import { SyncedTeams, teamSources } from "./team-config";
 import { TeamMoves } from "./team-migration";
@@ -13,7 +14,22 @@ const files = (items: Record<string, string> = {}) => {
   const saved = new Map(Object.entries(items));
   return {
     saved,
-    load: vi.fn(async () => Object.fromEntries(saved)),
+    load: vi.fn(async (_key?: string, skip: readonly string[] = []) =>
+      Object.fromEntries(
+        [...saved].filter(
+          ([key]) => !skip.some((prefix) => key.startsWith(prefix)),
+        ),
+      ),
+    ),
+    add: vi.fn(async (key: string, value: string) => {
+      const held = saved.get(key);
+      if (held !== undefined) return held;
+      saved.set(key, value);
+      return null;
+    }),
+    scan: vi.fn(async (prefix: string) =>
+      Object.fromEntries([...saved].filter(([key]) => key.startsWith(prefix))),
+    ),
     set: vi.fn(async (key: string, value: string | null) => {
       if (value === null) saved.delete(key);
       else saved.set(key, value);
@@ -109,6 +125,8 @@ it("keeps the moved state when a later start without agent storage saves", async
   error.mockRestore();
   await fallback.set("buzz.claude-code.sessions.v1", "one new session");
   await fallback.set("buzz.agent.v1:bb", "new agent");
+  const activity = `${WAKES_PREFIX}bb:activity:100`;
+  await fallback.set(activity, '[{"event":"removed","id":"build"}]');
   expect(local.getItem("buzz.agent.v1:bb")).toBe("new agent");
 
   // The next start keeps the full copy, and adds only the new key.
@@ -118,8 +136,58 @@ it("keeps the moved state when a later start without agent storage saves", async
   expect(next.get("buzz.agents.v1")).toBe("all records");
   expect(next.get("buzz.claude-code.sessions.v1")).toBe("all sessions");
   expect(next.get("buzz.agent.v1:bb")).toBe("new agent");
+  expect(next.get(activity)).toBe('[{"event":"removed","id":"build"}]');
   expect(native.saved.get("buzz.claude-code.sessions.v1")).toBe("all sessions");
   expect(local.length).toBe(0);
+});
+
+it("leaves request records out of the start copy, and still reads and keeps the saved ones", async () => {
+  const prefix = 'buzz.agents.session-admission.v1:["invocation","aa","codex",';
+  const [first, second] = [`${prefix}"e1"]`, `${prefix}"e2"]`];
+  const local = memoryStorage();
+  local.setItem(second, '"from a start without agent storage"');
+  const saved = { [MOVED_KEY]: "1", [first]: '"saved"', [second]: '"saved"' };
+  const native = files(saved);
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const storage = await loadAgentStorage(local, native);
+  warn.mockRestore();
+  expect(storage.get(first)).toBeNull();
+  expect(await storage.read(first)).toBe('"saved"');
+  expect(await storage.add(first, '"other"')).toBe('"saved"');
+  expect(Object.fromEntries(native.saved)).toEqual(saved);
+  expect(local.length).toBe(0);
+});
+
+it("keeps a saved request record in the first move, which still moves other keys first", async () => {
+  const route = 'buzz.agents.session-admission.v1:["route","aa","codex","e1"]';
+  const local = memoryStorage();
+  local.setItem(route, "null");
+  local.setItem("buzz.agents.v1", "newer records");
+  const native = files({
+    [route]: '{"root":"r","parent":"p"}',
+    "buzz.agents.v1": "older records",
+  });
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  await loadAgentStorage(local, native);
+  warn.mockRestore();
+  expect(Object.fromEntries(native.saved)).toEqual({
+    [route]: '{"root":"r","parent":"p"}',
+    "buzz.agents.v1": "newer records",
+    [MOVED_KEY]: "1",
+  });
+  expect(local.length).toBe(0);
+});
+
+it("gives two programs on the same files the first add of a request record", async () => {
+  const record =
+    'buzz.agents.session-admission.v1:["invocation","aa","codex","e1"]';
+  const native = files({ [MOVED_KEY]: "1" });
+  const one = await loadAgentStorage(memoryStorage(), native);
+  const two = await loadAgentStorage(memoryStorage(), native);
+  expect(await one.add(record, '"first"')).toBe('"first"');
+  expect(await two.add(record, '"second"')).toBe('"first"');
+  expect(two.get(record)).toBe('"first"');
+  expect(native.saved.get(record)).toBe('"first"');
 });
 
 it("keeps synced team rosters a start without agent storage saved", async () => {
@@ -186,28 +254,69 @@ it("uses localStorage when agent storage cannot be read", async () => {
   error.mockRestore();
 });
 
-it("uses localStorage when agent storage does not answer, and leaves it as it was", async () => {
+it("loads native agent state after 15 seconds with the default timeout", async () => {
   vi.useFakeTimers();
-  const local = memoryStorage();
-  local.setItem("buzz.agents.v1", "records");
-  const native = files();
-  let answer = () => {};
+  const native = files({ [MOVED_KEY]: "1", "buzz.agents.v1": "records" });
   native.load.mockImplementationOnce(
-    () => new Promise((resolve) => (answer = () => resolve({}))),
+    () =>
+      new Promise((resolve) => {
+        setTimeout(() => resolve(Object.fromEntries(native.saved)), 16_000);
+      }),
   );
-  const error = vi.spyOn(console, "error").mockImplementation(() => {});
-  const started = loadAgentStorage(local, native, 1_000);
-  await vi.advanceTimersByTimeAsync(1_000);
-  const storage = await started;
-  expect(storage.get("buzz.agents.v1")).toBe("records");
-  // A late answer moves nothing: the app is using localStorage.
-  answer();
-  await vi.runAllTimersAsync();
-  error.mockRestore();
-  vi.useRealTimers();
-  expect(local.getItem("buzz.agents.v1")).toBe("records");
-  expect(native.saved.has(MOVED_KEY)).toBe(false);
+  try {
+    const started = loadAgentStorage(memoryStorage(), native);
+    await vi.advanceTimersByTimeAsync(16_000);
+    expect((await started).get("buzz.agents.v1")).toBe("records");
+  } finally {
+    vi.useRealTimers();
+  }
 });
+
+it.each([
+  { timeoutMs: undefined, deadline: 60_000 },
+  { timeoutMs: 1_000, deadline: 1_000 },
+])(
+  "waits $deadline ms, then falls back with native execution blocked",
+  async ({ timeoutMs, deadline }) => {
+    vi.useFakeTimers();
+    vi.stubGlobal("isTauri", true);
+    const local = memoryStorage();
+    local.setItem("buzz.agents.v1", "records");
+    const native = files();
+    let answer = () => {};
+    native.load.mockImplementationOnce(
+      () => new Promise((resolve) => (answer = () => resolve({}))),
+    );
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      let settled = false;
+      const started = loadAgentStorage(local, native, timeoutMs).then(
+        (store) => {
+          settled = true;
+          return store;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(deadline - 1);
+      expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(settled).toBe(true);
+      const fallback = await started;
+      expect(fallback.get("buzz.agents.v1")).toBe("records");
+
+      answer();
+      await vi.runAllTimersAsync();
+      expect(local.getItem("buzz.agents.v1")).toBe("records");
+      expect(native.saved.has(MOVED_KEY)).toBe(false);
+      await expect(
+        executionStorage(fallback).add("buzz.agent.execution.v1:aa", '"local"'),
+      ).rejects.toThrow("Native agent storage is unavailable");
+    } finally {
+      error.mockRestore();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
+  },
+);
 
 it("saves each write in order, and a failed write does not stop later ones", async () => {
   const native = files();
@@ -250,6 +359,33 @@ it("puts back a key whose write failed, so it is not taken as saved and can be s
   await storage.set("a", "new");
   expect(native.saved.get("a")).toBe("new");
   expect(storage.get("a")).toBe("new");
+});
+
+it("drops a conditional write that no longer holds for what is saved, keeping a later write to the key", async () => {
+  const native = files({ a: "old" });
+  const read = vi.fn(async (key: string) => native.saved.get(key) ?? null);
+  const storage = fileStore(
+    new Map([["a", "old"]]),
+    native.set,
+    undefined,
+    read,
+  );
+  // Another program saves "theirs" before this program's write gets its turn.
+  const until = vi.fn((saved: string | null, value: string | null) =>
+    saved === "old" ? value : false,
+  );
+  const ahead = storage.set("b", "first");
+  native.saved.set("a", "theirs");
+  const stale = storage.set("a", "mine", until);
+  const later = storage.set("a", "later");
+  await expect(stale).rejects.toBeInstanceOf(StaleWrite);
+  expect(until).toHaveBeenCalledWith("theirs", "mine");
+  await ahead;
+  await later;
+  expect(native.saved.get("a")).toBe("later");
+  expect(storage.get("a")).toBe("later");
+  // Nothing was saved for it, so reading what is saved doesn't fail.
+  await expect(storage.read("a")).resolves.toBe("later");
 });
 
 it("rejects native execution when native state cannot be read", async () => {
@@ -298,6 +434,63 @@ it("scans saved entries beyond the startup copy after its pending writes", async
   });
   expect(storage.get(`${prefix}other-window`)).toBeNull();
   expect(storage.keys()).not.toContain(`${prefix}other-window`);
-  native.load.mockRejectedValueOnce(new Error("Storage denied"));
+  // Only the start reads every key.
+  expect(native.load).toHaveBeenCalledTimes(1);
+  native.scan.mockRejectedValueOnce(new Error("Storage denied"));
   await expect(storage.scan(prefix)).rejects.toThrow("Storage denied");
+});
+
+it("keeps a store read until any change to this program's copy", async () => {
+  const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+  // The file refuses `fail`, and another program saved `taken` first.
+  const store = fileStore(
+    new Map([["a", "1"]]),
+    async (key) => {
+      if (key === "fail") throw new Error("refused");
+    },
+    async (key) => (key === "taken" ? "theirs" : null),
+  );
+  let reads = 0;
+  const memo = storeMemo<string>(store);
+  const read = () =>
+    memo("all", () => {
+      reads++;
+      return JSON.stringify(store.keys().map((key) => [key, store.get(key)]));
+    });
+  const settled = (write: Promise<unknown>) => write.catch(() => {});
+  read();
+  read();
+  expect(reads).toBe(1);
+  const writes: [string, () => Promise<unknown>, number][] = [
+    ["a set", () => store.set("b", "2"), 1],
+    ["a removal", () => store.set("a", null), 1],
+    ["an add", () => store.add("c", "3"), 1],
+    // The add shows ours at once, then the other program's once it settles.
+    ["an add another program won", () => store.add("taken", "ours"), 2],
+    // The set shows at once, then the saved value again once it fails.
+    ["a failed set", () => store.set("fail", "x"), 2],
+  ];
+  for (const [kind, write, changes] of writes) {
+    const before = reads;
+    const done = settled(write());
+    read();
+    await done;
+    read();
+    read();
+    expect(reads - before, kind).toBe(changes);
+  }
+  expect(JSON.parse(read())).toEqual([
+    ["b", "2"],
+    ["c", "3"],
+    ["taken", "theirs"],
+  ]);
+  logged.mockRestore();
+});
+
+it("reads a store without a revision on every call", () => {
+  const compute = vi.fn(() => 1);
+  const memo = storeMemo<number>(memoryStorage());
+  memo("all", compute);
+  memo("all", compute);
+  expect(compute).toHaveBeenCalledTimes(2);
 });

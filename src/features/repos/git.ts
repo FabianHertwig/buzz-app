@@ -16,6 +16,8 @@ export type GitCommit = {
 };
 export type GitSnapshot = {
   head: string | null;
+  /** The default branch HEAD names, from the same advertisement the commit came from. */
+  branch?: string | null;
   commits: GitCommit[];
   files: { path: string; hash: string; size: number }[];
   readme: string | null;
@@ -109,6 +111,14 @@ export async function gitReadText(response: Response) {
   }
 }
 
+const usableBranch = (branch: unknown) =>
+  branch === undefined ||
+  branch === null ||
+  (typeof branch === "string" &&
+    branch.length > 0 &&
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: control characters are what is rejected.
+    !/[\u0000-\u001f\u007f]/.test(branch));
+
 export function repoGitHost(
   request: (body: GitRead, signal: AbortSignal) => Promise<Response>,
 ): RepoGit {
@@ -177,6 +187,7 @@ export function repoGitHost(
               typeof value.file.content !== "string")))
       )
         throw new Error("Invalid repository response");
+      if (!usableBranch(value.branch)) value.branch = null;
       return value;
     },
   };

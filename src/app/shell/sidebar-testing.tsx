@@ -6,6 +6,7 @@ import { act, render } from "@testing-library/react";
 import { vi } from "vitest";
 import { createRelaySession } from "../../features/relay/session";
 import type { RelaySession } from "../../features/relay/session";
+import { channelTyping } from "../../features/relay/use-channel-typing";
 import type { ReadTransport } from "../../features/relay/transport";
 import type { FederatedIdentity } from "../../features/federated-identity/service";
 import type { RelayData, RelaySnapshot } from "../../features/relay/service";
@@ -41,6 +42,12 @@ export const outsider = "b".repeat(64);
 export const viewer = "c".repeat(64);
 export const root = "d".repeat(64);
 export const scope = `https://relay.test:${viewer}`;
+const emptyInbox = Object.freeze({
+  status: "ready" as const,
+  items: [],
+  freshness: "unknown" as const,
+});
+
 export function fixture(
   combined = false,
   canCreate = false,
@@ -123,7 +130,15 @@ export function fixture(
   };
   const preferences = {
     status: "ready" as const,
-    data: { sections: [], assignments: {}, starred: [], muted: [] },
+    // Fixture activity is near the epoch, so keep every Solo chat listed
+    // rather than the default last 30 days.
+    data: {
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: [],
+      filters: { solo: "all" as const },
+    },
   };
   const choices = {
     ...base.agentChoices.snapshot(),
@@ -153,7 +168,16 @@ export function fixture(
       snapshot: () => preferences,
       ensure: async () => {},
     },
-    typing: { ...base.typing, snapshot: () => typing, subscribe },
+    typing: {
+      ...base.typing,
+      snapshot: () => typing,
+      subscribe,
+      // Per-conversation readers see the same fake typing as snapshot readers.
+      channel: (channelId: string) =>
+        channelTyping({ snapshot: () => typing, subscribe }, channelId),
+      subscribeChannel: (_channelId: string, listener: () => void) =>
+        subscribe(listener),
+    },
     agentActivity: {
       ...base.agentActivity,
       snapshot: () => activity,
@@ -187,6 +211,9 @@ export function fixture(
       },
       subscribe: (_target, listener) => subscribe(listener),
       activity: () => threads,
+      // Like the real store, the same snapshot until the inbox changes.
+      inbox: () => emptyInbox,
+      subscribeInbox: () => () => {},
       subscribeActivity: (_id, listener) => subscribe(listener),
       markThrough,
     },

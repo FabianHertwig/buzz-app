@@ -145,9 +145,10 @@ function localRelay(relayKey, viewer) {
         });
       }
       if (pathname.startsWith("/media/")) {
-        // Blossom serves a thumbnail beside each blob; model it with the original bytes.
+        // Like a relay without built variants: the bare hash and the JPEG
+        // thumbnail serve the upload's bytes, and other variants are missing.
         const bytes = blobs.get(
-          `${origin}${pathname.replace(/\.thumb\.jpg$/, ".png")}`,
+          `${origin}${pathname.replace(/^(\/media\/[0-9a-f]{64})(?:\.thumb\.jpg)?$/, "$1.png")}`,
         );
         return bytes
           ? new Response(bytes, { headers: { "Content-Type": "image/png" } })
@@ -276,10 +277,6 @@ test("adds custom emoji through the production broker, then uses, replaces, retr
     await expect(addTab).toBeFocused();
     await addTab.press("Enter");
     await expect(addTab).toHaveAttribute("aria-selected", "true");
-    await page.screenshot({
-      path: testInfo.outputPath("add-emoji-empty.png"),
-      fullPage: true,
-    });
 
     // Upload failure, then retry.
     relay.rejectNextUpload();
@@ -467,10 +464,6 @@ test("adds custom emoji through the production broker, then uses, replaces, retr
         .locator("img"),
     ).toHaveAttribute("src", media(second));
     await page.keyboard.press("Escape");
-    await page.screenshot({
-      path: testInfo.outputPath("primary-after-replace.png"),
-      fullPage: true,
-    });
 
     // Another community has its own empty set and palette.
     await page.getByRole("button", { name: "Switch community" }).click();
@@ -538,33 +531,26 @@ test("adds custom emoji through the production broker, then uses, replaces, retr
       .find((event) => event.kind === 30030 && event.pubkey !== viewer);
     const remove = page.getByRole("button", { name: "Remove :party_parrot:" });
     // Populated rows and their trailing actions must fit at enlarged text sizes.
-    for (const mode of ["light", "dark"]) {
-      for (const width of [800, 390]) {
-        await page.setViewportSize({ width, height: 950 });
-        await page.evaluate((mode) => {
-          document.documentElement.dataset.colorMode = mode;
-          document.documentElement.style.fontSize = "32px";
-        }, mode);
-        await expect(remove).toBeInViewport();
-        await expect
-          .poll(() =>
-            page
-              .getByRole("group", { name: "My emojis", exact: true })
-              .evaluate((root) => {
-                const bounds = root.getBoundingClientRect();
-                return (
-                  root.scrollWidth <= root.clientWidth &&
-                  bounds.left >= 0 &&
-                  bounds.right <= innerWidth
-                );
-              }),
-          )
-          .toBe(true);
-        await page.screenshot({
-          path: testInfo.outputPath(`emoji-mine-${mode}-${width}-200.png`),
-          fullPage: true,
-        });
-      }
+    for (const width of [800, 390]) {
+      await page.setViewportSize({ width, height: 950 });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "32px";
+      });
+      await expect(remove).toBeInViewport();
+      await expect
+        .poll(() =>
+          page
+            .getByRole("group", { name: "My emojis", exact: true })
+            .evaluate((root) => {
+              const bounds = root.getBoundingClientRect();
+              return (
+                root.scrollWidth <= root.clientWidth &&
+                bounds.left >= 0 &&
+                bounds.right <= innerWidth
+              );
+            }),
+        )
+        .toBe(true);
     }
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "";

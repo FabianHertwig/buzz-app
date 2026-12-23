@@ -4,12 +4,11 @@ import {
   NEEDS_HISTORY_CHOICE,
   validDirectMessageParticipants,
 } from "./direct-message-policy";
-import { foldProfiles } from "./profiles";
 import type { ChannelQueries } from "./contracts";
 import type { ReadTransport } from "./transport";
 import type { RelayReader } from "./reader";
 import type { Outbox } from "./outbox";
-import type { ProfileSearch } from "./profile-search";
+import { searchedProfiles, type ProfileSearch } from "./profile-search";
 import type { ProfileQueries } from "./profile-directory";
 import { hasEventProof, newer, type RelayEvent } from "./events";
 import { typedPublicKey } from "../../shared/identity/public-key";
@@ -48,7 +47,10 @@ export function createDirectMessages(
   verifiedAuthority: () => VerifiedProfileAuthority | undefined,
   /** The shared profile cache. A first message reads its 1:1 partner's
    * agent flag from it, and the people directory stays outside it. */
-  profiles?: Pick<ProfileQueries, "ensure" | "snapshot" | "event">,
+  profiles?: Pick<
+    ProfileQueries,
+    "ensure" | "snapshot" | "event" | "verifiedRevision"
+  >,
   /** Identity labels, which tell namesakes apart, for an agent's refusal. */
   names?: Pick<IdentityNameView, "resolve">,
 ) {
@@ -120,6 +122,8 @@ export function createDirectMessages(
   }
   return Object.freeze({
     available,
+    /** The relay adds agents to a DM in place, or changes nothing. */
+    agentsInPlace: available && transport?.directMessageAgents === true,
     /** Observe relay-confirmed opens; opening also unhides the DM on the relay. */
     subscribeOpened(listener: (id: string) => void) {
       opened.add(listener);
@@ -138,6 +142,8 @@ export function createDirectMessages(
       const value = query.trim();
       const browsing = !value;
       const exactKey = typedPublicKey(value);
+      // A shared head from after this read replaces its verified names.
+      const revision = profiles?.verifiedRevision?.() ?? 0;
       const limit = browsing && page === 1 ? 15 : 30;
       const relayPage = browsing && page > 1 ? page - 1 : page;
       const priority = page === 1 ? "foreground" : "background";
@@ -160,18 +166,70 @@ export function createDirectMessages(
               { signal: active, priority },
             );
       active.throwIfAborted();
+      // When the search answered, so a lookup recorded during it cannot
+      // outdate the names it found.
+      const at = Date.now();
+      const authority = verifiedAuthority();
+      // A person found by their verified head alone has no kind:0. Keep the
+      // head's names, the ones the relay searched, with the authority that
+      // signed them: a picker's name filter matches them while that
+      // authority stands, before it looks the person up.
+      const heads = new Map<string, VerifiedProfile>();
+      if (authority)
+        for (const event of events) {
+          const subject = verifiedProfileSubject(event, authority);
+          const head = subject && verifiedProfile(event, authority, true);
+          if (subject && head) heads.set(subject, head);
+        }
+      // The kind:0 each row's names come from, so a newer one elsewhere can
+      // replace them.
+      const read = new Map<string, RelayEvent>();
+      for (const event of events)
+        if (event.kind === 0)
+          read.set(event.pubkey, newer(read.get(event.pubkey), event));
       return {
-        people: [...foldProfiles(events)]
+        people: [...searchedProfiles(events, authority)]
           .filter(([pubkey]) => pubkey !== transport?.viewer)
           .map(
-            ([pubkey, { name, username, picture, isAgent, ownerPubkey }]) => ({
+            ([
               pubkey,
-              name,
-              ...(username ? { username } : {}),
-              ...(picture ? { picture } : {}),
-              ...(isAgent ? { isAgent } : {}),
-              ...(ownerPubkey ? { ownerPubkey } : {}),
-            }),
+              { name, nameIsFallback, username, picture, isAgent, ownerPubkey },
+            ]) => {
+              const head = nameIsFallback ? heads.get(pubkey) : undefined;
+              const profile = read.get(pubkey);
+              return {
+                pubkey,
+                name,
+                ...(profile
+                  ? {
+                      profileEvent: {
+                        created_at: profile.created_at,
+                        id: profile.id,
+                      },
+                    }
+                  : {}),
+                ...(username ? { username } : {}),
+                ...(picture ? { picture } : {}),
+                ...(isAgent ? { isAgent } : {}),
+                ...(ownerPubkey ? { ownerPubkey } : {}),
+                ...(head && authority
+                  ? {
+                      searchedAs: {
+                        authority,
+                        revision,
+                        at,
+                        signedAt: head.signedAt,
+                        headId: head.headId,
+                        names: [
+                          head.displayName,
+                          head.username,
+                          head.fullName,
+                        ].filter((value): value is string => !!value),
+                      },
+                    }
+                  : {}),
+              };
+            },
           ),
         hasMore: events.length >= limit,
       };
@@ -179,32 +237,48 @@ export function createDirectMessages(
     /** One bounded read of the community's verified names for a search page,
      * with the authority that checked them. Like `people`, it stays out of the
      * shared profile views. Undefined when nothing was checked: the community
-     * advertises no authority, or it changed during the read. */
+     * advertises no authority, or it changed during the read. A caller whose
+     * rows wait for the names asks in the foreground. */
     async verified(
       pubkeys: readonly string[],
       signal: AbortSignal,
+      priority: "foreground" | "background" = "background",
     ): Promise<
       | {
           authority: VerifiedProfileAuthority;
           profiles: ReadonlyMap<string, VerifiedProfile>;
+          /** When each subject's evidence was obtained. */
+          at?: ReadonlyMap<string, number>;
         }
       | undefined
     > {
       const authority = verifiedAuthority();
       if (!authority) return undefined;
       if (!pubkeys.length) return { authority, profiles: new Map() };
-      // People a search just answered for need no read.
-      const answered = searchProfiles.verifiedHeads(pubkeys, authority);
+      // People a search just answered for need no read. Their answers are
+      // taken only once every read succeeds, so a failed one leaves them
+      // newer than any earlier lookup.
+      const answered = searchProfiles.verifiedHeads(pubkeys, authority, true);
+      // When each person's evidence was obtained, so it cannot replace a
+      // newer lookup's answer: their search answer's time, or now for a read.
+      const start = Date.now();
+      const at = new Map(
+        pubkeys.map((pubkey) => [
+          pubkey,
+          (answered.has(pubkey) && searchProfiles.answeredAt(pubkey)) || start,
+        ]),
+      );
       const unasked = pubkeys.filter((pubkey) => !answered.has(pubkey));
       const active = AbortSignal.any([lifetime, signal]);
       const events = unasked.length
         ? await directoryReader.read(
             [verifiedProfileFilter(authority.pubkey, unasked)],
-            { signal: active, priority: "background" },
+            { signal: active, priority },
           )
         : [];
       active.throwIfAborted();
       if (verifiedAuthority() !== authority) return undefined;
+      searchProfiles.take(answered);
       // The newest head per subject decides, so a newer malformed one hides
       // an older name, as in the shared directory.
       const heads = new Map<string, RelayEvent>();
@@ -220,7 +294,7 @@ export function createDirectMessages(
           return profile ? [[subject, profile] as const] : [];
         }),
       );
-      return { authority, profiles };
+      return { authority, profiles, at };
     },
     /** Whether a search has answered for `pubkey` since `verified` last read
      * it: a lookup that read nothing earlier is out of date. */
@@ -270,15 +344,19 @@ export function createDirectMessages(
      * `pubkeys`, its agents left behind; or an existing DM of the grown set
      * of people. With `"ask"`, the relay decides, and throws
      * `NeedsHistoryChoice` when people would join this DM: the adder chooses,
-     * then adds again with their choice. */
+     * then adds again with their choice. With `"agents"`, agents alone join
+     * this DM, and the relay refuses an add naming anyone else. */
     async add(
       channelId: string,
       pubkeys: readonly string[],
-      includeHistory: boolean | "ask",
+      includeHistory: boolean | "ask" | "agents",
       signal: AbortSignal,
     ) {
       if (!available || !transport?.openDirectMessage)
         throw new Error("This connection cannot add people to messages.");
+      // An older relay ignores the tag and may start another DM.
+      if (includeHistory === "agents" && transport.directMessageAgents !== true)
+        throw new Error("This community cannot add agents to a DM yet.");
       if (!validDirectMessageParticipants(pubkeys, transport.viewer, true))
         throw new Error("Choose who to add to this DM.");
       const active = AbortSignal.any([lifetime, signal]);

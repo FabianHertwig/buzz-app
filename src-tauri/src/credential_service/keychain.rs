@@ -264,7 +264,9 @@ mod tests {
         super::set_marker(&marker, false).unwrap();
     }
 
-    /// A marker that cannot be checked counts as owed.
+    /// A marker that cannot be checked counts as owed. Windows reports a
+    /// path under a regular file as missing, so only Unix can make one.
+    #[cfg(unix)]
     #[test]
     fn an_unreadable_marker_is_owed() {
         let dir = tempfile::tempdir().unwrap();

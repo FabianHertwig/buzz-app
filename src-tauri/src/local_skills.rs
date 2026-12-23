@@ -203,8 +203,8 @@ mod tests {
         assert_eq!(listed[1].description, "Prose");
         assert_eq!(listed[1].display_path, "~/.claude/skills/write/SKILL.md");
         assert_eq!(
-            listed[1].path,
-            home.join(".claude/skills/write/SKILL.md").to_str().unwrap()
+            Path::new(&listed[1].path),
+            home.join(".claude/skills/write/SKILL.md")
         );
         assert!(skills(&["relative".into()], Some(&home), None).is_err());
         assert!(skills(

@@ -38,8 +38,27 @@ function loadSplit(scope: string | undefined, key: string) {
  * Each page owns its split. The preferred width is saved per community and
  * viewer workspace (`scope`) under the page's `name`, so it survives the dock
  * closing, page switches and restarts; without a scope it stays in memory.
+ *
+ * Built-in splits float their regions apart as flat cards: the container is
+ * marked `data-panel-cards`, and each region renders its own flat Panel.
  */
 export function usePanelSplit(
+  scope: string | undefined,
+  name: string,
+  defaultWidth?: number,
+  min = 316,
+  primary?: PrimarySizing,
+  mainMinRem?: number,
+) {
+  const split = useSplit(scope, name, defaultWidth, min, primary, mainMinRem);
+  const { ref } = split;
+  useLayoutEffect(() => {
+    ref.current?.toggleAttribute("data-panel-cards", true);
+  });
+  return split;
+}
+
+function useSplit(
   scope: string | undefined,
   name: string,
   defaultWidth?: number,
@@ -125,11 +144,8 @@ function PanelSplitHandle({
     const element = ref.current;
     if (!element) return;
     const root = element.ownerDocument.documentElement;
-    const measure = () => {
-      setAvailable(element.clientWidth);
+    const measureRootFontSize = () => {
       if (mainMinRem === undefined) return;
-      // The borderless board fills the query container that supplies 100cqw.
-      setContentWidth(element.getBoundingClientRect().width);
       const fontSize = getComputedStyle(root).fontSize;
       const pixels = fontSize.endsWith("px")
         ? Number.parseFloat(fontSize)
@@ -138,11 +154,29 @@ function PanelSplitHandle({
         Number.isFinite(pixels) && pixels > 0 ? pixels : DEFAULT_ROOT_FONT_SIZE,
       );
     };
-    measure();
-    const observer = new ResizeObserver(measure);
+    const measureSize = (entry?: ResizeObserverEntry) => {
+      const borderInline = entry?.borderBoxSize?.[0]?.inlineSize;
+      if (typeof borderInline === "number" && borderInline > 0) {
+        setAvailable(Math.round(borderInline));
+        if (mainMinRem !== undefined) setContentWidth(borderInline);
+        return;
+      }
+      setAvailable(element.clientWidth);
+      if (mainMinRem === undefined) return;
+      // The borderless board fills the query container that supplies 100cqw.
+      setContentWidth(element.getBoundingClientRect().width);
+    };
+    measureRootFontSize();
+    measureSize();
+    const observer = new ResizeObserver((entries) => measureSize(entries?.[0]));
     observer.observe(element);
     const appearanceObserver =
-      mainMinRem === undefined ? undefined : new MutationObserver(measure);
+      mainMinRem === undefined
+        ? undefined
+        : new MutationObserver(() => {
+            measureRootFontSize();
+            measureSize();
+          });
     appearanceObserver?.observe(root, {
       attributes: true,
       attributeFilter: ["style"],
@@ -196,7 +230,11 @@ function PanelSplitHandle({
 /** Attach ref to the layout container and render handle beside the secondary pane. */
 export type PanelSplit = ReturnType<typeof usePanelSplit>;
 
-/** Plugin layouts never share persistence keys with built-in page layouts. */
+/**
+ * Plugin layouts never share persistence keys with built-in page layouts, and
+ * keep their own region styling: they opt into floating cards by marking the
+ * container `data-panel-cards` themselves.
+ */
 export function usePluginPanelSplit(
   scope: string | undefined,
   name: string,
@@ -204,5 +242,5 @@ export function usePluginPanelSplit(
   min?: number,
   primary?: PrimarySizing,
 ) {
-  return usePanelSplit(scope, `plugin:${name}`, defaultWidth, min, primary);
+  return useSplit(scope, `plugin:${name}`, defaultWidth, min, primary);
 }

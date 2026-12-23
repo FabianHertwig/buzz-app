@@ -1,4 +1,6 @@
-import type { ActivityTurn } from "./activity";
+import { isStableArray } from "../../shared/freeze-array.ts";
+import type { ActivitySnapshot, ActivityTurn } from "./activity";
+import { activityRank, type LocalWork } from "./local-activity";
 import { activityRecords, type ActivityRecord } from "./activity-records";
 import { terminalOutcome } from "./observer";
 import { freshTurnTriggers, turnTriggerIds } from "./turn-triggers";
@@ -114,8 +116,95 @@ export function triggeredAgents(
       if (agents) agents.add(turn.agent);
       else index.set(key, new Set([turn.agent]));
     }
-  if (Object.isFrozen(turns)) turnTriggers.set(turns, index);
+  if (isStableArray(turns)) turnTriggers.set(turns, index);
   return index;
+}
+
+// Every mounted message asks about the same snapshot. Index only live
+// presentation here: transcript, outcome and Stop still use exact requests.
+const indicators = new WeakMap<ActivitySnapshot, ReadonlySet<string>>();
+export function ownsIndicator(
+  snapshot: ActivitySnapshot,
+  channelId: string,
+  agent: string,
+  id: string,
+) {
+  return indicatorKeys(snapshot).has(`${agent}\n${channelId}\n${id}`);
+}
+function indicatorKeys(snapshot: ActivitySnapshot) {
+  const cached = indicators.get(snapshot);
+  if (cached) return cached;
+  const owners = new Map<string, { key: string; rank: number }>();
+  function claim(
+    { agent, channelId }: LocalWork | ActivityTurn,
+    root: string,
+    id: string,
+    rank = 0,
+  ) {
+    const scope = `${agent}\n${channelId}\n${root}`;
+    const prior = owners.get(scope);
+    if (!prior || rank > prior.rank)
+      owners.set(scope, { key: `${agent}\n${channelId}\n${id}`, rank });
+  }
+  // A delivery can already be "working" while it waits to steer. Keep
+  // progress over an empty delivery. Routed siblings have distinct roots.
+  for (const row of snapshot.local ?? [])
+    if (row.state === "working" || row.state === "waiting")
+      claim(
+        row,
+        row.sourceRootId === null ? "" : row.threadRootId,
+        row.messageId,
+        activityRank(row),
+      );
+  // Signed roots separate conversations sharing a turn. Until the messages
+  // arrive, use the observed root or the turn itself. Confirmed flat chats
+  // share one scope per agent and channel across turns and pending claims.
+  for (const turn of snapshot.turns) {
+    if (turn.state !== "working" || turn.ambiguous) continue;
+    const flatScope =
+      !!turn.flat || owners.has(`${turn.agent}\n${turn.channelId}\n`);
+    if (turn.requests?.length) {
+      // A chat has no thread references. Its top-level messages can all
+      // steer one turn, so keep the latest trigger in turn sequence order.
+      // Keep signed thread roots when the turn spans threads.
+      const flat =
+        !turn.threadRootId &&
+        turn.requests.every(
+          (request) => request.threadRootId === request.messageId,
+        );
+      if (flat) {
+        const resolved = new Set(
+          turn.requests.map((request) => request.messageId),
+        );
+        const latest = (turn.triggerOrder ?? turn.triggeringEventIds)
+          ?.filter((id) => resolved.has(id))
+          .at(-1);
+        if (latest) claim(turn, flatScope ? "" : turn.turnId, latest, 1);
+      } else {
+        for (const request of turn.requests)
+          claim(
+            turn,
+            flatScope &&
+              !turn.threadRootId &&
+              request.threadRootId === request.messageId
+              ? ""
+              : request.threadRootId,
+            request.messageId,
+            1,
+          );
+      }
+    } else {
+      const id =
+        turn.pendingTrigger === undefined
+          ? turn.triggeringEventIds?.[0]
+          : turn.pendingTrigger;
+      if (id)
+        claim(turn, turn.threadRootId ?? (flatScope ? "" : turn.turnId), id);
+    }
+  }
+  const keys = new Set([...owners.values()].map(({ key }) => key));
+  if (Object.isFrozen(snapshot)) indicators.set(snapshot, keys);
+  return keys;
 }
 
 function anchoredTriggers(parsed: readonly Parsed[]) {
@@ -128,6 +217,145 @@ function anchoredTriggers(parsed: readonly Parsed[]) {
         ids.add(id);
   anchorTriggers.set(parsed, ids);
   return ids;
+}
+
+const isTerminal = (kind: string) =>
+  kind === "turn_completed" || kind === "turn_error" || kind === "agent_panic";
+
+type Records = ActivitySnapshot["records"];
+const noAnchors: Records = [];
+const requestEvidence = new WeakMap<
+  Records,
+  { channelId: string; records: Records }
+>();
+
+// Only anchors and terminal records determine request status, unless a
+// malformed or duplicate sequence makes a turn uncertain. In that case
+// compare all records. Inspect the same batch children as requestActivity.
+function statusRecords(records: Records, channelId: string): Records {
+  const cached = requestEvidence.get(records);
+  if (cached?.channelId === channelId) return cached.records;
+  // Once the raw starts have aged out, only the retained turns can
+  // associate a message. A batch may contain starts for several channels.
+  if (
+    !records.some(
+      ({ kind }) =>
+        kind === "turn_started" || kind === "turn_steered" || kind === "batch",
+    )
+  )
+    return noAnchors;
+  const status: Records[number][] = [];
+  const sequences = new Map<string, Set<number>>();
+  for (const record of records) {
+    const { agent } = record;
+    const parsed = parseRecord(
+      record,
+      agent,
+      channelId,
+      `${agent}\n${channelId}`,
+    );
+    let relevant = false;
+    for (const { value } of parsed) {
+      const { kind, turnId, seq } = value;
+      const key = `${agent}\n${turnId}`;
+      let seen = sequences.get(key);
+      if (!seen) {
+        seen = new Set();
+        sequences.set(key, seen);
+      }
+      if (!Number.isSafeInteger(seq) || seq < 0 || seen.has(seq))
+        return records;
+      seen.add(seq);
+      if (
+        kind === "turn_started" ||
+        kind === "turn_steered" ||
+        isTerminal(kind)
+      )
+        relevant = true;
+    }
+    if (relevant) status.push(record);
+  }
+  if (isStableArray(records))
+    requestEvidence.set(records, { channelId, records: status });
+  return status;
+}
+
+function sameEntries<T>(
+  before: readonly T[] = [],
+  after: readonly T[] = [],
+  matches?: (a: T, b: T) => boolean,
+) {
+  return (
+    before === after ||
+    (before.length === after.length &&
+      before.every((value, i) => {
+        const next = after[i];
+        return value === next || (next !== undefined && matches?.(value, next));
+      }))
+  );
+}
+
+// A heartbeat can advance a timestamp without changing request state.
+// The live preview and Stop controls still follow every step and route.
+const sameTurn = (a: ActivityTurn, b: ActivityTurn) =>
+  a.agent === b.agent &&
+  a.turnId === b.turnId &&
+  a.threadRootId === b.threadRootId &&
+  a.channelId === b.channelId &&
+  !!a.flat === !!b.flat &&
+  a.pendingTrigger === b.pendingTrigger &&
+  a.triggeringEventIds === b.triggeringEventIds &&
+  a.triggerOrder === b.triggerOrder &&
+  sameEntries(a.requests, b.requests) &&
+  a.ambiguous === b.ambiguous &&
+  a.state === b.state &&
+  a.outcome === b.outcome;
+
+// Local tool steps and action timestamps update the live preview. Publication
+// changes also affect which row owns a reply and when its transcript is ready.
+const sameLocalRequest = (a: LocalWork, b: LocalWork) =>
+  a.agent === b.agent &&
+  a.channelId === b.channelId &&
+  a.messageId === b.messageId &&
+  a.sourceRootId === b.sourceRootId &&
+  a.threadRootId === b.threadRootId &&
+  a.state === b.state &&
+  a.error === b.error &&
+  a.notice === b.notice &&
+  a.dismissed === b.dismissed &&
+  a.publishing === b.publishing &&
+  a.publishedMessageIds === b.publishedMessageIds;
+
+/** Only the evidence used by history groups and message-level request
+ * indicators. Readers of live steps, transcripts or controls need all changes. */
+export function sameRequestState(
+  before: ActivitySnapshot,
+  after: ActivitySnapshot,
+  channelId: string,
+) {
+  return (
+    before === after ||
+    (before.status === after.status &&
+      before.trimmed === after.trimmed &&
+      !!before.turnsTrimmed === !!after.turnsTrimmed &&
+      sameEntries(before.declined, after.declined) &&
+      sameEntries(
+        before.local,
+        after.local,
+        (a, b) =>
+          sameLocalRequest(a, b) &&
+          // A first step can transfer the indicator between busy deliveries.
+          (!!a.step === !!b.step ||
+            ownsIndicator(before, channelId, a.agent, a.messageId) ===
+              ownsIndicator(after, channelId, b.agent, b.messageId)),
+      ) &&
+      sameEntries(before.turns, after.turns, sameTurn) &&
+      (before.records === after.records ||
+        sameEntries(
+          statusRecords(before.records, channelId),
+          statusRecords(after.records, channelId),
+        )))
+  );
 }
 
 // requestWork asks every agent about the same request, and never mutates it.
@@ -262,10 +490,7 @@ export function requestActivity(
     // The lifecycle owner latches the first admitted terminal frame in receipt
     // order, not the largest seq. A later error must not rewrite an earlier end.
     const end = turn.find(
-      (item) =>
-        ["turn_completed", "turn_error", "agent_panic"].includes(
-          item.value.kind,
-        ) && admitted(item),
+      (item) => isTerminal(item.value.kind) && admitted(item),
     );
     if (end && end.value.seq >= start.value.seq)
       terminal.set(

@@ -9,8 +9,12 @@ import type {
   SessionUsage,
   UsageObservation,
 } from "../../features/agents/service";
-import { withRevision } from "../../features/agents/session-usage";
-import type { Pi } from "./pi";
+import {
+  limited,
+  reportUsage,
+  withRevision,
+} from "../../features/agents/session-usage";
+import type { Pi, PiAnswer } from "./pi";
 import type { PiEntry } from "./transcript";
 
 type Json = Record<string, unknown>;
@@ -21,6 +25,8 @@ type Place = Readonly<{
   channelId?: string;
   community?: true;
   root?: string;
+  /** The gateway/launcher session id saved beside this conversation, when present. */
+  launcherSessionId?: string;
   /** When it was last active; absent for a standalone turn's conversation,
    * which is read whatever its age. */
   at?: number;
@@ -59,6 +65,34 @@ function title(entries: readonly PiEntry[]) {
     ?.trim();
 }
 
+/** The model request an answer came from. */
+const answerUsage = (
+  message: PiAnswer,
+  usage: Json,
+  at: number,
+): UsageObservation => {
+  const cost = count(object(usage.cost)?.total);
+  return {
+    ...(message.responseId ? { requestId: message.responseId } : {}),
+    at,
+    model: message.model || "pi",
+    tokens: Object.fromEntries(
+      TOKENS.flatMap((key) => {
+        const value = count(usage[key]);
+        return value === undefined ? [] : [[key, value]];
+      }),
+    ),
+    // pi-ai prices a model it has no rates for at 0: that is unknown.
+    ...(cost ? { cost: { usd: cost, source: "pi" } } : {}),
+  };
+};
+
+/** Reports the request behind `agent`'s newest answer. */
+export function reportAnswer(agent: string, message: PiAnswer) {
+  const usage = object(message.usage);
+  if (usage) reportUsage(agent, answerUsage(message, usage, Date.now()));
+}
+
 /** A conversation's model requests, its entries oldest first, and Pi's
  * totals of them by `<provider>/<model>`. pi-ai counts a request's input
  * without its cached part, and prices the models it knows. A request with no
@@ -89,19 +123,7 @@ export function conversationUsage(
           (sum[name] ?? 0) +
           ((name === "cost" ? cost : count(usage[name])) ?? 0);
       answered.set(key, sum);
-      observations.push({
-        ...(message.responseId ? { requestId: message.responseId } : {}),
-        at: message.timestamp ?? 0,
-        model: message.model || "pi",
-        tokens: Object.fromEntries(
-          TOKENS.flatMap((key) => {
-            const value = count(usage[key]);
-            return value === undefined ? [] : [[key, value]];
-          }),
-        ),
-        // pi-ai prices a model it has no rates for at 0: that is unknown.
-        ...(cost ? { cost: { usd: cost, source: "pi" } } : {}),
-      });
+      observations.push(answerUsage(message, usage, message.timestamp ?? 0));
     }
   if (!times.length) return undefined;
   const lastAt = Math.max(...times);
@@ -141,6 +163,9 @@ export function conversationUsage(
     : place.channelId;
   return {
     id: String(place.conversation),
+    ...(place.launcherSessionId
+      ? { launcherSessionId: place.launcherSessionId }
+      : {}),
     ...(origin ? { channelId: origin } : {}),
     ...(!community && place.root ? { root: place.root } : {}),
     ...(asked ? { title: asked } : {}),
@@ -172,6 +197,9 @@ async function entries(
   return found.reverse();
 }
 
+/** Conversations read at once. */
+const READS = 4;
+
 /** The agent's Buzz conversations, and conversations of its standalone turns,
  * used since `since`. A conversation's
  * requests follow the newest message it was shown. */
@@ -183,19 +211,24 @@ export async function readUsage(
   signal: AbortSignal,
 ): Promise<SessionUsage[]> {
   const found: SessionUsage[] = [];
-  for (const place of places) {
-    if (place.at !== undefined && place.at < since) continue;
-    // Totals first: an answer recorded between the reads is then in the
-    // entries, not counted as a request without one.
-    const { models } = await pi.request<{ models: Record<string, unknown> }>(
-      "recorded",
-      { agent, conversation: place.conversation },
-    );
-    signal.throwIfAborted();
-    const read = await entries(pi, agent, place.conversation, signal);
-    const session = conversationUsage(read, place, models);
-    if (session && session.lastAt >= since)
-      found.push(await withRevision(session));
-  }
+  const reading = limited(READS);
+  await Promise.all(
+    places.map((place) =>
+      reading(async () => {
+        if (place.at !== undefined && place.at < since) return;
+        signal.throwIfAborted();
+        // Totals first: an answer recorded between the reads is then in the
+        // entries, not counted as a request without one.
+        const { models } = await pi.request<{
+          models: Record<string, unknown>;
+        }>("recorded", { agent, conversation: place.conversation });
+        signal.throwIfAborted();
+        const read = await entries(pi, agent, place.conversation, signal);
+        const session = conversationUsage(read, place, models);
+        if (session && session.lastAt >= since)
+          found.push(await withRevision(session));
+      }),
+    ),
+  );
   return found.sort((a, b) => b.lastAt - a.lastAt);
 }

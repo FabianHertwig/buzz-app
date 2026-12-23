@@ -7,10 +7,13 @@ export type FixtureChoice = {
   name: string;
   label?: string;
   aliases?: string[];
+  username?: string;
   member: boolean;
   agent?: boolean;
+  offered?: boolean;
   elsewhere?: string;
   owned?: boolean;
+  attested?: boolean;
   managed?: boolean;
 };
 export type MentionConformance = {
@@ -84,10 +87,12 @@ export function fixtureChoice(choice: FixtureChoice): MentionChoice {
     recipient: { pubkey: choice.pubkey, name: choice.name },
     label: choice.label ?? choice.name,
     aliases: choice.aliases ?? [choice.name],
+    ...(choice.username ? { username: choice.username } : {}),
     member: choice.member,
     agent: !!choice.agent,
     ...(choice.elsewhere ? { elsewhere: choice.elsewhere } : {}),
     owned: !!choice.owned,
+    ...(choice.attested ? { attested: true as const } : {}),
     managed: !!choice.managed,
   };
 }

@@ -9,7 +9,7 @@ test.use({ productionBroker: true, historyCounts: { alpha: 1, beta: 1 } });
 test("relay reads recover automatically after the network returns", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   let offline = false;
   // This tests reads, not read-state publication. A read-state save that
   // fires after the network returns but before the live socket reattaches is
@@ -24,7 +24,12 @@ test("relay reads recover automatically after the network returns", async ({
     const { pathname } = new URL(url);
     const refused =
       offline || (slept && pathname.endsWith("/read-state-publish"));
-    if (!refused || pathname.endsWith("/session")) return route.fallback();
+    if (
+      !refused ||
+      pathname.endsWith("/session") ||
+      pathname.endsWith("/verify-signatures")
+    )
+      return route.fallback();
     app.report.relayFailures.push(url);
     // The same shape the session treats as a channel's timeline head.
     if (
@@ -69,10 +74,10 @@ test("relay reads recover automatically after the network returns", async ({
     "alpha",
     Array.from({ length: 500 }, () => missed),
   );
-  const notice = page.getByRole("dialog", {
-    name: "Buzz is having trouble connecting",
-    exact: true,
-  });
+  // The whole network is down, so the sidebar says it of its roster too.
+  const notice = page
+    .getByRole("region", { name: "Alpha" })
+    .locator("[data-recovery-notice]");
   // Wait for the channel's catch-up read to meet the outage. An earlier
   // failure, such as presence or another community's read, can recover once
   // the broker's own relay socket returns, and jumping the clock on it would
@@ -82,9 +87,16 @@ test("relay reads recover automatically after the network returns", async ({
   await expect(notice).toHaveCount(0);
   await page.clock.fastForward(30_000);
   await expect(notice).toBeVisible();
-  await expect(notice).toContainText("Retrying automatically.");
-  // It is the one report: no button, no strip above the composer and no
-  // failed read repeated in the timeline or panels.
+  await expect(notice).toHaveText(
+    "Buzz is having trouble connecting. Retrying automatically.",
+  );
+  await expect(
+    page.getByRole("status").filter({
+      hasText: "Buzz is having trouble connecting. Retrying automatically.",
+    }),
+  ).toHaveCount(1);
+  // It is the one report: no button to retry and no failed read repeated in
+  // the timeline or panels.
   await expect(page.getByRole("button", { name: /Retry/ })).toHaveCount(0);
   await expect(
     page.getByRole("status", { name: "Live updates limited" }),
@@ -97,7 +109,6 @@ test("relay reads recover automatically after the network returns", async ({
   ).toBeVisible();
   // Fully on screen, after its entrance.
   await expect(notice).toBeInViewport({ ratio: 1 });
-  await page.screenshot({ path: testInfo.outputPath("offline.png") });
   // It leaves the composer and Send usable.
   await composer.fill("Draft while offline");
   await page
@@ -118,5 +129,4 @@ test("relay reads recover automatically after the network returns", async ({
     page.getByRole("textbox", { name: "Message #Beta", exact: true }),
   ).toBeVisible();
   await expect(page.getByText("primary beta message 0")).toBeVisible();
-  await page.screenshot({ path: testInfo.outputPath("recovered.png") });
 });

@@ -34,23 +34,58 @@ export function LiveStatus({
     diagnostics ? undefined : recovery,
   );
   const focused = useRef(false);
-  const snapshot = useSyncExternalStore(
-    live.subscribe,
-    live.snapshot,
-    live.snapshot,
-  );
-  const route = channelId
-    ? snapshot.routes.find((route) => route.channelId === channelId)
+  const showDiagnostics = diagnosticsAvailable && diagnostics;
+  const readLive = () => {
+    const snap = live.snapshot();
+    if (showDiagnostics) return snap;
+    if (
+      snap.status === "connected" &&
+      !snap.error &&
+      !snap.roster.error &&
+      snap.roster.state === "verified" &&
+      !partialRoster
+    ) {
+      const head = snap.heads.find((h) => h.channelId === channelId);
+      const headOk =
+        !head ||
+        (!head.error && head.state !== "error" && head.state !== "pending");
+      if (headOk) {
+        let routesOk = true;
+        for (const r of snap.routes) {
+          if (r.channelId && r.channelId !== channelId) continue;
+          if (
+            r.error !== undefined ||
+            r.status === "error" ||
+            r.status === "limited" ||
+            r.status === "pending"
+          ) {
+            routesOk = false;
+            break;
+          }
+        }
+        if (routesOk) return null;
+      }
+    }
+    return snap;
+  };
+  const snapshot = useSyncExternalStore(live.subscribe, readLive, readLive);
+  const route =
+    snapshot && channelId
+      ? snapshot.routes.find((route) => route.channelId === channelId)
+      : undefined;
+  const head = snapshot
+    ? snapshot.heads.find((head) => head.channelId === channelId)
     : undefined;
-  const head = snapshot.heads.find((head) => head.channelId === channelId);
-  const globals = snapshot.routes.filter((route) => !route.channelId);
+  const globals = snapshot
+    ? snapshot.routes.filter((route) => !route.channelId)
+    : [];
   const relevant = [...(route ? [route] : []), ...globals];
   const recovering = relevant.filter((route) => {
     const quota = /^rate-limited: quota exceeded; retry in (\d+)s$/.exec(
       route.error ?? "",
     );
     return (
-      snapshot.status === "connected" &&
+      snapshot?.status === "connected" &&
       route.status === "pending" &&
       quota !== null &&
       Number(quota[1]) <= 60
@@ -61,20 +96,21 @@ export function LiveStatus({
   const actionable = relevant.filter((route) => !recovering.includes(route));
   const routeError = actionable.find((route) => route.error)?.error;
   const error =
-    snapshot.error ?? snapshot.roster.error ?? head?.error ?? routeError;
+    snapshot?.error ?? snapshot?.roster.error ?? head?.error ?? routeError;
   const incompleteRoster =
-    partialRoster && snapshot.roster.state === "verified";
+    !!snapshot && partialRoster && snapshot.roster.state === "verified";
   // An issue that is not one of the passive notices (capacity, partial roster).
   const blocking =
-    ["unavailable", "retrying", "error"].includes(snapshot.status) ||
-    (snapshot.error ?? snapshot.roster.error ?? head?.error) !== undefined ||
-    actionable.some(
-      (route) =>
-        route.status === "error" ||
-        (route.status !== "limited" && route.error !== undefined),
-    ) ||
-    head?.state === "error" ||
-    ["error", "deferred"].includes(snapshot.roster.state);
+    !!snapshot &&
+    (["unavailable", "retrying", "error"].includes(snapshot.status) ||
+      (snapshot.error ?? snapshot.roster.error ?? head?.error) !== undefined ||
+      actionable.some(
+        (route) =>
+          route.status === "error" ||
+          (route.status !== "limited" && route.error !== undefined),
+      ) ||
+      head?.state === "error" ||
+      ["error", "deferred"].includes(snapshot.roster.state));
   const issue =
     blocking ||
     actionable.some((route) => route.status === "limited") ||
@@ -84,10 +120,10 @@ export function LiveStatus({
     : (error ??
       (incompleteRoster
         ? "Some channels are missing from the current roster."
-        : ["error", "deferred"].includes(snapshot.roster.state)
+        : snapshot && ["error", "deferred"].includes(snapshot.roster.state)
           ? "Channel list needs refreshing."
           : "Live updates are unavailable."));
-  const settled = liveRecoveryStatus(snapshot) === "settled";
+  const settled = !snapshot || liveRecoveryStatus(snapshot) === "settled";
   // Startup, bounded automatic quota recovery and recovery before its notice
   // delay do not need user attention.
   const quiet = !issue || (retrying && !settled);
@@ -95,6 +131,7 @@ export function LiveStatus({
   // denial or a sign-in failure. Capacity and a partial roster stay passive.
   // A failure that recovery skips keeps an explicit retry.
   const failed =
+    !!snapshot &&
     !quiet &&
     settled &&
     (snapshot.status === "error" ||
@@ -109,10 +146,11 @@ export function LiveStatus({
   // it, and a passive notice never offers Retry.
   const [held, setHeld] = useState<{ channelId?: string; reason: string }>();
   const attempting =
-    snapshot.status === "connecting" ||
-    snapshot.roster.state === "pending" ||
-    head?.state === "pending" ||
-    relevant.some((route) => route.status === "pending");
+    !!snapshot &&
+    (snapshot.status === "connecting" ||
+      snapshot.roster.state === "pending" ||
+      head?.state === "pending" ||
+      relevant.some((route) => route.status === "pending"));
   const holding =
     !failed &&
     !settled &&
@@ -148,7 +186,7 @@ export function LiveStatus({
       );
     },
   };
-  if (diagnosticsAvailable && diagnostics) {
+  if (showDiagnostics && snapshot) {
     const connecting =
       snapshot.status === "connecting" ||
       (channelId && route?.status !== "live") ||

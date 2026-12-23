@@ -100,19 +100,25 @@ export function WorkflowDeletionNotices({
           )
             return null;
           const rejected = operation.outcome === "rejected";
+          const checking = !rejected && snapshot.status === "loading";
           const name = readWorkflowDocumentFields(definition?.yaml ?? "").name;
           return (
             <ToastNotice
               key={operation.eventId}
+              tone={checking ? "info" : "error"}
               title={
                 rejected
                   ? `Couldn't delete ${name || "workflow"}`
-                  : `Couldn't confirm deletion${name ? ` of ${name}` : ""}`
+                  : checking
+                    ? "Checking saved workflow"
+                    : `Couldn't confirm deletion${name ? ` of ${name}` : ""}`
               }
               description={
                 rejected
                   ? "Check the workflow and try again from its menu."
-                  : "Check saved configuration before deleting again. Work already running may continue."
+                  : checking
+                    ? "Waiting for saved configuration."
+                    : "Check saved configuration before deleting again. Work already running may continue."
               }
             >
               <Button

@@ -1,6 +1,7 @@
-import { byteSize } from "./budget";
+import { cachedByteSize } from "./budget";
 import type { EventData, ReadFilter, RelayEvent } from "./events";
 import type { Delivery, OutgoingEvent } from "./outbox";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export type VisibleEvent = EventData &
   Readonly<{ delivery?: Delivery; error?: string | undefined }>;
@@ -38,6 +39,24 @@ export function matchesEvent(event: EventData, filter: ReadFilter): boolean {
       ),
   );
 }
+
+function newestFirst(a: EventData, b: EventData): number {
+  return b.created_at - a.created_at || a.id.localeCompare(b.id);
+}
+
+function isNewestFirst(values: readonly EventData[]): boolean {
+  let next: EventData | undefined;
+  // A new local event is appended before sorting and is often newest.
+  for (let index = values.length - 1; index >= 0; index--) {
+    const current = values[index];
+    // With non-finite times, neighboring comparisons cannot establish order.
+    if (!current || !Number.isFinite(current.created_at)) return false;
+    if (next && newestFirst(current, next) > 0) return false;
+    next = current;
+  }
+  return true;
+}
+
 /** A single merge rule for finite reads and subscribed filtered views. */
 export function projectEvents(
   remote: readonly RelayEvent[],
@@ -65,11 +84,10 @@ export function projectEvents(
     filters.every(
       (filter) =>
         filter.search === undefined && filter.feed_types === undefined,
-    )
+    ) &&
+    !isNewestFirst(values)
   )
-    values.sort(
-      (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
-    );
+    values.sort(newestFirst);
   const old = new Map(previous.map((event) => [event.id, event]));
   const next = values.map((event) => {
     const existing = old.get(event.id);
@@ -82,7 +100,7 @@ export function projectEvents(
   return next.length === previous.length &&
     next.every((event, index) => event === previous[index])
     ? previous
-    : Object.freeze(next);
+    : freezeArray(next);
 }
 
 /** Bounded retained evidence for owned views; eviction is chronological, not response-arrival order. */
@@ -91,11 +109,11 @@ export function retainEvents(
 ): readonly RelayEvent[] {
   const unique = [
     ...new Map(events.map((event) => [event.id, event])).values(),
-  ].sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
+  ].sort(newestFirst);
   const retained: RelayEvent[] = [];
   let bytes = 0;
   for (const event of unique) {
-    const size = byteSize(event);
+    const size = cachedByteSize(event);
     if (bytes + size > 8 * 1024 * 1024 || retained.length >= 2000) break;
     retained.push(event);
     bytes += size;

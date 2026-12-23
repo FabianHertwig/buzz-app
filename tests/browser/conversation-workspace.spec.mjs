@@ -1,5 +1,6 @@
 import { test, expect } from "./fixture.mjs";
 import { anchor, expectAnchor, open, settle, wheel } from "./timeline.mjs";
+import { hoverMessage } from "./message-actions.mjs";
 
 test.use({
   pluginFixtures: true,
@@ -363,6 +364,7 @@ test.describe("trailing card", () => {
     page,
     app,
   }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await open(page, app);
     const region = history(page);
     await select(page, { channelId: "alpha", trailing: "long" });
@@ -387,6 +389,7 @@ test.describe("trailing card", () => {
     page,
     app,
   }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await open(page, app);
     const region = history(page);
     await select(page, { channelId: "alpha", trailing: "short" });
@@ -511,7 +514,6 @@ test.describe("trailing card", () => {
     page,
     app,
   }) => {
-    await page.emulateMedia({ reducedMotion: "reduce" });
     await open(page, app);
     const region = history(page);
     await select(page, { channelId: "alpha", trailing: "long" });
@@ -766,5 +768,469 @@ test.describe("trailing card", () => {
       await jump(page).click();
       await expectRest(page, region);
     });
+  });
+});
+
+test.describe("reply hold", () => {
+  // Sending signs in the broker.
+  test.use({ productionBroker: true });
+
+  const hold = (page, held) =>
+    page.evaluate((held) => window.fixtureReplyHold(held), held);
+  const textbox = (page, name) =>
+    page.getByRole("textbox", { name: `Message #${name}`, exact: true });
+  const form = (page) =>
+    page
+      .locator("form[data-message-composer]")
+      .filter({ visible: true })
+      .first();
+  const sendButton = (page) =>
+    form(page).getByRole("button", { name: "Send message" });
+
+  const go = (page, ...targets) =>
+    page.evaluate((targets) => {
+      let opened;
+      for (const params of targets)
+        opened = window.fixtureNavigation.open({
+          version: 1,
+          kind: "page",
+          pluginId: "fixture.session",
+          pageId: "reader",
+          route: { version: 1, params },
+        });
+      return opened;
+    }, targets);
+
+  test("a nested reader keeps its own draft and waits for both holds before typing or sending", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    await select(page, {
+      channelId: "alpha",
+      hold: true,
+      embeddedChannel: "beta",
+    });
+    const outer = textbox(page, "Alpha");
+    const inner = textbox(page, "Beta");
+    const send = page
+      .locator("form[data-message-composer]")
+      .filter({ has: inner })
+      .getByRole("button", { name: "Send message" });
+    const sent = () =>
+      app.report.publications.filter(({ event }) => event.kind === 9).length;
+    const before = sent();
+    await outer.fill("Outer draft");
+    await inner.pressSequentially("Inner draft");
+    await inner.press("Enter");
+    await expect(send).toBeDisabled();
+    await page.getByRole("button", { name: "Confirm reader" }).click();
+    await inner.pressSequentially(" pending");
+    await inner.press("Enter");
+    await expect(send).toBeDisabled();
+    await expect(inner).toHaveJSProperty("value", "Inner draft pending");
+    expect(app.report.typingPublications).toEqual([]);
+    expect(sent()).toBe(before);
+    await hold(page, false);
+    await expect(outer).toHaveJSProperty("value", "Outer draft");
+    await expect(inner).toHaveJSProperty("value", "Inner draft pending");
+    await inner.pressSequentially(" now");
+    await expect
+      .poll(() => app.report.typingPublications.length)
+      .toBeGreaterThan(0);
+    await send.click();
+    await expect.poll(sent).toBe(before + 1);
+    await expect(outer).toHaveJSProperty("value", "Outer draft");
+  });
+
+  test("a held workspace takes typing, sends nothing, and adds it to the saved draft on release", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const region = history(page);
+    const alpha = textbox(page, "Alpha");
+    const reply = page.getByRole("textbox", { name: /reply/i });
+    await alpha.fill("Saved draft");
+    await alpha.evaluate((el) => el.setSelectionRange(0, 5));
+    await alpha.press("ControlOrMeta+b");
+    await expect(alpha.locator("strong")).toHaveText("Saved");
+
+    await select(page, { channelId: "alpha", hold: true });
+    await expect(region.locator("[data-message-id]").first()).toBeVisible();
+    // Held typing starts apart from the saved draft.
+    await expect(alpha).toHaveJSProperty("value", "");
+    await alpha.pressSequentially("Typed while held");
+    await expect(sendButton(page)).toBeDisabled();
+    // A release carries only text, so files wait for it.
+    const attach = form(page).getByRole("button", {
+      name: "Attach files",
+      exact: true,
+    });
+    await expect(attach).toBeDisabled();
+    await alpha.press("Enter");
+    // A thread the page opens beside it is held too.
+    await openReplyTab(app, region);
+    await reply.fill("Thread words");
+    await reply.press("Enter");
+    await expect(reply).toHaveJSProperty("value", "Thread words");
+    await page
+      .getByRole("tab", { name: "Transcript fixture", exact: true })
+      .click();
+    await alpha.click();
+    await expect(region.getByText("Typed while held")).toHaveCount(0);
+
+    await hold(page, false);
+    const merged = "Saved draft\n\nTyped while held";
+    await expect(alpha).toHaveJSProperty("value", merged);
+    await expect(alpha.locator("strong")).toHaveText("Saved");
+    await expect(alpha).toBeFocused();
+    await expect(sendButton(page)).toBeEnabled();
+    await expect(attach).toBeEnabled();
+    // Another hold carries its own text once; a remount adds nothing twice.
+    await hold(page, true);
+    await expect(alpha).toHaveJSProperty("value", "");
+    await alpha.pressSequentially("Held again");
+    await hold(page, false);
+    const twice = `${merged}\n\nHeld again`;
+    await expect(alpha).toHaveJSProperty("value", twice);
+    await select(page, { channelId: "beta" });
+    await select(page, { channelId: "alpha" });
+    await expect(alpha).toHaveJSProperty("value", twice);
+    await alpha.press("Enter");
+    await expect(region.getByText("Typed while held")).toBeInViewport();
+  });
+
+  test("held text follows its task to the confirmed target and never shows elsewhere", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const alpha = textbox(page, "Alpha");
+    const beta = textbox(page, "Beta");
+    await alpha.fill("Alpha saved");
+    await select(page, { channelId: "beta" });
+    await beta.fill("Beta saved");
+
+    await select(page, { channelId: "alpha", hold: true });
+    await alpha.fill("Moving words");
+    // The task moves to Beta and switches rapidly while still held.
+    await select(page, { channelId: "beta", hold: true });
+    await expect(beta).toHaveJSProperty("value", "Moving words");
+    await expect(sendButton(page)).toBeDisabled();
+    expect(
+      await go(
+        page,
+        { channelId: "alpha", hold: true },
+        { channelId: "beta", hold: true },
+      ),
+    ).toEqual({ status: "opened" });
+    await expect(beta).toHaveJSProperty("value", "Moving words");
+    await hold(page, false);
+    await expect(beta).toHaveJSProperty("value", "Beta saved\n\nMoving words");
+    await expect(beta).toBeFocused();
+    // The old target keeps only its own draft.
+    await select(page, { channelId: "alpha" });
+    await expect(alpha).toHaveJSProperty("value", "Alpha saved");
+
+    // A denied target shows no composer; another item never sees the text.
+    await hold(page, true);
+    await alpha.fill("Unconfirmed");
+    await select(page, { channelId: "revoked" });
+    await expect(
+      page.getByText("This conversation is no longer available."),
+    ).toBeVisible();
+    await expect(
+      page.locator("form[data-message-composer]:visible"),
+    ).toHaveCount(0);
+    await select(page, { channelId: "alpha", item: "other" });
+    await expect(alpha).toHaveJSProperty("value", "");
+    await expect(sendButton(page)).toBeDisabled();
+    await hold(page, false);
+    await expect(alpha).toHaveJSProperty("value", "Alpha saved");
+    // The original item gets it back when it holds again.
+    await hold(page, true);
+    await select(page, { channelId: "alpha" });
+    await expect(alpha).toHaveJSProperty("value", "Unconfirmed");
+    await expect(sendButton(page)).toBeDisabled();
+  });
+
+  test("a release keeps a pinned transcript at its end and an earlier reader in place", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const region = history(page);
+    await select(page, { channelId: "alpha", hold: true });
+    await expect(region.locator("[data-message-id]").first()).toBeVisible();
+    await expectBottom(page, region);
+    // The release remounts the composer, which can clamp the history short.
+    await hold(page, false);
+    await expectBottom(page, region);
+
+    await hold(page, true);
+    await readEarlier(page, region);
+    await settle(page, region);
+    const reading = await anchor(page);
+    await hold(page, false);
+    await settle(page, region);
+    await expectAnchor(page, reading);
+    expect(await gap(region)).toBeGreaterThan(200);
+  });
+
+  test("a release keeps a short scroll's distance from the end", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const region = history(page);
+    await select(page, { channelId: "alpha", hold: true });
+    await expect(region.locator("[data-message-id]").first()).toBeVisible();
+    await expectBottom(page, region);
+    // Near enough to follow new messages, but still the reader's choice.
+    await region.hover();
+    await wheel(page, -40, region);
+    await settle(page, region);
+    const near = await gap(region);
+    expect(near).toBeGreaterThan(8);
+    expect(near).toBeLessThan(80);
+    await hold(page, false);
+    await settle(page, region);
+    expect(Math.abs((await gap(region)) - near)).toBeLessThan(2);
+  });
+  test.describe("in a thread", () => {
+    // Enough replies that the thread overflows its view.
+    test.use({ exactMessages: true });
+
+    test("a release keeps a pinned thread at its end", async ({
+      page,
+      app,
+    }) => {
+      await open(page, app);
+      const region = thread(page);
+      await select(page, {
+        channelId: "alpha",
+        threadId: app.exact.root.id,
+        hold: true,
+      });
+      await expect(region.locator("[data-message-id]").first()).toBeVisible();
+      await expectBottom(page, region);
+      // The release remounts the composer, which can clamp the thread short.
+      await hold(page, false);
+      await settle(page, region);
+      await expectBottom(page, region);
+    });
+
+    test.describe("with your agent's latest details", () => {
+      test.use({ agentMessageDeletion: true });
+
+      test("a release that grows the composer shows them from their start", async ({
+        page,
+        app,
+      }) => {
+        await open(page, app);
+        const root = app.exact.root.id;
+        const region = thread(page);
+        // A saved draft the release brings back makes the composer taller.
+        await select(page, { channelId: "alpha", threadId: root });
+        const input = page.getByRole("textbox", { name: /reply/i });
+        await input.fill("One\nTwo\nThree\nFour\nFive\nSix");
+        await select(page, { channelId: "alpha", threadId: root, hold: true });
+        await expect(input).toHaveJSProperty("value", "");
+        await expectBottom(page, region);
+        // The agent's reply arrives while held and opens on its own, in a view
+        // tall enough to show it to its end.
+        const viewport = page.viewportSize();
+        await page.setViewportSize({ width: viewport.width, height: 1400 });
+        await expectBottom(page, region);
+        const filler = "More of the write-up follows here. ".repeat(12);
+        const details = app.signOwnerAgent({
+          kind: 9,
+          content: `Held brief\n\n${`${filler}\n\n`.repeat(4)}Held ending`,
+          created_at: Math.floor(Date.now() / 1000),
+          tags: [
+            ["h", "alpha"],
+            ["audience", "details"],
+            ["e", root, "", "root"],
+            ["e", root, "", "reply"],
+          ],
+        });
+        app.relay.publish("primary", details);
+        const reply = region.locator(`[data-message-id="${details.id}"]`);
+        await expect(
+          reply.getByRole("button", { name: "Show less", exact: true }),
+        ).toBeVisible();
+        // Leave the view a little taller than the open details.
+        const { height, view } = await reply.evaluate((row) => ({
+          height: row.getBoundingClientRect().height,
+          view: row.closest('[aria-label="Thread messages"]').clientHeight,
+        }));
+        await page.setViewportSize({
+          width: viewport.width,
+          height: Math.ceil(1400 + height + 30 - view),
+        });
+        await expectBottom(page, region);
+        await hold(page, false);
+        await expect(input).toHaveJSProperty(
+          "value",
+          "One\nTwo\nThree\nFour\nFive\nSix",
+        );
+        await settle(page, region);
+        await expect(
+          reply.getByText("Held brief", { exact: true }),
+        ).toBeInViewport();
+        await expect(reply.getByText("Held ending")).not.toBeInViewport();
+      });
+    });
+  });
+  test("held text reaches a moved thread whose composer mounts after the release", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app, { cold: true });
+    const from = app.histories
+      .get("primary/alpha")
+      .find((row) => row.content === "Thread root 0");
+    // Beta was never opened, so no cached history can mount B's composer early.
+    const to = app.histories.get("primary/beta")[0];
+    const reply = page.locator(
+      '[aria-label="Reply to thread"][role="textbox"]',
+    );
+    const views = () =>
+      page.evaluate(() =>
+        Object.fromEntries(
+          Object.keys(localStorage)
+            .filter((key) => key.startsWith("buzz-view.v1:"))
+            .map((key) => [JSON.parse(key.slice(13))[1], localStorage[key]]),
+        ),
+      );
+    // Thread B already has a saved draft with formatting.
+    await textbox(page, "Alpha").fill("Alpha saved");
+    await expect.poll(async () => (await views())["draft:alpha"]).toBeTruthy();
+    await page.evaluate((root) => {
+      const key = Object.keys(localStorage).find((key) =>
+        key.endsWith(',"draft:alpha"]'),
+      );
+      const [scope] = JSON.parse(key.slice(13));
+      localStorage.setItem(
+        `buzz-view.v1:${JSON.stringify([scope, `draft:beta:thread:${root}`])}`,
+        JSON.stringify({
+          text: "B saved",
+          recipients: [],
+          document: {
+            version: 1,
+            content: {
+              type: "doc",
+              content: [
+                {
+                  type: "paragraph",
+                  content: [
+                    { type: "text", text: "B", marks: [{ type: "bold" }] },
+                    { type: "text", text: " saved" },
+                  ],
+                },
+              ],
+            },
+          },
+        }),
+      );
+    }, to.id);
+
+    await select(page, { channelId: "alpha", threadId: from.id, hold: true });
+    await reply.pressSequentially("Moving words");
+    await expect(sendButton(page)).toBeDisabled();
+    // Thread B's root read finishes only after the page confirms it.
+    let arrive;
+    const arrived = new Promise((resolve) => {
+      arrive = resolve;
+    });
+    let asked;
+    const asking = new Promise((resolve) => {
+      asked = resolve;
+    });
+    await page.route("**/api/relay/primary/query", async (route) => {
+      if (
+        route
+          .request()
+          .postDataJSON()
+          .some((filter) => filter.ids?.includes(to.id))
+      ) {
+        asked();
+        await arrived;
+      }
+      await route.continue().catch(() => {});
+    });
+    // One render moves the target and releases the hold.
+    await select(page, { channelId: "beta", threadId: to.id });
+    await asking;
+    await expect(reply).toHaveCount(0);
+    arrive();
+    await expect(reply).toHaveJSProperty("value", "B saved\n\nMoving words");
+    await expect(reply.locator("strong")).toHaveText("B");
+    await expect(reply).toBeFocused();
+    await expect(sendButton(page)).toBeEnabled();
+    const saved = await views();
+    expect(
+      Object.keys(saved).filter((key) => key.startsWith("reply-hold:")),
+    ).toEqual([]);
+    expect(saved["draft:alpha"]).not.toContain("Moving words");
+    expect(saved[`draft:alpha:thread:${from.id}`] ?? "").not.toContain(
+      "Moving words",
+    );
+    // Opening it again adds nothing twice.
+    await select(page, { channelId: "alpha" });
+    await select(page, { channelId: "beta", threadId: to.id });
+    await expect(reply).toHaveJSProperty("value", "B saved\n\nMoving words");
+  });
+  test("a held thread publishes no typing and offers no Send to channel until release", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const root = app.histories
+      .get("primary/alpha")
+      .find((row) => row.content === "Thread root 0");
+    const mine = app.reply(root.id, true);
+    const reply = page.getByRole("textbox", {
+      name: "Reply to thread",
+      exact: true,
+    });
+    const row = page.locator(`[data-message-id="${mine.id}"]`).last();
+    const sendToChannel = page.getByRole("menuitem", {
+      name: "Send to channel",
+      exact: true,
+    });
+    const menu = async () => {
+      await hoverMessage(row);
+      await row
+        .getByRole("button", { name: "More message actions", exact: true })
+        .click();
+      await expect(
+        page.getByRole("menuitem", { name: "Copy message", exact: true }),
+      ).toBeVisible();
+    };
+    const sent = () =>
+      app.report.publications.filter(({ event }) => event.kind === 9).length;
+    const before = sent();
+
+    await select(page, { channelId: "alpha", threadId: root.id, hold: true });
+    await reply.pressSequentially("Held words");
+    await menu();
+    await expect(sendToChannel).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await reply.press("Enter");
+    // Opening the menu and pressing Enter outlast the typing broadcast.
+    expect(app.report.typingPublications).toEqual([]);
+    expect(sent()).toBe(before);
+
+    await hold(page, false);
+    await expect(reply).toHaveJSProperty("value", "Held words");
+    await reply.pressSequentially(" now");
+    await expect
+      .poll(() => app.report.typingPublications.length)
+      .toBeGreaterThan(0);
+    await menu();
+    await sendToChannel.click();
+    await expect.poll(sent).toBe(before + 1);
   });
 });

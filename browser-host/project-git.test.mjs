@@ -124,6 +124,7 @@ it("reads authenticated Git content and the exact commit through real smart HTTP
   });
   expect(result).toMatchObject({
     head: commit,
+    branch: "main",
     readme: "# Real repository\n",
     file: { path: input.path, content: "Second content\n" },
     commits: [
@@ -145,6 +146,12 @@ it("reads authenticated Git content and the exact commit through real smart HTTP
   }
   const host = repoGitHost(async () => Response.json(result));
   expect(await host.read(input, new AbortController().signal)).toEqual(result);
+  await expect(
+    repoGitHost(async () => Response.json({ ...result, branch: "a\nb" })).read(
+      input,
+      new AbortController().signal,
+    ),
+  ).resolves.toEqual({ ...result, branch: null });
 });
 it("shows binary content honestly and rejects missing files without a false snapshot", async () => {
   const read = (input) =>
@@ -170,6 +177,7 @@ it("distinguishes an authenticated empty repository from a missing revision", as
   const empty = await read({});
   expect(empty).toEqual({
     head: null,
+    branch: null,
     commits: [],
     files: [],
     readme: null,

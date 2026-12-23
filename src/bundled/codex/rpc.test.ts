@@ -127,6 +127,45 @@ it("contains consumer exceptions and closes malformed output while rejecting pen
     consoleError.mockRestore();
   }
 });
+it("delivers an inline generated image and the next thread's completion", async () => {
+  const f = fixture();
+  await f.open();
+  const received: Wire[] = [];
+  f.rpc.onMessage((message) => received.push(message));
+  const result = "A".repeat(4 * 1024 * 1024);
+  const image = {
+    method: "item/completed",
+    params: { threadId: "image", item: { type: "imageGeneration", result } },
+  };
+  const done = { method: "turn/completed", params: { threadId: "review" } };
+  f.raw(JSON.stringify(image));
+  f.raw(`\n${JSON.stringify(done)}\n`);
+  expect(received).toHaveLength(2);
+  expect(received).toEqual([image, done]);
+  await f.rpc.close();
+});
+it("stops dispatching trailing stdout lines once an oversized line fails the connection", async () => {
+  const f = fixture();
+  await f.open();
+  const listener = vi.fn();
+  f.rpc.onMessage(listener);
+  const request = f.rpc.request("waiting");
+  const rejected = expect(request).rejects.toThrow("too large");
+  // Reuse a 64 KiB chunk to reach 128 MiB without building a giant string.
+  const chunk = "é".repeat(32 * 1024);
+  for (let i = 0; i < 2048; i++) f.raw(chunk);
+  expect(listener).not.toHaveBeenCalled();
+  f.raw(`x\n${JSON.stringify({ method: "turn/started", params: {} })}\n`);
+  f.raw(`${JSON.stringify({ method: "turn/completed", params: {} })}\n`);
+  await rejected;
+  await f.rpc.close();
+  expect(listener).not.toHaveBeenCalledWith(
+    expect.objectContaining({ method: "turn/started" }),
+  );
+  expect(listener).not.toHaveBeenCalledWith(
+    expect.objectContaining({ method: "turn/completed" }),
+  );
+});
 it("attempts a failed close again and never spawns once closed", async () => {
   const f = fixture();
   await f.open();

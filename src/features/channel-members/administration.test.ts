@@ -16,6 +16,8 @@ import {
 } from "./administration";
 import {
   authorizeMemberChange,
+  canRemoveMember,
+  canSetMemberRole,
   canTransferOwnership,
   memberAuthority,
   validateMemberAdministrationTemplate,
@@ -563,7 +565,9 @@ it.each(["ack", "lost", "read"])(
         canManageSolo: false,
         canRemove: false,
         canRemoveOwnedAgent: false,
+        canRemoveDmAgent: false,
         system: false,
+        canGrantWriter: false,
       },
       operation: { change, status: "uncertain" },
     });
@@ -605,7 +609,9 @@ it.each(["access", "invalid ID"])(
         canManageSolo: false,
         canRemove: false,
         canRemoveOwnedAgent: false,
+        canRemoveDmAgent: false,
         system: false,
+        canGrantWriter: false,
       },
       error:
         failure === "access"
@@ -633,7 +639,9 @@ it.each(["clear", "dispose"] as const)(
         canManageSolo: false,
         canRemove: false,
         canRemoveOwnedAgent: false,
+        canRemoveDmAgent: false,
         system: false,
+        canGrantWriter: false,
       },
     });
   },
@@ -822,7 +830,9 @@ it.each(["cache", "access"] as const)(
           canManageSolo: false,
           canRemove: false,
           canRemoveOwnedAgent: false,
+          canRemoveDmAgent: false,
           system: false,
+          canGrantWriter: false,
         },
         operation: { change, status: "uncertain" },
       });
@@ -838,7 +848,9 @@ it.each(["cache", "access"] as const)(
         canManageSolo: false,
         canRemove: false,
         canRemoveOwnedAgent: false,
+        canRemoveDmAgent: false,
         system: false,
+        canGrantWriter: false,
       });
       await recoverAccess();
       await expect(admin.run(id, change)).rejects.toThrow(/not be sent again/);
@@ -1096,10 +1108,17 @@ it.each(["member", "owner"])(
     });
   },
 );
-it("lets no one remove another's agent or a person from a DM", async () => {
-  const notMine = ownedAgentInDm("owner");
-  notMine.setProfiles([]);
-  await notMine.owner.capability.run(id, removeAgent);
+it("lets a DM member remove someone else's verified agent", async () => {
+  const h = ownedAgentInDm();
+  h.setProfiles([agentProfile(new Uint8Array(32).fill(3))]);
+  await h.owner.capability.run(id, removeAgent);
+  expect(h.owner.capability.snapshot(id).operation?.status).toBe("confirmed");
+  expect(h.publish).toHaveBeenCalledOnce();
+});
+it("lets no one remove an unverified agent or a person from a DM", async () => {
+  const unverified = ownedAgentInDm("owner");
+  unverified.setProfiles([]);
+  await unverified.owner.capability.run(id, removeAgent);
   const person = ownedAgentInDm("owner");
   person.setRoles("owner", "member");
   person.setProfiles([]);
@@ -1108,7 +1127,7 @@ it("lets no one remove another's agent or a person from a DM", async () => {
     expectedRole: "member",
     role: "remove",
   });
-  expect(notMine.sign).not.toHaveBeenCalled();
+  expect(unverified.sign).not.toHaveBeenCalled();
   expect(person.sign).not.toHaveBeenCalled();
 });
 it.each(["actor left", "target promoted", "access lost"])(
@@ -1422,7 +1441,9 @@ it("never offers a transfer to a co-owner", () => {
     canManageSolo: false,
     canRemove: true,
     canRemoveOwnedAgent: false,
+    canRemoveDmAgent: false,
     system: false,
+    canGrantWriter: false,
   };
   expect(canTransferOwnership(state, viewer, target, false)).toBe(false);
 });
@@ -1452,7 +1473,9 @@ it("authorizes a system-channel add only for a non-member other than the viewer 
     canManageSolo: false,
     canRemove: true,
     canRemoveOwnedAgent: false,
+    canRemoveDmAgent: false,
     system: true,
+    canGrantWriter: false,
   };
   const add = (change: Partial<MemberChange>) => () =>
     authorizeMemberChange(state, viewer, {
@@ -1469,6 +1492,109 @@ it("authorizes a system-channel add only for a non-member other than the viewer 
   expect(add({ role: "owner" as never })).toThrow(
     /Membership or permissions changed/,
   );
+  expect(add({ role: "writer" })).toThrow(/Membership or permissions changed/);
+});
+
+function writerAuthority(
+  viewerRole: string,
+  targetRole: string,
+  flags: string[][] = [["private"]],
+) {
+  const record = (kind: number, tags: string[][]) =>
+    finalizeEvent({ kind, created_at: 100, content: "", tags }, relayKey);
+  return memberAuthority(
+    [
+      record(39000, [["d", id], ["t", "stream"], ...flags]),
+      record(39001, [
+        ["d", id],
+        ...(viewerRole === "owner" || viewerRole === "admin"
+          ? [["p", viewer, viewerRole]]
+          : []),
+      ]),
+      record(39002, [
+        ["d", id],
+        ["p", viewer, "", viewerRole],
+        ["p", target, "", targetRole],
+      ]),
+    ],
+    id,
+    viewer,
+    author,
+    true,
+  );
+}
+it.each([
+  ["an admin makes a member a writer", "admin", "member", "writer", true],
+  ["an admin makes a writer a member", "admin", "writer", "member", true],
+  ["a member makes a member a writer", "member", "member", "writer", false],
+] as const)("role changes: %s", (_, actor, from, to, allowed) => {
+  expect(
+    canSetMemberRole(writerAuthority(actor, from), viewer, target, to),
+  ).toBe(allowed);
+});
+it("gives a Solo owner no writer changes either way", () => {
+  const solo = [["private"], ["t", SOLO_LABEL]];
+  expect(
+    canSetMemberRole(
+      writerAuthority("owner", "member", solo),
+      viewer,
+      target,
+      "writer",
+    ),
+  ).toBe(false);
+  for (const role of ["member", "guest", "admin"] as const)
+    expect(
+      canSetMemberRole(
+        writerAuthority("owner", "writer", solo),
+        viewer,
+        target,
+        role,
+      ),
+    ).toBe(false);
+});
+it("lets a writer remove nobody, not even its own agent", () => {
+  const state = writerAuthority("writer", "member", [["public"]]);
+  expect(canRemoveMember(state, viewer, target, viewer)).toBe(false);
+  expect(
+    canRemoveMember(
+      writerAuthority("member", "member", [["public"]]),
+      viewer,
+      target,
+      viewer,
+    ),
+  ).toBe(true);
+});
+it.each([
+  ["a private stream", "stream", "private", true],
+  ["an open stream", "stream", "public", false],
+  ["a private forum", "forum", "private", false],
+] as const)("adds a writer only in %s", (_, type, visibility, allowed) => {
+  const record = (kind: number, tags: string[][]) =>
+    finalizeEvent({ kind, created_at: 100, content: "", tags }, relayKey);
+  const state = memberAuthority(
+    [
+      record(39000, [["d", id], ["t", type], [visibility]]),
+      record(39001, [
+        ["d", id],
+        ["p", viewer, "owner"],
+      ]),
+      record(39002, [
+        ["d", id],
+        ["p", viewer, "", "owner"],
+      ]),
+    ],
+    id,
+    viewer,
+    author,
+  );
+  const add = () =>
+    authorizeMemberChange(state, viewer, {
+      pubkey: target,
+      expectedRole: "absent",
+      role: "writer",
+    });
+  if (allowed) expect(add).not.toThrow();
+  else expect(add).toThrow(/Membership or permissions changed/);
 });
 
 it("administers one member change from a fresh roster read", async () => {

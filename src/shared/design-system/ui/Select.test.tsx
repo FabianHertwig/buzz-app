@@ -3,7 +3,8 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, expect, it } from "vitest";
-import { Select } from "./Select";
+import { readPluginProps } from "../plugin-props";
+import { plugin, Select } from "./Select";
 import userEvent from "@testing-library/user-event";
 
 afterEach(cleanup);
@@ -199,4 +200,20 @@ it("keeps a controlled replacement when its previous option is removed, and stil
   await user.click(trigger);
   await user.click(await screen.findByRole("option", { name: "New model" }));
   expect(trigger).toHaveTextContent("New model");
+});
+
+it("keeps a plugin's empty groups instead of falling back to options", () => {
+  const options = [{ value: "a", label: "A" }];
+  expect(readPluginProps(plugin, { groups: [], options }).groups).toEqual([]);
+  expect(readPluginProps(plugin, { groups: ["x"], options }).groups).toEqual(
+    [],
+  );
+  expect(readPluginProps(plugin, { options }).groups).toEqual([
+    {
+      label: "",
+      options: [
+        { value: "a", label: "A", description: undefined, disabled: false },
+      ],
+    },
+  ]);
 });

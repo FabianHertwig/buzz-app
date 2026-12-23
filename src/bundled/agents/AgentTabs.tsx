@@ -45,6 +45,8 @@ export function AgentTabs(props: {
   conversation?: AgentConversation | undefined;
   initialActivity?: boolean | undefined;
   initialTranscript?: TranscriptRequest | undefined;
+  /** Each new value shows the Memory tab, as choosing it would. */
+  memoryRequest?: string | undefined;
   close?: (() => void) | undefined;
   openConversation?: AgentViewProps["openConversation"];
   openLink?: ((target: string) => boolean) | undefined;
@@ -60,6 +62,8 @@ export function AgentTabs(props: {
   const openVersionHistory = () => choose("agent:management", true);
   const supplied = agentSections({
     ...props,
+    // Its own Settings tab shows the host's rows, so this one doesn't.
+    settingsContent: null,
     openVersionHistory,
     versionHistoryDisabled: draft.saving,
     ...(split ? { settingsSection: "identity" as const } : {}),
@@ -79,12 +83,15 @@ export function AgentTabs(props: {
       render: () => props.settingsContent,
     },
   ];
+  const memory = sections.some((section) => section.value === "agent:memory");
   const [tab, setTab] = useState<string>(
     props.showSettings
       ? "agent:management"
-      : props.initialActivity
-        ? "agent:activity"
-        : (sections[0]?.value ?? ""),
+      : props.memoryRequest && memory
+        ? "agent:memory"
+        : props.initialActivity
+          ? "agent:activity"
+          : (sections[0]?.value ?? ""),
   );
   // Hosts that replace or close the whole pane ask with the same total.
   useAgentSaveState(
@@ -99,6 +106,14 @@ export function AgentTabs(props: {
   const panelPrefix = useId();
   const selected =
     sections.find((section) => section.value === tab) ?? sections[0];
+  // A tab that goes away leaves the selection on the section shown instead,
+  // so it does not take it back, unmounting that section, if it returns.
+  const seen = useRef(new Set<string>());
+  useEffect(() => {
+    if (selected && selected.value !== tab && seen.current.has(tab))
+      setTab(selected.value);
+    for (const { value } of sections) seen.current.add(value);
+  });
   const choose = (value: string, focus = false) => {
     if (value === selected?.value) return setFocusHistory(focus);
     if (draft.saving) return;
@@ -110,6 +125,12 @@ export function AgentTabs(props: {
     }
   };
   const requestSettings = useEffectEvent(() => choose("agent:management"));
+  const requestMemory = useEffectEvent(() => {
+    if (memory) choose("agent:memory");
+  });
+  useEffect(() => {
+    if (props.memoryRequest) requestMemory();
+  }, [props.memoryRequest]);
   useEffect(() => {
     if (props.showSettings) requestSettings();
   }, [props.showSettings]);

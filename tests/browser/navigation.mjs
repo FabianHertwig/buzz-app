@@ -1,10 +1,29 @@
 import { expect } from "@playwright/test";
+import { openPluginView } from "./plugin-settings.mjs";
 
 export async function clickSidebarHeadingAction(action) {
   // The heading must reveal its actions before the pointer can enter them.
   const section = action.locator("xpath=ancestor::*[@data-sidebar-section][1]");
   await section.locator("summary").first().hover();
   await action.click();
+}
+
+export async function showAllPlugins(page) {
+  await page
+    .getByRole("navigation", { name: "Pages", exact: true })
+    .getByRole("button", { name: "All plugins", exact: true })
+    .press("Enter");
+  return page.getByRole("dialog", { name: "Your plugins", exact: true });
+}
+
+export async function openExplorePlugins(page) {
+  const picker = await showAllPlugins(page);
+  await picker
+    .getByRole("button", { name: "Explore plugins", exact: true })
+    .click();
+  await expect(
+    page.getByRole("region", { name: "Explore plugins", exact: true }),
+  ).toBeVisible();
 }
 
 export async function pageChoices(page, query = "") {
@@ -174,17 +193,48 @@ export async function openSettings(page) {
   await expect(settingsDialog(page)).toBeVisible();
 }
 
+export function pluginsPage(page) {
+  return page.locator("[data-manage-plugins-page]");
+}
+
+export async function closePluginsPage(page) {
+  const back = page.getByRole("button", { name: "Go back", exact: true });
+  let target;
+  do {
+    const current = page.url();
+    await Promise.all([
+      page.waitForURL((url) => url.href !== current),
+      back.click(),
+    ]);
+    const hash = new URL(page.url()).hash;
+    target = hash.startsWith("#buzz=")
+      ? JSON.parse(decodeURIComponent(hash.slice(6)))
+      : null;
+  } while (target?.kind === "settings" && target.section === "plugins");
+  await expect(pluginsPage(page)).toBeHidden();
+}
+
 export async function closeSettings(page) {
+  if (await pluginsPage(page).isVisible()) {
+    await closePluginsPage(page);
+    if (!(await settingsDialog(page).isVisible())) return;
+  }
   await settingsDialog(page)
     .getByRole("button", { name: "Close Settings", exact: true })
-    .click();
+    .press("Enter");
   await expect(settingsDialog(page)).toHaveCount(0);
 }
 
 export async function selectSettingsSection(page, name, regionName = name) {
+  const managePlugins = regionName === "Manage plugins";
+  if (await pluginsPage(page).isVisible()) {
+    if (managePlugins) return openPluginView(page, "Installed plugins");
+    await openSettings(page);
+  }
   await settingsSections(page)
     .getByRole("button", { name, exact: true })
     .click();
+  if (managePlugins) return openPluginView(page, "Installed plugins");
   await expect(
     page.getByRole("region", { name: regionName, exact: true }),
   ).toBeVisible();
@@ -280,4 +330,72 @@ export function pageChoice(group, name) {
   return group
     .getByRole("option", { name, exact: true })
     .or(group.getByRole("row", { name, exact: true }));
+}
+
+/** A card's ••• button, which holds its structural actions and, under Filter,
+ * Sort and Layout, its view choices. */
+export function moreActionsButton(scope, title) {
+  return scope.getByRole("button", {
+    name: `More actions for ${title}`,
+    exact: true,
+  });
+}
+
+/** A menu by name, skipping one still closing. */
+export function openMenu(page, name) {
+  return page
+    .getByRole("menu", { name, exact: true })
+    .and(page.locator(":not([data-closed])"));
+}
+
+/** Opens a card's ••• menu, then its Sort submenu, which holds the sort
+ * choices and Unreads first. Choosing in it keeps the menus open. */
+export async function openSortMenu(page, title, scope = page) {
+  const name = "Sort";
+  await clickSidebarHeadingAction(moreActionsButton(scope, title));
+  await expect(openMenu(page, `More actions for ${title}`)).toBeVisible();
+  await page
+    .getByRole("menuitem", { name, exact: true })
+    .and(page.locator(":not([data-closed])"))
+    .click();
+  const menu = openMenu(page, `${name} ${title}`);
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** Escapes until no menu or submenu is open. Each Escape gets time to finish
+ * closing before the next, which could otherwise reach something else. */
+export async function closeMenus(page) {
+  const menus = page.getByRole("menu");
+  for (let i = 0; i < 3; i++) {
+    if ((await menus.count()) === 0) return;
+    await page.keyboard.press("Escape");
+    try {
+      await expect(menus).toHaveCount(0, { timeout: 1000 });
+      return;
+    } catch {}
+  }
+  await expect(menus).toHaveCount(0);
+}
+
+/** The Sort submenu's Unreads first checkbox. */
+export function unreadsFirst(menu) {
+  return menu.getByRole("menuitemcheckbox", {
+    name: "Unreads first",
+    exact: true,
+  });
+}
+
+/** Expects an open Sort menu to have `name` chosen. */
+export async function expectViewOption(menu, name) {
+  await expect(
+    menu.getByRole("menuitemradio", { name, exact: true }),
+  ).toBeChecked();
+}
+
+/** Picks one sort order, such as Recent or A–Z, then closes the menus. */
+export async function chooseViewOption(page, title, name, scope = page) {
+  const menu = await openSortMenu(page, title, scope);
+  await menu.getByRole("menuitemradio", { name, exact: true }).click();
+  await closeMenus(page);
 }

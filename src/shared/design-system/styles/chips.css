@@ -32,12 +32,27 @@
   }
 
   .inline-chip[data-kind="person"],
-  .inline-chip[data-kind="agent"] {
-    border-radius: var(--radius-pill);
+  .inline-chip[data-kind="agent"],
+  .inline-chip[data-kind="group"] {
+    border-radius: var(--mention-radius, var(--radius-pill));
+  }
+
+  .inline-chip[data-kind="agent"],
+  .inline-chip[data-kind="group"],
+  [data-mention-kind="agent"] {
+    --mention-radius: 0.4em;
+    @supports (corner-shape: squircle) {
+      --mention-radius: 0.675em;
+      corner-shape: squircle;
+    }
   }
 
   :where(html[data-message-density="compact"])
-    .inline-chip:is([data-kind="person"], [data-kind="agent"]) {
+    .inline-chip:is(
+      [data-kind="person"],
+      [data-kind="agent"],
+      [data-kind="group"]
+    ) {
     padding-inline-start: var(--space-half);
   }
 
@@ -64,6 +79,22 @@
   .inline-chip[data-state="unresolved"] {
     background: var(--surface-inset);
     color: var(--text-metadata);
+  }
+
+  /**
+   * Muted reference: a person or agent named without being reached, such as
+   * someone outside the channel who won't be notified. A dashed outline
+   * instead of the fill, with lesser text, so it reads as named but not
+   * addressed. The outline sits where an inset line would, so the chip keeps
+   * its size; the prominent border keeps the dash visible on any surface.
+   * Hosts with their own pairing (your own bubble) set the reference text and
+   * border to their metadata ink.
+   */
+  .inline-chip[data-muted] {
+    background: transparent;
+    color: var(--mention-reference-text, var(--text-metadata));
+    outline: 1px dashed var(--mention-reference-border, var(--border-prominent));
+    outline-offset: -1px;
   }
 
   /**
@@ -117,11 +148,67 @@
     }
   }
 
+  /* An identity's avatar in place of a person or agent chip's sigil or icon,
+     in the composer and in messages alike. It sits concentric with the
+     pill's rounded end: the same --space-half inset above, below and before
+     it. Its artwork is a block so no line box offsets it inside the slot. */
+  .inline-chip-avatar {
+    display: inline-block;
+    overflow: hidden;
+    margin-right: 0.3em;
+  }
+
+  .inline-chip-avatar > * {
+    display: block;
+  }
+
+  .inline-chip:has(.inline-chip-avatar) {
+    padding-block: var(--space-half);
+    padding-inline: var(--space-half) var(--space-1h);
+  }
+
+  /* A muted chip keeps its outline instead of the mention fill. */
+  .inline-chip:has(.inline-chip-avatar):where(:not([data-muted])) {
+    background-color: var(--affordance-mention);
+  }
+
+  /* A group never has a picture to bring them, so it takes a pictured
+     mention's fill and weight itself, to read like the agents beside it. */
+  .inline-chip[data-kind="group"]:where(:not([data-muted])) {
+    background-color: var(--affordance-mention);
+  }
+
+  /* Use the same font box for artwork in the composer and in messages. */
+  .inline-chip .inline-chip-avatar,
+  [data-mention-kind] .inline-chip-avatar {
+    line-height: normal;
+    width: 1lh;
+    height: 1lh;
+    vertical-align: text-top;
+  }
+
+  /* A slow or failed picture shows the kind's icon, as a chip without one does. */
+  .inline-chip-avatar [data-avatar-fallback] svg {
+    width: 0.8em;
+    height: 0.8em;
+  }
+
   .inline-chip-label {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .inline-chip[data-kind="group"] .inline-chip-label {
+    letter-spacing: var(--text-message--letter-spacing);
+    font-weight: var(--type-weight-medium);
+  }
+
+  .inline-chip:has(.inline-chip-avatar) .inline-chip-label {
+    letter-spacing: var(--text-message--letter-spacing);
+    font-weight: var(--type-weight-medium);
+    line-height: normal;
   }
 
   .inline-chip-qualifier {
@@ -170,8 +257,138 @@
     margin-block-start: -0.05em;
   }
 
+  /**
+   * Removable chip, in an editable surface: pointing at it swaps its leading
+   * artwork for an X in the same box, so nothing moves. The chip is unchanged;
+   * its X is a sibling sharing one grid cell with it, set over the artwork.
+   * Pointer-only, and the target is the visible box: a click beside it still
+   * places the caret. Touch keeps the surface's own remove paths.
+   */
+  .inline-chip-removable {
+    display: inline-grid;
+    vertical-align: baseline;
+    isolation: isolate;
+  }
+
+  .inline-chip-removable > * {
+    grid-area: 1 / 1;
+  }
+
+  .inline-chip-removable > .inline-chip {
+    align-self: baseline;
+  }
+
+  /* Positioned above the chip, explicitly. A pictured chip's avatar is
+     positioned, and an in-flow X paints, and takes clicks, beneath it. The
+     X only cleared it by accident when its squircle mask made a stacking
+     context; a circle X has none. The wrapper isolates this z-index. */
+  .inline-chip-remove {
+    display: none;
+    position: relative;
+    z-index: 1;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .inline-chip-remove {
+      place-items: center;
+      border: 0;
+      padding: 0;
+      background: none;
+      color: var(--text-standard);
+      font: inherit;
+      line-height: normal;
+      cursor: pointer;
+      opacity: 0;
+      transition:
+        opacity var(--duration-state) var(--easing-state),
+        background-color var(--duration-state) var(--easing-state);
+    }
+
+    .inline-chip-remove svg {
+      width: 0.8em;
+      height: 0.8em;
+    }
+
+    /* The avatar's box: the chip's --space-half inset, then 1lh square. */
+    .inline-chip-remove[data-lead="avatar"] {
+      justify-self: start;
+      align-self: start;
+      margin: var(--space-half);
+      width: 1lh;
+      height: 1lh;
+    }
+
+    /* The sigil's box: after the chip's inset, a square the "@" advance wide
+       (0.966em in the token font, as the spinner assumes), centred on the
+       chip's line. */
+    .inline-chip-remove[data-lead="sigil"] {
+      justify-self: start;
+      align-self: center;
+      margin-inline-start: var(--space-chip-inset);
+      width: 0.966em;
+      height: 0.966em;
+    }
+
+    :where(html[data-message-density="compact"])
+      .inline-chip-remove[data-lead="sigil"] {
+      margin-inline-start: var(--space-half);
+    }
+
+    .inline-chip-removable:hover .inline-chip-remove {
+      display: grid;
+      opacity: 1;
+      @starting-style {
+        opacity: 0;
+      }
+    }
+
+    .inline-chip-removable .inline-chip-avatar > *,
+    .inline-chip-removable .inline-chip-trigger {
+      transition: opacity var(--duration-state) var(--easing-state);
+    }
+
+    /* Opacity, not colour: a host's selected-token rule may set the
+       trigger's colour, and the "@" must not show through the X. */
+    .inline-chip-removable:hover
+      :is(.inline-chip-avatar > *, .inline-chip-trigger) {
+      opacity: 0;
+    }
+
+    /* A surface marks a pointer drag that began outside an X (a text
+       selection sweeping across chips) with data-pointer-selecting, so
+       chips under the sweep keep their artwork. A plain descendant rule,
+       not :not([data-pointer-selecting] *) on the hover rules: WebKit does
+       not restyle a still-hovered chip when that ancestor mark clears. */
+    [data-pointer-selecting] .inline-chip-removable .inline-chip-remove {
+      display: none;
+    }
+
+    [data-pointer-selecting]
+      .inline-chip-removable
+      :is(.inline-chip-avatar > *, .inline-chip-trigger) {
+      opacity: 1;
+    }
+
+    .inline-chip-removable:has(> .inline-chip[data-muted]) .inline-chip-remove {
+      color: var(--text-metadata);
+    }
+
+    .inline-chip-remove:hover {
+      background: var(--affordance-mention-hover);
+    }
+
+    .inline-chip-remove:active {
+      background: var(--affordance-mention-pressed);
+    }
+  }
+
   @media (prefers-reduced-motion: reduce) {
     .inline-chip {
+      transition-duration: 0ms;
+    }
+    .inline-chip-remove,
+    .inline-chip-removable .inline-chip-avatar > *,
+    .inline-chip-removable .inline-chip-trigger {
       transition-duration: 0ms;
     }
     .inline-chip-qualifier[data-reveal] {

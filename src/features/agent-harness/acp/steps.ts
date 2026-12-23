@@ -59,20 +59,38 @@ export function stepLabel(
   }
 }
 
-/** The option that allows the call, preferring one that keeps allowing. */
-export function allow(params: Record<string, unknown>) {
+/** The option that allows the call, preferring one that keeps allowing
+ * unless `once`. */
+export function allow(params: Record<string, unknown>, once = false) {
   const options = Array.isArray(params.options)
     ? (params.options as { optionId?: unknown; kind?: unknown }[])
     : [];
+  const [first, second] = once
+    ? ["allow_once", "allow_always"]
+    : ["allow_always", "allow_once"];
   const option =
-    options.find((item) => item.kind === "allow_always") ??
-    options.find((item) => item.kind === "allow_once");
+    options.find((item) => item.kind === first) ??
+    options.find((item) => item.kind === second);
   return option && typeof option.optionId === "string"
     ? { outcome: "selected", optionId: option.optionId }
     : { outcome: "cancelled" };
 }
 
 /** The JSON-RPC code of a harness's error answer, when `error` is one. */
+/** A failure Buzz itself raised, with what the owner can do about it. Only
+ * our own code throws one, so a harness's text can never pose as its hint. */
+export class HintedError extends Error {
+  constructor(
+    message: string,
+    readonly hint: string,
+  ) {
+    super(message);
+  }
+}
+
+/** ACP's error code for a harness that needs its user to sign in. */
+export const AUTH_REQUIRED = -32000;
+
 export function codeOf(error: unknown) {
   const code = (error as { code?: unknown } | null)?.code;
   return typeof code === "number" ? code : undefined;

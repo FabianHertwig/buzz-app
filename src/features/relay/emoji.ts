@@ -1,4 +1,5 @@
 import type { EventData } from "./events.ts";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export type CustomEmoji = Readonly<{ shortcode: string; url: string }>;
 export const EMOJI_SET = "buzz:custom-emoji";
@@ -79,7 +80,7 @@ export function emojiTags(event: {
     if (shortcode && !entries.has(shortcode))
       entries.set(shortcode, Object.freeze({ shortcode, url: url.trim() }));
   }
-  return Object.freeze([...entries.values()]);
+  return freezeArray([...entries.values()]);
 }
 /** Share token boundaries with the renderer: never substitute inside HTTP(S) links. */
 export const messageParts = (content: string) =>

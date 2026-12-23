@@ -55,6 +55,12 @@ impl Drop for Attempt {
 #[derive(Clone, Default)]
 pub(crate) struct OAuthCallbackHost(Arc<Mutex<HashMap<String, Attempt>>>);
 
+struct CallbackMode {
+    parameter: &'static str,
+    builderlab_page: bool,
+    retain_result: bool,
+}
+
 impl OAuthCallbackHost {
     pub(crate) fn document_load(
         &self,
@@ -74,7 +80,17 @@ impl OAuthCallbackHost {
         request: OAuthRequest,
         open: impl FnOnce(&str) -> Result<(), String>,
     ) -> Result<OAuthAttempt, String> {
-        self.begin_with_parameter(owner, request, "redirect_uri", open, None)
+        self.begin_with_parameter(
+            owner,
+            request,
+            CallbackMode {
+                parameter: "redirect_uri",
+                builderlab_page: true,
+                retain_result: false,
+            },
+            open,
+            None,
+        )
     }
 
     /// NIP-FA binds its handoff secret instead of requiring echoed OAuth state.
@@ -94,7 +110,36 @@ impl OAuthCallbackHost {
                 callback_path: format!("/federated/{}", uuid::Uuid::new_v4()),
                 use_state: false,
             },
-            "return_to",
+            CallbackMode {
+                parameter: "return_to",
+                builderlab_page: false,
+                retain_result: true,
+            },
+            open,
+            browser,
+        )
+    }
+
+    /// Purpose-bound account login uses standard CLI PKCE and native-owned OAuth state.
+    pub(crate) fn begin_identity_action(
+        &self,
+        owner: &str,
+        authorization_url: String,
+        open: impl FnOnce(&str) -> Result<(), String>,
+        browser: Option<String>,
+    ) -> Result<OAuthAttempt, String> {
+        self.begin_with_parameter(
+            owner,
+            OAuthRequest {
+                authorization_url,
+                callback_path: format!("/federated/{}", uuid::Uuid::new_v4()),
+                use_state: true,
+            },
+            CallbackMode {
+                parameter: "redirect_uri",
+                builderlab_page: false,
+                retain_result: true,
+            },
             open,
             browser,
         )
@@ -104,7 +149,7 @@ impl OAuthCallbackHost {
         &self,
         owner: &str,
         request: OAuthRequest,
-        callback_parameter: &str,
+        mode: CallbackMode,
         open: impl FnOnce(&str) -> Result<(), String>,
         browser: Option<String>,
     ) -> Result<OAuthAttempt, String> {
@@ -159,7 +204,7 @@ impl OAuthCallbackHost {
         let callback = format!("http://{authority}{path}");
         authorization
             .query_pairs_mut()
-            .append_pair(callback_parameter, &callback);
+            .append_pair(mode.parameter, &callback);
         // Native-owned, single-use CSRF correlation (RFC 8252 §8.9; RFC 9700 §2.1).
         // Disabled only for an explicit custom-protocol compatibility exception.
         let expected_state = if request.use_state {
@@ -171,10 +216,11 @@ impl OAuthCallbackHost {
         } else {
             None
         };
-        // Generic OAuth keeps Builderlab presentation and browser-close behavior.
-        let builderlab = callback_parameter == "redirect_uri";
+        // Callback spelling does not determine native result custody or presentation.
+        let builderlab = mode.builderlab_page;
         let id = uuid::Uuid::new_v4().to_string();
         let focus = focus::FocusReturn::default();
+        let armed = browser.is_some();
         focus.arm(&id, browser);
         let completion = (focus.clone(), id.clone());
         let (send, receive) = oneshot::channel();
@@ -187,6 +233,7 @@ impl OAuthCallbackHost {
                     &path,
                     expected_state.as_deref(),
                     builderlab,
+                    armed,
                 ),
             )
             .await
@@ -205,9 +252,9 @@ impl OAuthCallbackHost {
                 id: id.clone(),
                 result: Some(receive),
                 task,
-                // A native FI login retains its completed handoff until wait/cancel.
-                // Generic OAuth keeps its existing finished-task replacement rule.
-                retain_result: callback_parameter == "return_to",
+                // Native logins retain their handoff until wait/cancel, including
+                // purpose logins that use standard OAuth callback parameters.
+                retain_result: mode.retain_result,
                 focus,
             },
         );
@@ -277,6 +324,7 @@ async fn receive_callback(
     path: &str,
     expected_state: Option<&str>,
     builderlab: bool,
+    armed: bool,
 ) -> CallbackResult {
     loop {
         let (mut stream, _) = listener
@@ -286,7 +334,14 @@ async fn receive_callback(
         // Bound slow/oversize requests; malformed callbacks do not consume the attempt.
         let result = tokio::time::timeout(
             Duration::from_secs(5),
-            callback(&mut stream, authority, path, expected_state, builderlab),
+            callback(
+                &mut stream,
+                authority,
+                path,
+                expected_state,
+                builderlab,
+                armed,
+            ),
         )
         .await;
         if let Ok(Some(response)) = result {
@@ -303,6 +358,7 @@ async fn callback(
     path: &str,
     expected_state: Option<&str>,
     builderlab: bool,
+    armed: bool,
 ) -> Option<OAuthCallback> {
     let mut bytes = Vec::new();
     let mut chunk = [0; 1024];
@@ -313,12 +369,15 @@ async fn callback(
         }
         bytes.extend_from_slice(&chunk[..count]);
         if bytes.len() > 8192 {
-            reply(stream, 400, "Invalid callback", builderlab).await;
+            reply(stream, 400, "Invalid callback", builderlab, false).await;
             return None;
         }
     }
     let (status, message, result) = parse_callback(&bytes, authority, path, expected_state);
-    reply(stream, status, message, builderlab).await;
+    // A callback that ends the attempt sends the person back to the app. Only an
+    // armed focus return can take a success there for them; an error retires it.
+    let return_link = result.is_some() && !(status == 200 && armed);
+    reply(stream, status, message, builderlab, return_link).await;
     result
 }
 
@@ -400,10 +459,15 @@ fn inline_csp_hash(source: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(Sha256::digest(source.as_bytes()))
 }
 
-async fn reply(stream: &mut TcpStream, status: u16, message: &str, builderlab: bool) {
+async fn reply(
+    stream: &mut TcpStream,
+    status: u16,
+    message: &str,
+    builderlab: bool,
+    return_link: bool,
+) {
     // All copy comes from the fixed responses above, never from callback values.
     let heading = match status {
-        200 if builderlab => "Signing you in…",
         200 => "Sign-in received",
         404 => "Page not found",
         _ => "Sign-in needs attention",
@@ -414,10 +478,20 @@ async fn reply(stream: &mut TcpStream, status: u16, message: &str, builderlab: b
     );
     let style_hash = inline_csp_hash(&style);
     let mut policy = format!("default-src 'none'; img-src data:; font-src data:; style-src 'sha256-{style_hash}'; base-uri 'none'; frame-ancestors 'none'");
-    let script = include_str!("page.js");
-    let script_hash = inline_csp_hash(script);
-    policy.push_str(&format!("; script-src 'sha256-{script_hash}'"));
-    let script = format!("<script>{script}</script>");
+    // The page that offers the link back cannot close itself: it has no script,
+    // close delay or closing hint, only the link and the manual-close text.
+    let (script, close_delay, close_hint) = if return_link {
+        (String::new(), String::new(), include_str!("return.html"))
+    } else {
+        let script = include_str!("page.js");
+        let script_hash = inline_csp_hash(script);
+        policy.push_str(&format!("; script-src 'sha256-{script_hash}'"));
+        (
+            format!("<script>{script}</script>"),
+            format!("data-close-delay=\"{}\"", READABLE_DELAY.as_secs()),
+            include_str!("close-hint.html"),
+        )
+    };
     let artwork = base64::engine::general_purpose::STANDARD.encode(include_bytes!("cubes.webp"));
     let artwork = include_str!("artwork.html").replace("{{artwork}}", &artwork);
     let provider = if builderlab { "Builderlab" } else { "Buzz" };
@@ -437,19 +511,13 @@ async fn reply(stream: &mut TcpStream, status: u16, message: &str, builderlab: b
         .replace("<!-- {{style}} -->", &format!("<style>{style}</style>"))
         .replace("<!-- {{script}} -->", &script)
         .replace("<!-- {{artwork}} -->", &artwork)
-        .replace("<!-- {{closeHint}} -->", include_str!("close-hint.html"))
+        .replace("<!-- {{closeHint}} -->", close_hint)
         .replace("{{provider}}", provider)
         .replace("{{complete}}", if status == 200 { "true" } else { "false" })
-        .replace("{{closeDelay}}", &READABLE_DELAY.as_secs().to_string())
+        // The whole attribute, so the template stays valid HTML on its own.
+        .replace("data-close-delay=\"{{closeDelay}}\"", &close_delay)
         .replace("{{heading}}", heading)
-        .replace(
-            "{{message}}",
-            if builderlab && status == 200 {
-                ""
-            } else {
-                message
-            },
-        );
+        .replace("{{message}}", message);
     let reason = match status {
         200 => "OK",
         404 => "Not Found",

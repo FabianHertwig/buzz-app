@@ -5,12 +5,115 @@ import {
   pageChoice,
   selectCommunity,
   selectPage,
+  settleShellToggle,
 } from "./navigation.mjs";
 
 // Browser-only boundaries: painted focus, native insets, resize geometry, and
 // real App wiring between Messages, Solo chats and the pages listed in its
 // sidebar. Contract matrices stay in RTL.
 test.use({ pluginFixtures: true, enabledPlugins: ["buzz.drafts-and-sent"] });
+
+test("dropping outside All plugins leaves pins alone", async ({
+  page,
+  app,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'buzz-view.v1:["shell","plugin-pins"]',
+      '["buzz.reminders"]',
+    );
+    localStorage.setItem(
+      "buzzodz.plugins.v1",
+      JSON.stringify({ version: 3, enabled: { "buzz.reminders": true } }),
+    );
+  });
+  await page.goto(app.origin);
+  await openPage(page, "Messages");
+  const launcher = page.getByRole("button", {
+    name: "All plugins",
+    exact: true,
+  });
+  await launcher.press("Enter");
+  const popup = page.getByRole("dialog", { name: "Your plugins" });
+  const reminders = popup.getByRole("button", {
+    name: "Saved",
+    exact: true,
+  });
+  const agents = popup.getByRole("button", { name: "Agents", exact: true });
+  await expect(reminders).toBeVisible();
+  const dragReminders = async (outside) => {
+    const start = await reminders.boundingBox();
+    const target = await agents.boundingBox();
+    const y = target.y + target.height / 2;
+    await page.mouse.move(
+      start.x + start.width / 2,
+      start.y + start.height / 2,
+    );
+    await page.mouse.down();
+    await page.mouse.move(target.x + target.width / 2, y, { steps: 8 });
+    if (outside) {
+      const bounds = await popup.boundingBox();
+      await page.mouse.move(bounds.x + bounds.width + 32, y, { steps: 8 });
+    }
+    await page.mouse.up();
+  };
+  await dragReminders(true);
+  await expect(
+    popup.getByRole("button", { name: "Unpin Saved", exact: true }),
+  ).toBeVisible();
+
+  // The same drag lands when it ends over a plugin row.
+  await dragReminders(false);
+  await expect(
+    popup.getByRole("button", { name: "Pin Saved", exact: true }),
+  ).toBeVisible();
+});
+
+test("a hover-opened All plugins closes after a drop outside it", async ({
+  page,
+  app,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      'buzz-view.v1:["shell","plugin-pins"]',
+      '["buzz.reminders","buzz.inbox"]',
+    );
+    localStorage.setItem(
+      "buzzodz.plugins.v1",
+      JSON.stringify({ version: 3, enabled: { "buzz.reminders": true } }),
+    );
+  });
+  await page.goto(app.origin);
+  await openPage(page, "Messages");
+  const launcher = page.getByRole("button", {
+    name: "All plugins",
+    exact: true,
+  });
+  await launcher.hover();
+  const popup = page.getByRole("dialog", { name: "Your plugins" });
+  const row = popup.getByRole("button", { name: "Saved", exact: true });
+  const box = await row.boundingBox();
+  const y = box.y + box.height / 2;
+  // Cross straight over to the popover beside the launcher, then down to the
+  // row: leaving the launcher through its bottom edge closes a hover popover.
+  const from = await launcher.boundingBox();
+  await page.mouse.move(box.x + 4, from.y + from.height / 2, { steps: 6 });
+  await page.mouse.move(box.x + 4, y, { steps: 4 });
+  await page.mouse.move(box.x + box.width / 2, y, { steps: 4 });
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width / 2, y + 40, { steps: 6 });
+  const bounds = await popup.boundingBox();
+  await page.mouse.move(bounds.x + bounds.width + 200, y + 40, { steps: 8 });
+  await page.mouse.up();
+  await expect(popup).toBeHidden();
+  await expect
+    .poll(() =>
+      page.evaluate(() =>
+        localStorage.getItem('buzz-view.v1:["shell","plugin-pins"]'),
+      ),
+    )
+    .toBe('["buzz.reminders","buzz.inbox"]');
+});
 
 test("shared navigation preserves drafts and history across Solo and header pages", async ({
   page,
@@ -33,13 +136,12 @@ test("shared navigation preserves drafts and history across Solo and header page
   });
   await expect(composer).toBeVisible();
   await composer.fill("Keep this draft");
-  const topbar = page.getByRole("navigation", { name: "Apps dock" });
-  await expect(topbar.getByRole("tab")).toHaveText([
-    "Messages",
-    "Reminders",
-    "Agents",
-    "Workflows",
-  ]);
+  // Pinned pages are rows in the Messages sidebar's Plugins card, A–Z.
+  const pages = page.getByRole("navigation", { name: "Pages", exact: true });
+  const row = (name) => pages.getByRole("button", { name, exact: true });
+  await expect(
+    pages.getByRole("button", { name: /^(Saved|Agents|Workflows)$/ }),
+  ).toHaveText(["Agents", "Saved", "Workflows"]);
   const sidebar = page.getByRole("complementary", {
     name: "Sidebar",
     exact: true,
@@ -54,8 +156,6 @@ test("shared navigation preserves drafts and history across Solo and header page
     true,
   );
   await expect(composer).toHaveCount(0);
-  const messages = topbar.getByRole("tab", { name: "Messages", exact: true });
-  await expect(messages).toHaveAttribute("aria-selected", "true");
   await page.getByRole("button", { name: "Hide sidebar", exact: true }).click();
   await expect(page.locator("#shell-navigation")).toHaveAttribute(
     "aria-hidden",
@@ -66,143 +166,60 @@ test("shared navigation preserves drafts and history across Solo and header page
   await expect(
     page.getByRole("textbox", { name: "Message your agents", exact: true }),
   ).toBeFocused();
-  await messages.click();
-  // The header keeps the current Messages route, including a Solo draft.
   // Pick the original conversation from the shared sidebar to restore its draft.
-  await page
+  const alpha = page
     .getByRole("navigation", { name: "Subscribed channels" })
-    .getByRole("button", { name: "Alpha", exact: true })
-    .click();
+    .getByRole("button", { name: "Alpha", exact: true });
+  await alpha.click();
   await expect(composer).toHaveText("Keep this draft");
-  const reminders = topbar.getByRole("tab", { name: "Reminders", exact: true });
-  await expect(composer).toHaveText("Keep this draft");
-  // Enter the page through normal keyboard traversal, not programmatic panel focus.
-  for (const mode of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme: mode });
-    for (const activation of ["Enter", "Space"]) {
-      await messages.focus();
-      await messages.press("ArrowDown");
-      await expect(reminders).toBeFocused();
-      await reminders.press(activation);
-      const newComposer = page.getByRole("heading", {
-        name: "Reminders",
-        exact: true,
-      });
-      await expect(newComposer).toBeVisible();
-      // The real destination and its mount effects must settle before checking focus.
-      await newComposer.evaluate(
-        (element) =>
-          new Promise((resolve) => {
-            requestAnimationFrame(() => resolve(element.isConnected));
-          }),
-      );
-      await expect(reminders).toHaveAttribute("aria-selected", "true");
-      await expect(reminders).toBeFocused();
-      await page.keyboard.press("ArrowUp");
-      await expect(messages).toBeFocused();
-      await expect(reminders).toHaveAttribute("aria-selected", "true");
-      await page.keyboard.press(activation);
-      await expect(messages).toHaveAttribute("aria-selected", "true");
-      await expect(composer).toHaveText("Keep this draft");
-      await expect(messages).toBeFocused();
-    }
-    await reminders.click();
+  const reminders = row("Saved");
+  // Activate the page rows through the keyboard, as well as the pointer.
+  for (const activation of ["Enter", "Space"]) {
+    await reminders.focus();
+    await reminders.press(activation);
     const newComposer = page.getByRole("heading", {
-      name: "Reminders",
+      name: "Saved",
       exact: true,
     });
     await expect(newComposer).toBeVisible();
+    // The real destination and its mount effects must settle before checking focus.
     await newComposer.evaluate(
       (element) =>
         new Promise((resolve) => {
           requestAnimationFrame(() => resolve(element.isConnected));
         }),
     );
-    await expect(reminders).toBeFocused();
-    for (const name of ["Reminders", "Messages"]) {
-      await topbar.getByRole("tab", { name, exact: true }).click();
-      const panel = page.getByRole("tabpanel", { name, exact: true });
-      await page.locator("#main-content").focus();
-      await page.keyboard.press("Tab");
-      await expect(panel).toBeFocused();
-      await expect(panel).toHaveCSS("outline-style", "solid");
-      await expect(panel).toHaveCSS("outline-width", "2px");
-      const focus = await panel.evaluate((element) => {
-        const style = getComputedStyle(element);
-        const box = element.getBoundingClientRect();
-        const frame = element.parentElement.getBoundingClientRect();
-        return {
-          offset: Number.parseFloat(style.outlineOffset),
-          width: Number.parseFloat(style.outlineWidth),
-          color: style.outlineColor,
-          insideFrame:
-            box.left >= frame.left &&
-            box.right <= frame.right &&
-            box.top >= frame.top &&
-            box.bottom <= frame.bottom,
-        };
-      });
-      expect(focus.insideFrame).toBe(true);
-      expect(focus.color).not.toBe("rgba(0, 0, 0, 0)");
-      expect(focus.offset + focus.width).toBeLessThanOrEqual(0);
-      const screenshot = await page.screenshot({
-        scale: "css",
-        path: test.info().outputPath(`panel-focus-${name}-${mode}.png`),
-      });
-      const edgeColors = await panel.evaluate(async (element, imageBase64) => {
-        const image = new Image();
-        image.src = `data:image/png;base64,${imageBase64}`;
-        await image.decode();
-        const canvas = document.createElement("canvas");
-        canvas.width = image.width;
-        canvas.height = image.height;
-        const context = canvas.getContext("2d");
-        context.drawImage(image, 0, 0);
-        const box = element.getBoundingClientRect();
-        return [
-          [box.left + 1, box.top + box.height / 2],
-          [box.right - 1, box.top + box.height / 2],
-          [box.left + box.width / 2, box.top + 1],
-          [box.left + box.width / 2, box.bottom - 1],
-        ].map(([x, y]) => {
-          const [r, g, b] = context.getImageData(
-            Math.floor(x),
-            Math.floor(y),
-            1,
-            1,
-          ).data;
-          return `rgb(${r}, ${g}, ${b})`;
-        });
-      }, screenshot.toString("base64"));
-      expect(edgeColors).toEqual(Array(4).fill(focus.color));
-      await page.keyboard.press("Tab");
-      await expect(panel).not.toBeFocused();
-      await expect(panel).toHaveCSS("outline-style", "none");
-      await topbar.getByRole("tab", { name, exact: true }).click();
-      await expect(page.locator("html")).not.toHaveAttribute(
-        "data-keyboard-navigation",
-      );
-    }
+    await expect(reminders).toHaveAttribute("aria-current", "page");
+    await expect(sidebar).toBeVisible();
+    await alpha.focus();
+    await alpha.press(activation);
+    await expect(reminders).not.toHaveAttribute("aria-current");
+    await expect(composer).toHaveText("Keep this draft");
   }
-  await expect(
-    page.getByRole("complementary", { name: "Sidebar", exact: true }),
-  ).toBeVisible();
-  const workflows = topbar.getByRole("tab", { name: "Workflows", exact: true });
-  await workflows.click();
-  await expect(workflows).toHaveAttribute("aria-selected", "true");
-  await expect(messages).toHaveAttribute("aria-selected", "false");
-  await page.reload();
-  await expect(workflows).toHaveAttribute("aria-selected", "true");
   await reminders.click();
-  await expect(reminders).toHaveAttribute("aria-selected", "true");
+  await expect(
+    page.getByRole("heading", { name: "Saved", exact: true }),
+  ).toBeVisible();
+  await expect(reminders).toHaveAttribute("aria-current", "page");
+  await alpha.click();
+  await expect(composer).toHaveText("Keep this draft");
+  await expect(sidebar).toBeVisible();
+  const workflows = row("Workflows");
+  await workflows.click();
+  await expect(workflows).toHaveAttribute("aria-current", "page");
+  await expect(reminders).not.toHaveAttribute("aria-current");
+  await page.reload();
+  await expect(workflows).toHaveAttribute("aria-current", "page");
+  await reminders.click();
+  await expect(reminders).toHaveAttribute("aria-current", "page");
   await page.goBack();
-  await expect(workflows).toHaveAttribute("aria-selected", "true");
+  await expect(workflows).toHaveAttribute("aria-current", "page");
   await page.goForward();
-  await expect(reminders).toHaveAttribute("aria-selected", "true");
-  await messages.click();
+  await expect(reminders).toHaveAttribute("aria-current", "page");
+  await alpha.click();
   await expect(composer).toHaveText("Keep this draft");
   await openPage(page, "Settings");
-  await expect(topbar.locator('[aria-selected="true"]')).toHaveCount(0);
+  await expect(pages.locator('[aria-current="page"]')).toHaveCount(0);
 });
 
 test("a page listed in the Messages sidebar keeps Messages and the conversation sidebar", async ({
@@ -237,14 +254,14 @@ test("a page listed in the Messages sidebar keeps Messages and the conversation 
     page.getByRole("heading", { name: "Listed destination", exact: true }),
   ).toBeVisible();
 
-  const messages = page
-    .getByRole("navigation", { name: "Apps dock" })
-    .getByRole("tab", { name: "Messages", exact: true });
-  await expect(messages).toHaveAttribute("aria-selected", "true");
+  // Messages stays the owner: its sidebar is still shown, with the row current.
   await expect(sidebar).toBeVisible();
   await expect(destination).toHaveAttribute("aria-current", "page");
 
-  await messages.click();
+  await sidebar
+    .getByRole("navigation", { name: "Subscribed channels" })
+    .getByRole("button", { name: "Alpha", exact: true })
+    .click();
   await expect(composer).toBeVisible();
   await expect(destination).not.toHaveAttribute("aria-current");
 });
@@ -290,11 +307,8 @@ test("a page sidebar uses the shell slot, generic toggle, theme, and narrow draw
   await expect(
     page.getByRole("complementary", { name: "Sidebar", exact: true }),
   ).toHaveCount(0);
-  await expect(
-    page
-      .getByRole("navigation", { name: "Apps dock" })
-      .getByRole("tab", { name: "Messages", exact: true }),
-  ).toHaveAttribute("aria-selected", "true");
+  // The replacement sidebar's own Pages list marks the page as current.
+  await expect(destination).toHaveAttribute("aria-current", "page");
   const wideSize = await sidebar.evaluate(
     (element) => element.getBoundingClientRect().width,
   );
@@ -303,9 +317,6 @@ test("a page sidebar uses the shell slot, generic toggle, theme, and narrow draw
     name: "Resize sidebar",
   });
   await expect(resizeHandle).toHaveAttribute("aria-valuenow", "260");
-  await page.screenshot({
-    path: test.info().outputPath("page-sidebar-before-resize.png"),
-  });
   const handleBounds = await resizeHandle.boundingBox();
   if (!handleBounds) throw new Error("Page sidebar resize handle has no box");
   const handleX = handleBounds.x + handleBounds.width / 2;
@@ -328,9 +339,6 @@ test("a page sidebar uses the shell slot, generic toggle, theme, and narrow draw
     )
     .toBe(340);
   await expect(resizeHandle).toHaveAttribute("aria-valuenow", "340");
-  await page.screenshot({
-    path: test.info().outputPath("page-sidebar-after-resize.png"),
-  });
 
   await page.evaluate(() => {
     document.documentElement.style.fontSize = "200%";
@@ -344,9 +352,6 @@ test("a page sidebar uses the shell slot, generic toggle, theme, and narrow draw
     await page.emulateMedia({ colorScheme: mode });
     await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
     await expect(drafts).toBeVisible();
-    await page.screenshot({
-      path: test.info().outputPath(`drafts-sidebar-${mode}.png`),
-    });
     const geometryAndColors = await sidebar.evaluate((element) => {
       const slot = element.parentElement.getBoundingClientRect();
       const action = element.querySelector("button").getBoundingClientRect();
@@ -384,15 +389,8 @@ test("a page sidebar uses the shell slot, generic toggle, theme, and narrow draw
     expect(geometryAndColors.action.bottom).toBeLessThanOrEqual(
       geometryAndColors.slot.bottom,
     );
-    await page
-      .getByRole("navigation", { name: "Apps dock" })
-      .getByRole("tab")
-      .first()
-      .focus();
-    await page.keyboard.press("Tab");
-    await expect(
-      page.getByRole("button", { name: /^Community switcher:/ }),
-    ).toBeFocused();
+    // The header's account controls come before the sidebar in tab order.
+    await page.getByRole("button", { name: /^Community switcher:/ }).focus();
     await page.keyboard.press("Tab");
     await expect(
       page.getByRole("button", { name: "Your profile", exact: true }),
@@ -573,13 +571,17 @@ test.describe("failed page sidebar recovery", () => {
             return {
               top: parent.scrollTop,
               reachable: row.top >= region.top && row.bottom <= region.bottom,
+              centerOffset:
+                (row.top + row.bottom - region.top - region.bottom) / 2,
             };
           }
           return null;
         });
       await expect.poll(scrollMetrics).not.toBeNull();
       await fallback.hover();
-      await page.mouse.wheel(0, 2000);
+      // The navigation can continue below the retry row. Scroll to the row
+      // itself so this checks reachability without assuming it is last.
+      await page.mouse.wheel(0, (await scrollMetrics()).centerOffset);
       await expect.poll(scrollMetrics).toMatchObject({ reachable: true });
       expect((await scrollMetrics()).top).toBeGreaterThan(0);
       await retry.focus();
@@ -598,7 +600,120 @@ test.describe("failed page sidebar recovery", () => {
   });
 });
 
-test("dock destinations and titlebar controls remain reachable through scale and resize", async ({
+test("Search keeps the centered title bar layout without plugin controls", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  await openPage(page, "Messages");
+  await expect(
+    page.getByRole("group", { name: "Plugin controls" }),
+  ).toHaveCount(0);
+  const search = page.getByRole("button", { name: "Search Buzz", exact: true });
+  const legacy = await search.evaluate((button) => {
+    const header = button.closest("header");
+    const left = header.querySelector(".shell-history").offsetWidth;
+    const right = header.querySelector(".shell-actions").offsetWidth;
+    const style = getComputedStyle(header);
+    const padding =
+      parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+    const gaps = 2 * parseFloat(style.columnGap);
+    const max = parseFloat(getComputedStyle(button.parentElement).maxWidth);
+    const wings = 2 * Math.max(left, right);
+    // In this window main centers Search, but using two equal wings for the
+    // fluid breakpoint would switch to the asymmetric layout.
+    const viewport = Math.ceil(
+      (left + right + wings) / 2 + padding + gaps + max,
+    );
+    return { viewport, width: viewport - padding - gaps - wings };
+  });
+  await page.setViewportSize({ width: legacy.viewport, height: 900 });
+  await expect
+    .poll(async () => {
+      const bounds = await search.boundingBox();
+      return (
+        bounds && {
+          width: Math.abs(bounds.width - legacy.width) < 1,
+          centered:
+            Math.abs(bounds.x + bounds.width / 2 - legacy.viewport / 2) < 1,
+        }
+      );
+    })
+    .toEqual({ width: true, centered: true });
+});
+
+test.describe("Plugin toolbar", () => {
+  test.use({ enabledPlugins: ["fixture.toolbar"] });
+
+  test("keeps Search readable and opens overflow controls after resizing", async ({
+    page,
+    app,
+  }) => {
+    await page.setViewportSize({ width: 1600, height: 900 });
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    const controls = page.getByRole("group", { name: "Plugin controls" });
+    const search = page.getByRole("button", {
+      name: "Search Buzz",
+      exact: true,
+    });
+    const tenth = controls.getByRole("button", {
+      name: "Tool 10",
+      exact: true,
+    });
+    const readableSearch = async () => {
+      await expect(search.getByText("Search", { exact: true })).toBeVisible();
+      await expect
+        .poll(async () => {
+          const [toolbar, capsule] = await Promise.all([
+            controls.boundingBox(),
+            search.boundingBox(),
+          ]);
+          if (!toolbar || !capsule) return null;
+          const min = await search.evaluate((button) =>
+            parseFloat(getComputedStyle(button.parentElement).minWidth),
+          );
+          return {
+            readable: capsule.width >= min,
+            firstRow:
+              Math.abs(
+                toolbar.y + toolbar.height / 2 - capsule.y - capsule.height / 2,
+              ) < 2,
+            clearOfControls: toolbar.x + toolbar.width <= capsule.x,
+          };
+        })
+        .toEqual({ readable: true, firstRow: true, clearOfControls: true });
+    };
+    await expect(tenth).toBeVisible();
+    await readableSearch();
+
+    await page.setViewportSize({ width: 480, height: 800 });
+    await expect(tenth).toHaveCount(0);
+    await readableSearch();
+    const overflow = controls.getByRole("button", {
+      name: "More plugin controls",
+    });
+    const menu = page.getByRole("menu", { name: "More plugin controls" });
+    await overflow.click();
+    await expect(
+      menu.getByRole("menuitem", { name: "Tool 24", exact: true }),
+    ).toBeVisible();
+    const titles = await menu.getByRole("menuitem").allTextContents();
+    expect(titles.length).toBeGreaterThan(1);
+    for (const [index, title] of titles.entries()) {
+      if (index > 0) await overflow.click();
+      await menu.getByRole("menuitem", { name: title, exact: true }).click();
+      const panel = page.getByRole("dialog", { name: title, exact: true });
+      await expect(
+        panel.getByText(title.replace("Tool", "Plugin panel")),
+      ).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(overflow).toBeFocused();
+    }
+  });
+});
+
+test("sidebar page rows and titlebar controls remain reachable through scale and resize", async ({
   page,
   app,
 }) => {
@@ -618,8 +733,9 @@ test("dock destinations and titlebar controls remain reachable through scale and
   });
   await page.goto(app.origin);
   await openPage(page, "Messages");
-  const dock = page.getByRole("navigation", { name: "Apps dock" });
-  const toolbar = dock.getByRole("tab", {
+  // Every page is a row in the sidebar's Plugins card.
+  const pages = page.getByRole("navigation", { name: "Pages", exact: true });
+  const toolbar = pages.getByRole("button", {
     name: "Toolbar destination",
     exact: true,
   });
@@ -627,126 +743,138 @@ test("dock destinations and titlebar controls remain reachable through scale and
   await expect(
     page.getByRole("heading", { name: "Toolbar destination" }),
   ).toBeVisible();
-  await expect(toolbar).toHaveAttribute("aria-selected", "true");
+  await expect(toolbar).toHaveAttribute("aria-current", "page");
   await openPage(page, "Messages");
   // Simulate the native control reserve; native dragging itself needs desktop testing.
   await page
     .locator(".shell-header")
     .evaluate((header) => header.classList.add("shell-header-mac"));
-  for (const mode of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme: mode });
-    await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
-    for (const scale of [1, 2]) {
-      await page.evaluate((scale) => {
-        document.documentElement.style.fontSize = `${scale * 100}%`;
-      }, scale);
-      for (const width of [1600, 1024, 800, 650, 480, 390]) {
-        await page.setViewportSize({ width, height: 950 });
-        await expect(dock).toBeVisible();
-        const search = page.getByRole("button", {
-          name: "Search Buzz",
-          exact: true,
-        });
-        await expect(search).toBeInViewport({ ratio: 1 });
-        if (width >= 480 * scale) {
-          await expect
-            .poll(() =>
-              page.locator(".shell-header").evaluate((header) => {
-                const search = header
-                  .querySelector(".shell-menu-search")
-                  .getBoundingClientRect();
-                const history = header
-                  .querySelector(".shell-history")
-                  .getBoundingClientRect();
-                const actions = header
-                  .querySelector(".shell-actions")
-                  .getBoundingClientRect();
-                return (
-                  Math.abs(
-                    search.y +
-                      search.height / 2 -
-                      history.y -
-                      history.height / 2,
-                  ) < 1 &&
-                  Math.abs(
-                    search.y +
-                      search.height / 2 -
-                      actions.y -
-                      actions.height / 2,
-                  ) < 1
-                );
-              }),
-            )
-            .toBe(true);
-        }
-
-        await expect
-          .poll(async () => {
-            const box = await search.boundingBox();
-            const history = await page.locator(".shell-history").boundingBox();
-            const actions = await page.locator(".shell-actions").boundingBox();
-            const sameRow =
-              Math.abs(
-                box.y + box.height / 2 - history.y - history.height / 2,
-              ) < 1;
-            if (width < 1024 * scale && sameRow) {
-              // Compact Search fills the available track, retaining the requested 24pt gaps.
-              return Math.max(
-                Math.abs(box.x - history.x - history.width - 24 * scale),
-                Math.abs(actions.x - box.x - box.width - 24 * scale),
-              );
-            }
-            return Math.abs(box.x + box.width / 2 - width / 2);
-          })
-          .toBeLessThan(1);
+  // The native traffic lights don't scale with text, so the first history
+  // control starts at the same window position at every text scale, and
+  // smaller text keeps it centered on them.
+  for (const scale of [0.8, 1, 2]) {
+    await page.evaluate((scale) => {
+      document.documentElement.style.fontSize = `${scale * 100}%`;
+    }, scale);
+    await expect
+      .poll(() =>
+        page.locator(".shell-history").evaluate((history) => {
+          const box = history.firstElementChild.getBoundingClientRect();
+          return [Math.round(box.x), Math.round(box.y + box.height / 2)];
+        }),
+      )
+      .toEqual(scale > 1 ? [88, expect.any(Number)] : [88, 22]);
+  }
+  for (const scale of [1, 2]) {
+    await page.evaluate((scale) => {
+      document.documentElement.style.fontSize = `${scale * 100}%`;
+    }, scale);
+    for (const width of [1600, 1024, 800, 650, 480, 390]) {
+      await page.setViewportSize({ width, height: 950 });
+      await settleShellToggle(page);
+      // A narrow window keeps the sidebar in a drawer.
+      const showNavigation = page.getByRole("button", {
+        name: "Show navigation",
+        exact: true,
+      });
+      const drawer = await showNavigation.isVisible();
+      if (drawer) await showNavigation.click();
+      await expect(pages).toBeVisible();
+      const search = page.getByRole("button", {
+        name: "Search Buzz",
+        exact: true,
+      });
+      await expect(search).toBeInViewport({ ratio: 1 });
+      if (width >= 480 * scale) {
         await expect
           .poll(() =>
             page.locator(".shell-header").evaluate((header) => {
               const search = header
                 .querySelector(".shell-menu-search")
                 .getBoundingClientRect();
-              const others = [
-                ...header.querySelectorAll(
-                  ".shell-history button, .shell-community-switcher button",
-                ),
-              ];
-              return others.every((button) => {
-                const box = button.getBoundingClientRect();
-                return (
-                  box.right <= search.left ||
-                  box.left >= search.right ||
-                  box.bottom <= search.top ||
-                  box.top >= search.bottom
-                );
-              });
+              const history = header
+                .querySelector(".shell-history")
+                .getBoundingClientRect();
+              const actions = header
+                .querySelector(".shell-actions")
+                .getBoundingClientRect();
+              return (
+                Math.abs(
+                  search.y + search.height / 2 - history.y - history.height / 2,
+                ) < 1 &&
+                Math.abs(
+                  search.y + search.height / 2 - actions.y - actions.height / 2,
+                ) < 1
+              );
             }),
           )
           .toBe(true);
-        const messages = dock.getByRole("tab", {
-          name: "Messages",
-          exact: true,
-        });
-        await messages.focus();
-        await expect(messages).toBeInViewport({ ratio: 1 });
-        await messages.press("ArrowDown");
-        await expect(
-          dock.getByRole("tab", { name: "Reminders", exact: true }),
-        ).toBeFocused();
-        await expect(messages).toHaveAttribute("aria-selected", "true");
-        await search.click();
-        const dialog = page.getByRole("dialog", {
-          name: "Search Buzz",
-          exact: true,
-        });
-        await expect(
-          dialog.getByRole("combobox", { name: "Search Buzz" }),
-        ).toBeFocused();
-        await page.keyboard.press("Escape");
-        await expect(search).toBeFocused();
-        await page.screenshot({
-          path: test.info().outputPath(`dock-${mode}-${scale}-${width}.png`),
-        });
       }
+
+      await expect
+        .poll(async () => {
+          const box = await search.boundingBox();
+          const history = await page.locator(".shell-history").boundingBox();
+          const actions = await page.locator(".shell-actions").boundingBox();
+          const sameRow =
+            Math.abs(box.y + box.height / 2 - history.y - history.height / 2) <
+            1;
+          if (width < 1024 * scale && sameRow) {
+            // Compact Search fills the available track, retaining the requested 24pt gaps.
+            return Math.max(
+              Math.abs(box.x - history.x - history.width - 24 * scale),
+              Math.abs(actions.x - box.x - box.width - 24 * scale),
+            );
+          }
+          return Math.abs(box.x + box.width / 2 - width / 2);
+        })
+        .toBeLessThan(1);
+      await expect
+        .poll(() =>
+          page.locator(".shell-header").evaluate((header) => {
+            const search = header
+              .querySelector(".shell-menu-search")
+              .getBoundingClientRect();
+            const others = [
+              ...header.querySelectorAll(
+                ".shell-history button, .shell-actions button",
+              ),
+            ];
+            return others.every((button) => {
+              const box = button.getBoundingClientRect();
+              return (
+                box.right <= search.left ||
+                box.left >= search.right ||
+                box.bottom <= search.top ||
+                box.top >= search.bottom
+              );
+            });
+          }),
+        )
+        .toBe(true);
+      // The last page row stays reachable inside the sidebar at every size.
+      await toolbar.scrollIntoViewIfNeeded();
+      await toolbar.focus();
+      await expect(toolbar).toBeInViewport({ ratio: 1 });
+      // Messages is open, so no page row is current.
+      await expect(toolbar).not.toHaveAttribute("aria-current");
+      if (drawer) {
+        await page.keyboard.press("Escape");
+        await expect(page.locator("#shell-navigation")).toHaveAttribute(
+          "aria-hidden",
+          "true",
+        );
+      }
+      await search.click();
+      const dialog = page.getByRole("dialog", {
+        name: "Search Buzz",
+        exact: true,
+      });
+      await expect(
+        dialog.getByRole("combobox", { name: "Search Buzz" }),
+      ).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(search).toBeFocused();
     }
   }
 });

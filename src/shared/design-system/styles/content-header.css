@@ -39,7 +39,18 @@
   .buzz-content-header[data-inline] {
     margin-bottom: var(--space-3);
   }
+  .buzz-content-header[data-inline][data-flush] {
+    margin-block-end: var(--space-2);
+  }
+  .buzz-content-header[data-flush]:has(> .buzz-content-header-actions) {
+    align-items: center;
+  }
   .buzz-content-header[data-inline] .buzz-content-header-title {
     @apply text-label-sm;
+  }
+  .buzz-content-header[data-inline][data-size="large"]
+    .buzz-content-header-title {
+    @apply text-body-lg;
+    font-weight: var(--type-weight-medium);
   }
 }

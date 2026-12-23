@@ -1,9 +1,14 @@
 import { defineIcon } from "./createDecorativeIcon";
 import TablerMenuIcon from "@tabler/icons-react/dist/esm/icons/IconMenu2.mjs";
 export const MenuIcon = defineIcon("tabler", TablerMenuIcon);
+import TablerGripHorizontalIcon from "@tabler/icons-react/dist/esm/icons/IconGripHorizontal.mjs";
+export const GripHorizontalIcon = defineIcon(
+  "tabler",
+  TablerGripHorizontalIcon,
+);
 export type { DefinedIcon } from "./createDecorativeIcon";
 import { BestieMarkArtwork } from "./BestieMark";
-import { BlockLogoArtwork } from "./BlockLogo";
+import { CircleCheckBigArtwork } from "./CircleCheckBig";
 import { GitHubIssueArtwork } from "./GitHubIssue";
 import { GitPullRequestApprovedArtwork } from "./GitPullRequestApproved";
 import { OneDriveLogoArtwork } from "./OneDriveLogo";
@@ -13,7 +18,6 @@ import {
   PiLogoArtwork,
   ClaudeLogoArtwork,
   CodexLogoArtwork,
-  HermesLogoArtwork,
   DeepSeekLogoArtwork,
   GrokLogoArtwork,
   ZaiLogoArtwork,
@@ -108,16 +112,6 @@ import TablerArrowLeftIcon from "@tabler/icons-react/dist/esm/icons/IconArrowLef
 export const ArrowLeftIcon = defineIcon("tabler", TablerArrowLeftIcon);
 import TablerArrowRightIcon from "@tabler/icons-react/dist/esm/icons/IconArrowRight.mjs";
 export const ArrowRightIcon = defineIcon("tabler", TablerArrowRightIcon);
-import TablerArrowSquareLeftIcon from "@tabler/icons-react/dist/esm/icons/IconSquareArrowLeft.mjs";
-export const ArrowSquareLeftIcon = defineIcon(
-  "tabler",
-  TablerArrowSquareLeftIcon,
-);
-import TablerArrowSquareRightIcon from "@tabler/icons-react/dist/esm/icons/IconSquareArrowRight.mjs";
-export const ArrowSquareRightIcon = defineIcon(
-  "tabler",
-  TablerArrowSquareRightIcon,
-);
 import TablerArrowSquareOutIcon from "@tabler/icons-react/dist/esm/icons/IconExternalLink.mjs";
 export const ArrowSquareOutIcon = defineIcon(
   "tabler",
@@ -140,10 +134,21 @@ import TablerAlarmIcon from "@tabler/icons-react/dist/esm/icons/IconAlarm.mjs";
 export const AlarmIcon = defineIcon("tabler", TablerAlarmIcon);
 import TablerAtIcon from "@tabler/icons-react/dist/esm/icons/IconAt.mjs";
 export const AtIcon = defineIcon("tabler", TablerAtIcon);
+import TablerBookmarkIcon from "@tabler/icons-react/dist/esm/icons/IconBookmark.mjs";
+export const BookmarkIcon = defineIcon("tabler", TablerBookmarkIcon);
+import TablerBookmarkFilledIcon from "@tabler/icons-react/dist/esm/icons/IconBookmarkFilled.mjs";
+export const BookmarkFilledIcon = defineIcon(
+  "tabler",
+  TablerBookmarkFilledIcon,
+);
 import TablerBellIcon from "@tabler/icons-react/dist/esm/icons/IconBell.mjs";
 export const BellIcon = defineIcon("tabler", TablerBellIcon);
 import TablerBellSlashIcon from "@tabler/icons-react/dist/esm/icons/IconBellOff.mjs";
 export const BellSlashIcon = defineIcon("tabler", TablerBellSlashIcon);
+import TablerBellPlusIcon from "@tabler/icons-react/dist/esm/icons/IconBellPlus.mjs";
+export const BellPlusIcon = defineIcon("tabler", TablerBellPlusIcon);
+import TablerBellMinusIcon from "@tabler/icons-react/dist/esm/icons/IconBellMinus.mjs";
+export const BellMinusIcon = defineIcon("tabler", TablerBellMinusIcon);
 import TablerPinIcon from "@tabler/icons-react/dist/esm/icons/IconPinned.mjs";
 export const PinIcon = defineIcon("tabler", TablerPinIcon);
 import TablerPinOffIcon from "@tabler/icons-react/dist/esm/icons/IconPinnedOff.mjs";
@@ -162,14 +167,6 @@ import TablerMessage2Icon from "@tabler/icons-react/dist/esm/icons/IconMessage2.
 export const ThreadIcon = defineIcon("tabler", TablerMessage2Icon);
 import TablerChatsCircleIcon from "@tabler/icons-react/dist/esm/icons/IconMessages.mjs";
 export const ChatsCircleIcon = defineIcon("tabler", TablerChatsCircleIcon);
-import { ChatUnreadArtwork } from "./ChatUnread";
-export const ChatUnreadIcon = defineIcon("custom", ChatUnreadArtwork, {
-  meaning: "Conversations with unread messages",
-  category: "Message filtering",
-  provenance:
-    "Designer-requested adaptation of the MIT-licensed Tabler MessageCircle geometry with an unread dot.",
-  intendedSizes: [{ width: 14, height: 14 }],
-});
 import TablerCheckIcon from "@tabler/icons-react/dist/esm/icons/IconCheck.mjs";
 export const CheckIcon = defineIcon("tabler", TablerCheckIcon);
 import TablerChecksIcon from "@tabler/icons-react/dist/esm/icons/IconChecks.mjs";
@@ -188,31 +185,12 @@ import TablerCrownIcon from "@tabler/icons-react/dist/esm/icons/IconCrown.mjs";
 export const CrownIcon = defineIcon("tabler", TablerCrownIcon);
 import TablerDotsThreeIcon from "@tabler/icons-react/dist/esm/icons/IconDots.mjs";
 export const DotsThreeIcon = defineIcon("tabler", TablerDotsThreeIcon);
-import TablerDotsThreeVerticalIcon from "@tabler/icons-react/dist/esm/icons/IconDotsVertical.mjs";
-export const DotsThreeVerticalIcon = defineIcon(
-  "tabler",
-  TablerDotsThreeVerticalIcon,
-);
 import TablerDownloadIcon from "@tabler/icons-react/dist/esm/icons/IconDownload.mjs";
 export const DownloadIcon = defineIcon("tabler", TablerDownloadIcon);
 import TablerDropboxLogoIcon from "@tabler/icons-react/dist/esm/icons/IconBrandDropbox.mjs";
 export const DropboxLogoIcon = defineIcon("tabler", TablerDropboxLogoIcon);
 import TablerEnvelopeIcon from "@tabler/icons-react/dist/esm/icons/IconMail.mjs";
 export const EnvelopeIcon = defineIcon("tabler", TablerEnvelopeIcon);
-import TablerNotificationIcon from "@tabler/icons-react/dist/esm/icons/IconNotification.mjs";
-export const NotificationIcon = defineIcon("tabler", TablerNotificationIcon);
-import { NotificationFilledArtwork } from "./NotificationFilled";
-export const NotificationFilledIcon = defineIcon(
-  "custom",
-  NotificationFilledArtwork,
-  {
-    meaning: "Unread-only filtering enabled",
-    category: "State indicator",
-    provenance:
-      "Designer-requested filled counterpart to the MIT-licensed Tabler Notification icon, preserving its 24px geometry.",
-    intendedSizes: [{ width: 20, height: 20 }],
-  },
-);
 import TablerEnvelopeOpenIcon from "@tabler/icons-react/dist/esm/icons/IconMailOpened.mjs";
 export const EnvelopeOpenIcon = defineIcon("tabler", TablerEnvelopeOpenIcon);
 import TablerEyeIcon from "@tabler/icons-react/dist/esm/icons/IconEye.mjs";
@@ -272,10 +250,12 @@ export const GoogleDriveLogoIcon = defineIcon(
   "tabler",
   TablerGoogleDriveLogoIcon,
 );
+import TablerHandGrabIcon from "@tabler/icons-react/dist/esm/icons/IconHandGrab.mjs";
+export const HandGrabIcon = defineIcon("tabler", TablerHandGrabIcon);
+import TablerHandStopIcon from "@tabler/icons-react/dist/esm/icons/IconHandStop.mjs";
+export const HandStopIcon = defineIcon("tabler", TablerHandStopIcon);
 import TablerHashIcon from "@tabler/icons-react/dist/esm/icons/IconHash.mjs";
 export const HashIcon = defineIcon("tabler", TablerHashIcon);
-import TablerHouseIcon from "@tabler/icons-react/dist/esm/icons/IconHome.mjs";
-export const HouseIcon = defineIcon("tabler", TablerHouseIcon);
 import TablerKeyboardIcon from "@tabler/icons-react/dist/esm/icons/IconKeyboard.mjs";
 export const KeyboardIcon = defineIcon("tabler", TablerKeyboardIcon);
 import TablerLightningIcon from "@tabler/icons-react/dist/esm/icons/IconBolt.mjs";
@@ -284,6 +264,10 @@ import TablerLinkIcon from "@tabler/icons-react/dist/esm/icons/IconLink.mjs";
 export const LinkIcon = defineIcon("tabler", TablerLinkIcon);
 import TablerLockIcon from "@tabler/icons-react/dist/esm/icons/IconLock.mjs";
 export const LockIcon = defineIcon("tabler", TablerLockIcon);
+import TablerLockOpenIcon from "@tabler/icons-react/dist/esm/icons/IconLockOpen2.mjs";
+export const LockOpenIcon = defineIcon("tabler", TablerLockOpenIcon);
+import TablerDiceIcon from "@tabler/icons-react/dist/esm/icons/IconDice5.mjs";
+export const DiceIcon = defineIcon("tabler", TablerDiceIcon);
 import TablerMagnifyingGlassIcon from "@tabler/icons-react/dist/esm/icons/IconSearch.mjs";
 export const MagnifyingGlassIcon = defineIcon(
   "tabler",
@@ -314,6 +298,12 @@ import TablerPlayIcon from "@tabler/icons-react/dist/esm/icons/IconPlayerPlay.mj
 export const PlayIcon = defineIcon("tabler", TablerPlayIcon);
 import TablerPlugIcon from "@tabler/icons-react/dist/esm/icons/IconPlug.mjs";
 export const PlugIcon = defineIcon("tabler", TablerPlugIcon);
+import TablerPuzzleIcon from "@tabler/icons-react/dist/esm/icons/IconPuzzle.mjs";
+export const PuzzleIcon = defineIcon("tabler", TablerPuzzleIcon);
+import TablerGripVerticalIcon from "@tabler/icons-react/dist/esm/icons/IconGripVertical.mjs";
+export const GripVerticalIcon = defineIcon("tabler", TablerGripVerticalIcon);
+import TablerPinFilledIcon from "@tabler/icons-react/dist/esm/icons/IconPinnedFilled.mjs";
+export const PinFilledIcon = defineIcon("tabler", TablerPinFilledIcon);
 import TablerPlusIcon from "@tabler/icons-react/dist/esm/icons/IconPlus.mjs";
 export const PlusIcon = defineIcon("tabler", TablerPlusIcon);
 import TablerPresentationIcon from "@tabler/icons-react/dist/esm/icons/IconPresentation.mjs";
@@ -338,14 +328,14 @@ import TablerSidebarIcon from "@tabler/icons-react/dist/esm/icons/IconLayoutSide
 export const SidebarIcon = defineIcon("tabler", TablerSidebarIcon);
 import TablerSidebarRightIcon from "@tabler/icons-react/dist/esm/icons/IconLayoutSidebarRight.mjs";
 export const SidebarRightIcon = defineIcon("tabler", TablerSidebarRightIcon);
+import TablerSidebarBottomIcon from "@tabler/icons-react/dist/esm/icons/IconLayoutBottombar.mjs";
+export const SidebarBottomIcon = defineIcon("tabler", TablerSidebarBottomIcon);
 import TablerSlackLogoIcon from "@tabler/icons-react/dist/esm/icons/IconBrandSlack.mjs";
 export const SlackLogoIcon = defineIcon("tabler", TablerSlackLogoIcon);
 import TablerSmileyIcon from "@tabler/icons-react/dist/esm/icons/IconMoodSmile.mjs";
 export const SmileyIcon = defineIcon("tabler", TablerSmileyIcon);
 import TablerSmileyPlusIcon from "@tabler/icons-react/dist/esm/icons/IconMoodPlus.mjs";
 export const SmileyPlusIcon = defineIcon("tabler", TablerSmileyPlusIcon);
-import TablerSmileyStickerIcon from "@tabler/icons-react/dist/esm/icons/IconSticker2.mjs";
-export const SmileyStickerIcon = defineIcon("tabler", TablerSmileyStickerIcon);
 import TablerFilter2Icon from "@tabler/icons-react/dist/esm/icons/IconFilter2.mjs";
 export const Filter2Icon = defineIcon("tabler", TablerFilter2Icon);
 import TablerSlidersHorizontalIcon from "@tabler/icons-react/dist/esm/icons/IconAdjustmentsHorizontal.mjs";
@@ -369,6 +359,9 @@ import TablerTimerIcon from "@tabler/icons-react/dist/esm/icons/IconStopwatch.mj
 export const TimerIcon = defineIcon("tabler", TablerTimerIcon);
 import TablerClockIcon from "@tabler/icons-react/dist/esm/icons/IconClockHour4.mjs";
 export const ClockIcon = defineIcon("tabler", TablerClockIcon);
+
+import TablerClockUpIcon from "@tabler/icons-react/dist/esm/icons/IconClockUp.mjs";
+export const ClockUpIcon = defineIcon("tabler", TablerClockUpIcon);
 import TablerBulbIcon from "@tabler/icons-react/dist/esm/icons/IconBulb.mjs";
 export const BulbIcon = defineIcon("tabler", TablerBulbIcon);
 import TablerTerminalWindowIcon from "@tabler/icons-react/dist/esm/icons/IconTerminal2.mjs";
@@ -401,6 +394,8 @@ import TablerWebhooksLogoIcon from "@tabler/icons-react/dist/esm/icons/IconWebho
 export const WebhooksLogoIcon = defineIcon("tabler", TablerWebhooksLogoIcon);
 import TablerWrenchIcon from "@tabler/icons-react/dist/esm/icons/IconTool.mjs";
 export const WrenchIcon = defineIcon("tabler", TablerWrenchIcon);
+import TablerPointerIcon from "@tabler/icons-react/dist/esm/icons/IconPointer.mjs";
+export const PointerIcon = defineIcon("tabler", TablerPointerIcon);
 import TablerXIcon from "@tabler/icons-react/dist/esm/icons/IconX.mjs";
 export const XIcon = defineIcon("tabler", TablerXIcon);
 import TablerXCircleIcon from "@tabler/icons-react/dist/esm/icons/IconCircleX.mjs";
@@ -414,12 +409,12 @@ export const OneDriveLogoIcon = defineIcon("custom", OneDriveLogoArtwork, {
     "Custom current-color outline recreation of the Microsoft OneDrive cloud mark.",
   intendedSizes: [{ width: 14, height: 14 }],
 });
-export const BlockLogoIcon = defineIcon("custom", BlockLogoArtwork, {
-  meaning: "Block, Inc. corporate mark",
-  category: "Custom brand mark",
+export const CircleCheckBigIcon = defineIcon("custom", CircleCheckBigArtwork, {
+  meaning: "Mark done",
+  category: "Action",
   provenance:
-    "Block, Inc. corporate mark, current-color grid from the Builderlab Buzz site's block-logo.svg.",
-  intendedSizes: [{ width: 18, height: 18 }],
+    "Buzz-owned artwork after Lucide's circle-check-big, on Tabler's grid and circle radius; chosen by explicit design request to pair with Restore's circular arrow",
+  intendedSizes: [{ width: 24, height: 24 }],
 });
 export const GitHubIssueIcon = defineIcon("custom", GitHubIssueArtwork, {
   meaning: "Open GitHub issue",
@@ -484,9 +479,6 @@ export const ListChecksIcon = defineIcon("tabler", TablerListChecksIcon);
 import TablerArchiveIcon from "@tabler/icons-react/dist/esm/icons/IconArchive.mjs";
 export const ArchiveIcon = defineIcon("tabler", TablerArchiveIcon);
 
-import TablerArchiveOffIcon from "@tabler/icons-react/dist/esm/icons/IconArchiveOff.mjs";
-export const ArchiveOffIcon = defineIcon("tabler", TablerArchiveOffIcon);
-
 import TablerArrowsLeftRightIcon from "@tabler/icons-react/dist/esm/icons/IconArrowsLeftRight.mjs";
 export const ArrowsLeftRightIcon = defineIcon(
   "tabler",
@@ -519,22 +511,10 @@ export const SpeakerHighIcon = defineIcon("tabler", TablerSpeakerHighIcon);
 import TablerSpeakerSlashIcon from "@tabler/icons-react/dist/esm/icons/IconVolumeOff.mjs";
 export const SpeakerSlashIcon = defineIcon("tabler", TablerSpeakerSlashIcon);
 
-import TablerThumbsUpIcon from "@tabler/icons-react/dist/esm/icons/IconThumbUp.mjs";
-export const ThumbsUpIcon = defineIcon("tabler", TablerThumbsUpIcon);
-
-import TablerColumnsIcon from "@tabler/icons-react/dist/esm/icons/IconColumns.mjs";
-export const ColumnsIcon = defineIcon("tabler", TablerColumnsIcon);
-
 import TablerPlayFilledIcon from "@tabler/icons-react/dist/esm/icons/IconPlayerPlayFilled.mjs";
 export const PlayFilledIcon = defineIcon("tabler", TablerPlayFilledIcon);
 import TablerPauseFilledIcon from "@tabler/icons-react/dist/esm/icons/IconPlayerPauseFilled.mjs";
 export const PauseFilledIcon = defineIcon("tabler", TablerPauseFilledIcon);
-
-import TablerArrowsInSimpleIcon from "@tabler/icons-react/dist/esm/icons/IconArrowsMinimize.mjs";
-export const ArrowsInSimpleIcon = defineIcon(
-  "tabler",
-  TablerArrowsInSimpleIcon,
-);
 
 import TablerHeadphonesIcon from "@tabler/icons-react/dist/esm/icons/IconHeadphones.mjs";
 export const HeadphonesIcon = defineIcon("tabler", TablerHeadphonesIcon);
@@ -581,18 +561,6 @@ export const CodexLogoIcon = defineIcon("custom", CodexLogoArtwork, {
   intendedSizes: [{ width: 32, height: 32 }],
 });
 
-export const HermesLogoIcon = defineIcon("custom", HermesLogoArtwork, {
-  meaning: "Hermes harness",
-  category: "Custom brand mark",
-  provenance:
-    "Bundled Hermes mark reused from old Buzz by explicit design request; see NOTICE.md",
-  intendedSizes: [
-    { width: 24, height: 24 },
-    { width: 32, height: 32 },
-    { width: 48, height: 48 },
-  ],
-});
-
 import TablerImageIcon from "@tabler/icons-react/dist/esm/icons/IconPhoto.mjs";
 export const ImageIcon = defineIcon("tabler", TablerImageIcon);
 
@@ -600,20 +568,11 @@ import TablerOpenAILogoIcon from "@tabler/icons-react/dist/esm/icons/IconBrandOp
 export const OpenAILogoIcon = defineIcon("tabler", TablerOpenAILogoIcon);
 import TablerGoogleLogoIcon from "@tabler/icons-react/dist/esm/icons/IconBrandGoogle.mjs";
 export const GoogleLogoIcon = defineIcon("tabler", TablerGoogleLogoIcon);
-import TablerDatabricksLogoIcon from "@tabler/icons-react/dist/esm/icons/IconBrandDatabricks.mjs";
-export const DatabricksLogoIcon = defineIcon(
-  "tabler",
-  TablerDatabricksLogoIcon,
-);
-import TablerAwsLogoIcon from "@tabler/icons-react/dist/esm/icons/IconBrandAws.mjs";
-export const AwsLogoIcon = defineIcon("tabler", TablerAwsLogoIcon);
 import TablerMicrophoneIcon from "@tabler/icons-react/dist/esm/icons/IconMicrophone.mjs";
 export const MicrophoneIcon = defineIcon("tabler", TablerMicrophoneIcon);
 
 import TablerCircleIcon from "@tabler/icons-react/dist/esm/icons/IconCircle.mjs";
 export const CircleIcon = defineIcon("tabler", TablerCircleIcon);
-import TablerCircleHalfIcon from "@tabler/icons-react/dist/esm/icons/IconCircleHalf.mjs";
-export const CircleHalfIcon = defineIcon("tabler", TablerCircleHalfIcon);
 
 import TablerGaugeIcon from "@tabler/icons-react/dist/esm/icons/IconGauge.mjs";
 export const GaugeIcon = defineIcon("tabler", TablerGaugeIcon);
@@ -660,6 +619,11 @@ export const PhoneIcon = defineIcon("tabler", TablerPhoneIcon);
 
 import TablerFoldIcon from "@tabler/icons-react/dist/esm/icons/IconFold.mjs";
 export const FoldIcon = defineIcon("tabler", TablerFoldIcon);
+import TablerUnfoldIcon from "@tabler/icons-react/dist/esm/icons/IconArrowsMoveVertical.mjs";
+export const UnfoldIcon = defineIcon("tabler", TablerUnfoldIcon);
 
 import TablerCircleDottedIcon from "@tabler/icons-react/dist/esm/icons/IconCircleDotted.mjs";
 export const CircleDottedIcon = defineIcon("tabler", TablerCircleDottedIcon);
+
+import TablerSubtaskIcon from "@tabler/icons-react/dist/esm/icons/IconSubtask.mjs";
+export const SubtaskIcon = defineIcon("tabler", TablerSubtaskIcon);

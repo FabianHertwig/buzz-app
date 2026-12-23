@@ -3,7 +3,7 @@
 // when the reader is narrow, it floats over the history and the composer's end
 // while open.
 import { test, expect } from "./fixture.mjs";
-import { open, settle } from "./timeline.mjs";
+import { anchor, open, settle, wheel } from "./timeline.mjs";
 
 test.use({
   pluginFixtures: true,
@@ -191,12 +191,25 @@ test("the wheel beside or below a short docked plan scrolls the history", async 
     // In the card's margin, inside the aside's box.
     { x: at.aside.left + 3, y: card.y + card.height / 2 },
   ]) {
-    const before = await region.evaluate((element) => element.scrollTop);
+    await settle(page, region);
+    const before = await anchor(page);
     await page.mouse.move(point.x, point.y);
-    for (let i = 0; i < 3; i++) await page.mouse.wheel(0, -120);
-    await expect
-      .poll(() => region.evaluate((element) => element.scrollTop))
-      .toBeLessThan(before - 100);
+    // Completes only when the history itself gets the wheel and then ends a
+    // scroll, so a wheel that the aside takes fails here.
+    await wheel(page, -360, region);
+    // Follow a message on screen: Virtua adds the growth of rows that measure
+    // above the viewport back to scrollTop. Linux WebKit animates a wheel, and
+    // Virtua's correction for a row measured above the viewport ends that
+    // animation wherever it has reached, so require movement past
+    // expectAnchor's 4px "unmoved" tolerance, not a distance.
+    const after = await region.evaluate(
+      (element, id) =>
+        element
+          .querySelector(`[data-message-id="${id}"] p`)
+          .getBoundingClientRect().top - element.getBoundingClientRect().top,
+      before.id,
+    );
+    expect(after).toBeGreaterThan(before.y + 4);
   }
 });
 

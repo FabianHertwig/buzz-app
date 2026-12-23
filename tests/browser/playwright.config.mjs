@@ -4,6 +4,7 @@ const measurementFiles = [
   "channel-opening.spec.mjs",
   "profile-roster-scale.spec.mjs",
   "scroll.spec.mjs",
+  "sidebar-card-hover-scale.spec.mjs",
 ];
 // Cases that need a scrollbar that takes space. Headless Chromium passes
 // --hide-scrollbars by default and only Linux guarantees classic scrollbars,
@@ -64,6 +65,9 @@ export default defineConfig({
     locale: "en-US",
     timezoneId: "UTC",
     serviceWorkers: "block",
+    // Animations make a measurement depend on when it is taken. A spec that
+    // tests an animation opts back in with reducedMotion: "no-preference".
+    reducedMotion: "reduce",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
   },

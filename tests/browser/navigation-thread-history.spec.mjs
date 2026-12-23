@@ -4,11 +4,14 @@ import { test, expect } from "./fixture.mjs";
 import {
   activate,
   clickRow,
+  edge,
   expectAnchor,
   open,
   settle,
+  threadReads,
   upper,
   virtuaIdle,
+  walkRows,
 } from "./timeline.mjs";
 
 import { wheel } from "./timeline.mjs";
@@ -157,186 +160,138 @@ test("Back restores each thread visit before the previous channel", async ({
 });
 
 for (const reading of [false, true]) {
-  test(`ordinary reply-count opening ${reading ? "preserves intervening reading" : "finishes at the bottom"} after held pagination`, async ({
+  test(`ordinary reply-count opening ${reading ? "preserves the reading position" : "follows the latest reply"} when a reply arrives`, async ({
     page,
     app,
   }) => {
     const root = app.histories
       .get("primary/alpha")
       .find((row) => row.content === "Thread root 0");
-    let last;
-    for (let i = 0; i < 120; i++) last = app.reply(root.id, false, false);
+    // Root 0's oldest reply is a broadcast the channel timeline already holds,
+    // so opening pages back until it reaches it and loads every reply.
+    const replies = Array.from({ length: 55 }, () =>
+      app.reply(root.id, false, false),
+    );
+    const last = replies.at(-1);
     await open(page, app, { cold: true });
     await markAllRead(page);
     const region = page.getByRole("region", {
       name: "Thread messages",
       exact: true,
     });
-    let release;
-    const held = new Promise((resolve) => {
-      release = resolve;
-    });
-    let requested = false;
-    const routePattern = "**/api/relay/primary/query";
-    await page.route(routePattern, async (route) => {
-      if (
-        !requested &&
-        route
-          .request()
-          .postDataJSON()
-          .some(
-            (filter) =>
-              filter.depth_limit && filter.thread_cursor !== undefined,
-          )
-      ) {
-        requested = true;
-        await held;
-      }
-      await route.continue();
-    });
-    try {
-      const trigger = page
-        .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
-        .getByRole("button", { name: /^View thread:/ });
-      // Virtua can retain its pointer lock after geometry stops moving. Wait
-      // for input readiness before Playwright tries alternate scroll alignments.
-      await virtuaIdle(page);
-      await trigger.click();
-      await expect.poll(() => requested).toBe(true);
-      // One of the 50 loaded replies is a collapsed descendant.
-      await expect(region.locator("[data-message-id]")).toHaveCount(50);
+    const trigger = page
+      .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
+      .getByRole("button", { name: /^View thread:/ });
+    // Virtua can retain its pointer lock after geometry stops moving. Wait
+    // for input readiness before activating the row trigger.
+    await virtuaIdle(page);
+    const reads = threadReads(page, root.id);
+    await activate(trigger);
+    // Opening pages back to the held broadcast reply, the oldest, behind a
+    // reader who stays on the latest one: the app has the older page with it.
+    const broadcast = app.histories
+      .get("primary/alpha")
+      .find((row) => row.content === "Broadcast reply");
+    await expect
+      .poll(() =>
+        reads.some(
+          ({ filter, ids }) =>
+            filter.until !== undefined && ids?.includes(broadcast.id),
+        ),
+      )
+      .toBe(true);
+    await expect(
+      region.locator(`[data-message-id="${last.id}"]`),
+    ).toBeInViewport();
+    await expect(region).toHaveAttribute("aria-busy", "false");
+    await expect(
+      page.getByRole("textbox", { name: "Reply to thread", exact: true }),
+    ).toBeFocused();
+    const gap = () =>
+      region.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+    await expect.poll(gap).toBeLessThan(4);
+    await settle(page, region);
+    let position = 0;
+    if (reading) {
+      await region.hover();
+      await wheel(page, -500, region);
+      await expect.poll(gap).toBeGreaterThan(80);
+      position = await region.evaluate((el) => el.scrollTop);
+    }
+    const lives = [app.reply(root.id)];
+    const [live] = lives;
+    if (reading) {
+      const jumpToLatest = region.locator("button[data-jump-to-latest]");
+      await expect(jumpToLatest).toHaveAccessibleName("1 new message");
+      expect(await region.evaluate((el) => el.scrollTop)).toBe(position);
+      await jumpToLatest.focus();
+      await page.keyboard.press("Space");
+      await expect(region).toBeFocused();
       await expect(
-        region.getByText("Broadcast descendant", { exact: true }),
-      ).toHaveCount(0);
+        region.locator(`[data-message-id="${live.id}"]`),
+      ).toBeInViewport();
+      await expect(jumpToLatest).toHaveCount(1);
       await expect(
-        region.getByText("Loading thread…", { exact: true }),
-      ).toHaveCount(0);
-      // The panel is presented even while bounded history is still pending.
-      await expect
-        .poll(() =>
-          page.evaluate(() => window.fixtureNavigation.snapshot().status),
-        )
-        .toBe("opened");
-      await expect(region).toHaveAttribute("aria-busy", "false");
+        jumpToLatest.locator("xpath=ancestor::*[@data-visible][1]"),
+      ).toHaveAttribute("inert", "");
+      await expect(
+        jumpToLatest.locator("xpath=ancestor::*[@data-visible][1]"),
+      ).toHaveAttribute("aria-hidden", "true");
+      await expect(region.getByRole("button").and(jumpToLatest)).toHaveCount(0);
+      await expect(jumpToLatest).toBeHidden();
+      await region.hover();
+      await wheel(page, -500, region);
       await expect
         .poll(() =>
           region.evaluate(
             (node) => node.scrollHeight - node.clientHeight - node.scrollTop,
           ),
         )
-        .toBeLessThan(4);
-      let position = 0;
-      if (reading) {
-        const bottom = await region.evaluate((node) => node.scrollTop);
-        await region.hover();
-        // A wheel request is not an exact displacement (Linux WebKit can stop
-        // short), so the reading position is wherever the completed gesture
-        // came to rest; the checks below then hold that value exactly.
-        await wheel(page, -500, region);
-        position = await region.evaluate((node) => node.scrollTop);
-        expect(position, "reading gesture leaves the bottom").toBeLessThan(
-          bottom,
-        );
-      }
-      release();
-      await expect(region.locator("[data-message-id]")).toHaveCount(123);
+        .toBeGreaterThan(80);
+      const nextLive = app.reply(root.id);
+      lives.push(nextLive);
+      await expect(jumpToLatest).toHaveAccessibleName("1 new message");
+      await jumpToLatest.focus();
+      await page.keyboard.press("Enter");
+      await expect(region).toBeFocused();
       await expect(
-        region.getByText("Loading thread…", { exact: true }),
-      ).toHaveCount(0);
-      await expect
-        .poll(() =>
-          page.evaluate(() => window.fixtureNavigation.snapshot().status),
-        )
-        .toBe("opened");
-      if (reading) {
-        expect(await region.evaluate((node) => node.scrollTop)).toBe(position);
-        const jumpToLatest = region.locator("button[data-jump-to-latest]");
-        await expect(jumpToLatest).toHaveAccessibleName("Jump to latest");
-      } else {
-        await expect
-          .poll(() =>
-            region.evaluate(
-              (node) => node.scrollHeight - node.clientHeight - node.scrollTop,
-            ),
-          )
-          .toBeLessThan(4);
-        await expect(
-          region.locator(`[data-message-id="${last.id}"]`),
-        ).toBeInViewport();
-        await expect(
-          page.getByRole("textbox", { name: "Reply to thread", exact: true }),
-        ).toBeFocused();
-      }
-      const live = app.reply(root.id);
+        region.locator(`[data-message-id="${nextLive.id}"]`),
+      ).toBeInViewport();
+      await expect(jumpToLatest).toHaveCount(1);
+      await expect(
+        jumpToLatest.locator("xpath=ancestor::*[@data-visible][1]"),
+      ).toHaveAttribute("inert", "");
+      await expect(
+        jumpToLatest.locator("xpath=ancestor::*[@data-visible][1]"),
+      ).toHaveAttribute("aria-hidden", "true");
+      await expect(region.getByRole("button").and(jumpToLatest)).toHaveCount(0);
+      await expect(jumpToLatest).toBeHidden();
+    } else {
       await expect(
         region.locator(`[data-message-id="${live.id}"]`),
-      ).toBeVisible();
-      if (reading) {
-        expect(await region.evaluate((node) => node.scrollTop)).toBe(position);
-        const jumpToLatest = region.locator("button[data-jump-to-latest]");
-        await expect(jumpToLatest).toHaveAccessibleName("1 new message");
-        await jumpToLatest.focus();
-        await page.keyboard.press("Space");
-        await expect(region).toBeFocused();
-        await expect(
-          region.locator(`[data-message-id="${live.id}"]`),
-        ).toBeInViewport();
-        await expect(jumpToLatest).toHaveCount(1);
-        await expect(
-          jumpToLatest.locator("xpath=ancestor::*[@data-visible][1]"),
-        ).toHaveAttribute("inert", "");
-        await expect(
-          jumpToLatest.locator("xpath=ancestor::*[@data-visible][1]"),
-        ).toHaveAttribute("aria-hidden", "true");
-        await expect(region.getByRole("button").and(jumpToLatest)).toHaveCount(
-          0,
-        );
-        await expect(jumpToLatest).toBeHidden();
-        await region.hover();
-        await wheel(page, -500, region);
-        await expect
-          .poll(() =>
-            region.evaluate(
-              (node) => node.scrollHeight - node.clientHeight - node.scrollTop,
-            ),
-          )
-          .toBeGreaterThan(80);
-        const nextLive = app.reply(root.id);
-        await expect(jumpToLatest).toHaveAccessibleName("1 new message");
-        await jumpToLatest.focus();
-        await page.keyboard.press("Enter");
-        await expect(region).toBeFocused();
-        await expect(
-          region.locator(`[data-message-id="${nextLive.id}"]`),
-        ).toBeInViewport();
-        await expect(jumpToLatest).toHaveCount(1);
-        await expect(
-          jumpToLatest.locator("xpath=ancestor::*[@data-visible][1]"),
-        ).toHaveAttribute("inert", "");
-        await expect(
-          jumpToLatest.locator("xpath=ancestor::*[@data-visible][1]"),
-        ).toHaveAttribute("aria-hidden", "true");
-        await expect(region.getByRole("button").and(jumpToLatest)).toHaveCount(
-          0,
-        );
-        await expect(jumpToLatest).toBeHidden();
-      } else {
-        await expect(
-          region.locator(`[data-message-id="${live.id}"]`),
-        ).toBeInViewport();
-      }
-      // Expansion changes visibility, not the loaded-history count.
-      await region.getByRole("button", { name: /^View 1 reply/ }).click();
-      await expect(
-        region.getByText("Broadcast descendant", { exact: true }),
       ).toBeInViewport();
-      await expect(region.locator("[data-message-id]")).toHaveCount(
-        reading ? 126 : 125,
-      );
-    } finally {
-      release();
-      await page.unroute(routePattern);
     }
+    // The oldest reply's branch loaded collapsed. Expanding it shows a reply
+    // the thread already holds, so from here the relay is asked for no more
+    // of this thread, and a reader scrolling down passes every reply once.
+    const before = reads.length;
+    await edge(page, -1, region);
+    const row = (text) =>
+      region.locator("[data-message-id]").filter({
+        has: page.getByText(text, { exact: true }),
+      });
+    await expect(row("Broadcast descendant")).toHaveCount(0);
+    await region.getByRole("button", { name: /^View 1 reply/ }).click();
+    await expect(row("Broadcast descendant")).toBeInViewport();
+    await walkRows(region, [
+      root.id,
+      broadcast.id,
+      await row("Broadcast descendant").getAttribute("data-message-id"),
+      await row("Unread reply 0").getAttribute("data-message-id"),
+      ...replies.map((reply) => reply.id),
+      ...lives.map((reply) => reply.id),
+    ]);
+    expect(reads).toHaveLength(before);
   });
 }
 
@@ -903,12 +858,11 @@ test("header openings keep focus while a main-pane thread is retained", async ({
     .get("primary/alpha")
     .find((row) => row.content.startsWith("Thread root"));
   const main = page.locator("[data-main-workspace]");
-  const topbar = page.getByRole("navigation", { name: "Apps dock" });
-  const messages = topbar.getByRole("tab", {
-    name: "Messages",
-    exact: true,
-  });
-  const projects = topbar.getByRole("tab", { name: "Workflows", exact: true });
+  // Messages is no longer a tab: the window header's Back button returns to it.
+  const messages = page.getByRole("button", { name: "Go back", exact: true });
+  const projects = page
+    .getByRole("navigation", { name: "Pages", exact: true })
+    .getByRole("button", { name: "Workflows", exact: true });
   const inbox = activityRow(page);
   for (const leave of [inbox, projects]) {
     await page
@@ -921,13 +875,17 @@ test("header openings keep focus while a main-pane thread is retained", async ({
     await leave.click();
     await messages.focus();
     await messages.press("Enter");
+    // Back returns to the visit that held the retained thread.
     await expect(
-      main.getByRole("tab", { name: "Alpha", exact: true }),
-    ).toHaveAttribute("aria-selected", "true");
+      main.getByRole("textbox", { name: "Reply to thread", exact: true }),
+    ).toBeVisible();
     await messages.evaluate(
       () => new Promise((resolve) => requestAnimationFrame(resolve)),
     );
     await expect(messages).toBeFocused();
+    // Back restored the retained thread; return to the conversation so the
+    // next pass can open its thread again.
+    await main.getByRole("tab", { name: "Alpha", exact: true }).click();
   }
 });
 

@@ -1,6 +1,13 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { Panels, RegisteredPanel } from "../../features/panels/service";
 
+const noPanels: readonly RegisteredPanel[] = [];
 type Opened = {
   id: string;
   panel: RegisteredPanel;
@@ -43,14 +50,9 @@ export function usePanelLauncher(panels: Panels, ready: boolean) {
     )
       before.trigger.focus();
   }, [opened, panels]);
-  return {
-    panelRef,
-    available: ready ? available : [],
-    selected: selected?.panel,
-    target: selected?.target,
-    openingId: selected?.id,
-    opening: selected ? opened : undefined,
-    launch(panel: RegisteredPanel, trigger: HTMLButtonElement) {
+  // Stable, so the shell's launchers render only when what they show changes.
+  const launch = useCallback(
+    (panel: RegisteredPanel, trigger: HTMLButtonElement) => {
       const { launcher } = panel;
       if (ready && launcher && panels.snapshot().includes(panel))
         setOpened((current) =>
@@ -64,26 +66,21 @@ export function usePanelLauncher(panels: Panels, ready: boolean) {
               },
         );
     },
-    canOpen(target: string) {
-      return ready && !!panels.resolve(target);
-    },
-    /** Show whichever registered panel claims this target; reopening keeps it. */
-    open(target: string, trigger: HTMLButtonElement) {
-      const panel = ready ? panels.resolve(target) : undefined;
-      if (panel)
-        setOpened((current) => ({
-          id:
-            current?.panel === panel && current.target === target
-              ? current.id
-              : crypto.randomUUID(),
-          panel,
-          target,
-          trigger,
-        }));
-    },
-    close() {
-      // Bind to this opening, not merely this panel: reopening gets a new lifetime.
-      setOpened((current) => (current === opened ? undefined : current));
-    },
+    [panels, ready],
+  );
+  // Bind to this opening, not merely this panel: reopening gets a new lifetime.
+  const close = useCallback(
+    () => setOpened((current) => (current === opened ? undefined : current)),
+    [opened],
+  );
+  return {
+    panelRef,
+    available: ready ? available : noPanels,
+    selected: selected?.panel,
+    target: selected?.target,
+    openingId: selected?.id,
+    opening: selected ? opened : undefined,
+    launch,
+    close,
   };
 }

@@ -5,6 +5,9 @@ import type { IdentityNames } from "../identity-names/service";
 import type { PresenceActivity } from "../presence/activity";
 import type { Context } from "@deepseek-ai/cordis";
 import { createRelaySession, type RelaySession } from "./session";
+import { wakeGap } from "./wake-gap";
+import type { ShadowBadgeGates, ShadowReportRegistry } from "./activity-shadow";
+import type { QuietAgentRegistry } from "./quiet-agents";
 import { createHeadPersistence } from "./persistence";
 import { nativeChannelMedia, nativeMediaUrl } from "./native";
 import { purgeRelayCache } from "./partition-purge";
@@ -28,7 +31,6 @@ const REFUSAL_ERRORS: Record<CommunityRefusal, string> = {
   access: "restricted: authorization denied",
 };
 const WAKE_TICK_MS = 5_000;
-const WAKE_GAP_MS = 15_000;
 
 export type RelaySnapshot = Readonly<{
   status: "disconnected" | "connecting" | "ready" | "error";
@@ -116,6 +118,12 @@ export function provideRelay(
   verifyStored?: ReadTransport["verifyStored"],
   /** Forgets the sign-in server's cached refusals for a community. */
   askAgain?: (relay: string) => Promise<void>,
+  /** Conversations plugins made quiet for agents, read per session. */
+  quietAgents?: QuietAgentRegistry,
+  /** Host-side registry collecting per-session unread shadow reports. */
+  shadowReports?: ShadowReportRegistry,
+  /** Notification gates matching `observeCommunityUnread` badge filtering. */
+  badgeGates?: ShadowBadgeGates,
 ) {
   let disposed = false;
   let generation = 0;
@@ -193,11 +201,11 @@ export function provideRelay(
     let cached: ReturnType<typeof createRelaySession> | undefined;
     let handedOff = false;
     try {
+      const relayAuthor = await persistence.roster?.author();
       const startup = await persistence.readStartup?.();
-      const saved = startup?.discovery;
       if (
-        !saved ||
-        !/^[0-9a-f]{64}$/.test(saved.relayAuthor) ||
+        !relayAuthor ||
+        !/^[0-9a-f]{64}$/.test(relayAuthor) ||
         disposed ||
         current !== generation ||
         signal.aborted
@@ -207,10 +215,15 @@ export function provideRelay(
         {
           viewer: resume.viewer,
           scope: resume.scope,
-          relayAuthor: saved.relayAuthor,
+          relayAuthor,
           verifiedProfiles: savedVerifiedProfileAuthority(
             startup?.verifiedProfiles,
           ),
+          // What the relay last advertised, so saved channels whose roster a
+          // membership authority signs show before the connection.
+          ...(startup?.membershipAuthority === true
+            ? { membershipAuthority: true as const }
+            : {}),
           query: () =>
             Promise.reject(
               new ReadError(
@@ -220,17 +233,19 @@ export function provideRelay(
             ),
           // The same URLs the connection will use, so restored avatars show
           // their saved images at once instead of after it connects.
-          media: (url, size) =>
+          media: (url, size, channel) =>
             mediaUrl(
               url,
               nativeIdentityEnabled() ? nativeMediaUrl : undefined,
               resume.scope,
               size,
+              channel,
             ),
           ...(verifyStored ? { verifyStored } : {}),
         },
         {
           identityNames,
+          ...(quietAgents ? { quietAgents } : {}),
           prepared: true,
           cachedOnly: true,
           persistence,
@@ -422,6 +437,9 @@ export function provideRelay(
           }
           const successor = createRelaySession(transport, {
             identityNames,
+            ...(quietAgents ? { quietAgents } : {}),
+            ...(shadowReports ? { shadowReports } : {}),
+            ...(badgeGates ? { badgeGates } : {}),
             agentChoices,
             localAgents,
             ...(ownerMentionStore ? { ownerMentionStore } : {}),
@@ -429,6 +447,7 @@ export function provideRelay(
             prepared: true,
             // Keep intent preparation, but do not fetch every unopened channel.
             warm: false,
+            backgroundLane: true,
             ...(reloading ? { revalidate: true } : {}),
             initialChannelId: readView<string | undefined>(
               transportPartition(transport),
@@ -614,13 +633,9 @@ export function provideRelay(
     const visible = () => {
       if (document.visibilityState === "visible") resume();
     };
-    // Timers stop while the machine sleeps. A large gap between ticks means
-    // it woke up, which a desktop window does not always report as focus.
-    let tick = Date.now();
+    const woke = wakeGap();
     const wake = setInterval(() => {
-      const now = Date.now();
-      if (now - tick > WAKE_GAP_MS) resume();
-      tick = now;
+      if (woke()) resume();
     }, WAKE_TICK_MS);
     if (typeof window !== "undefined") {
       window.addEventListener("online", network);

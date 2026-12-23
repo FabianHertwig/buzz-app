@@ -1,5 +1,5 @@
 import { brokerSocket, openBrokerSocket } from "../tests/broker-socket.mjs";
-import { createServer } from "node:http";
+import { createServer, request } from "node:http";
 import { createHash } from "node:crypto";
 import { afterEach, expect, it } from "vitest";
 import {
@@ -15,6 +15,10 @@ import { createRelayReader } from "../src/features/relay/reader.ts";
 import { createReadState } from "../src/features/relay/read-state.ts";
 import { readJournal } from "../src/features/relay/read-state-storage.ts";
 import {
+  PublishNotSent,
+  PublishRejected,
+} from "../src/features/relay/outbox.ts";
+import {
   ReadStateTimestampRejected,
   READ_STATE_TIMESTAMP_REFUSAL,
 } from "../src/features/relay/read-state-host.ts";
@@ -29,7 +33,7 @@ const community = "01234567-89ab-cdef-0123-456789abcdef";
 async function harness(discovered = true) {
   const key = generateSecretKey(),
     viewer = getPublicKey(key);
-  let handler, response, published;
+  let handler, response, published, refusal;
   const calls = [];
   const socket = brokerSocket((event) => {
     published = event;
@@ -51,17 +55,15 @@ async function harness(discovered = true) {
         const [type, event] = JSON.parse(text);
         if (
           type === "EVENT" &&
-          Math.abs(event.created_at - Math.floor(Date.now() / 1000)) > 900
+          (refusal ||
+            Math.abs(event.created_at - Math.floor(Date.now() / 1000)) > 900)
         ) {
           socket.publications.push(event);
+          const reason = refusal ?? READ_STATE_TIMESTAMP_REFUSAL;
+          refusal = undefined;
           queueMicrotask(() =>
             connection.onmessage?.({
-              data: JSON.stringify([
-                "OK",
-                event.id,
-                false,
-                READ_STATE_TIMESTAMP_REFUSAL,
-              ]),
+              data: JSON.stringify(["OK", event.id, false, reason]),
             }),
           );
           return;
@@ -137,6 +139,8 @@ async function harness(discovered = true) {
   const base = `http://127.0.0.1:${server.address().port}`;
   const transport = await connectBrokerTransport(base);
   const requests = createRelayReader(transport);
+  const arrival = () =>
+    new Promise((resolve) => server.once("request", resolve));
   disposals.push(() => requests.dispose());
   return {
     key,
@@ -148,6 +152,28 @@ async function harness(discovered = true) {
     },
     reader: requests.reader,
     calls,
+    /** Resolves once the broker has taken the next request. */
+    arrival,
+    /** Starts an upload the broker is left reading until `finish` is called. */
+    async heldPost(route, value) {
+      const bytes = Buffer.from(JSON.stringify(value));
+      const arrived = arrival();
+      const client = request(`${base}/api/relay/${route}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      const status = new Promise((resolve, reject) =>
+        client
+          .once("response", (res) => resolve(res.resume().statusCode))
+          .once("error", reject),
+      );
+      client.write(bytes.subarray(0, -1));
+      await arrived;
+      return () => {
+        client.end(bytes.subarray(-1));
+        return status;
+      };
+    },
     envelope(events = []) {
       return {
         read_state_snapshot: 1,
@@ -160,6 +186,9 @@ async function harness(discovered = true) {
     },
     reply(value) {
       response = value;
+    },
+    refuseNext(reason) {
+      refusal = reason;
     },
     post(route, value, headers) {
       return fetch(`${base}/api/relay/${route}`, {
@@ -185,7 +214,23 @@ it("real broker discovery -> reader snapshot and scoped encrypted signing/public
   expect(await h.transport.readState.decode([event], signal)).toEqual([
     { eventId: event.id, blob },
   ]);
+  // The app starts more decodes at once than the broker reads at a time, so a
+  // decode that finds every slot taken waits for one.
+  const held = [
+    await h.heldPost("read-state-decode", [event]),
+    await h.heldPost("thread-follows-decode", []),
+  ];
+  const arrived = h.arrival();
+  const waiting = h.transport.readState.decode([event], signal);
+  await arrived;
+  expect(await Promise.all(held.map((finish) => finish()))).toEqual([200, 200]);
+  expect(await waiting).toEqual([{ eventId: event.id, blob }]);
   await h.start();
+  // A policy refusal is a definite rejection, never a send to repeat.
+  h.refuseNext("blocked: writes are fenced");
+  const refused = h.transport.readState.publish(event, signal);
+  await expect(refused).rejects.toBeInstanceOf(PublishRejected);
+  await expect(refused).rejects.not.toBeInstanceOf(PublishNotSent);
   await h.transport.readState.publish(event, signal);
   expect(await h.reader.readStateSnapshot({ fresh: true })).toEqual([event]);
   expect(h.calls.map((call) => new URL(call.url).pathname)).toEqual([

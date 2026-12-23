@@ -1,5 +1,4 @@
 import type { AgentProtection } from "../../features/agent-protection/service";
-import type { Spawn } from "./claude";
 import type { TranscriptSource } from "./protection-transcript";
 export const PROTECTED_CLAUDE_VERSION = "2.1.305";
 export type ClaudeProtection = Readonly<{
@@ -168,20 +167,8 @@ const PROTECTED_PROCESSES: Readonly<Record<string, string>> = {
 /** The declared process that runs the protected release on this computer.
  * The host checks its bytes against the manifest's pin and runs its own copy
  * of them, so a wrong `uname` answer only names a pin that fails. */
-export async function protectedRuntime(spawn: Spawn) {
-  let stdout = "";
-  const process = await spawn("platform", {
-    onStdout: (data) => {
-      stdout += data;
-    },
-  });
-  const timer = setTimeout(() => void process.kill(), 15000);
-  try {
-    await process.exited;
-  } finally {
-    clearTimeout(timer);
-  }
-  const id = PROTECTED_PROCESSES[stdout.trim()];
+export async function protectedRuntime(platform?: () => Promise<string>) {
+  const id = platform && PROTECTED_PROCESSES[await platform()];
   if (!id) throw new Error("Protected Claude needs a Mac");
   return id;
 }

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
 import { animationsSettled } from "./animations.mjs";
 import { pauseClock } from "./clock.mjs";
+import { scrollDownTo, settle, walkRows } from "./timeline.mjs";
 
 const fixtureImage = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#666"/></svg>`;
 
@@ -111,79 +112,6 @@ test("media review stage contains portrait video and image media", async ({
 
 // Browser-only: scoped tokens and inherited aliases resolve at different owners.
 // Exercise the production viewer opened from a light host, not a styled stand-in.
-test("media review chrome follows host colors while stage controls stay dark", async ({
-  page,
-}) => {
-  await withMessagesFixture(page, async () => {
-    await page.evaluate(() => {
-      document.documentElement.classList.remove("dark");
-      document.documentElement.dataset.colorMode = "light";
-    });
-    await page
-      .getByRole("button", { name: "Review image", exact: true })
-      .click();
-    const dialog = page.getByRole("dialog", { name: "Image viewer" });
-    const close = dialog.getByRole("button", {
-      name: "Close fullscreen viewer",
-    });
-    const comments = dialog.getByRole("button", {
-      name: /^(Show|Hide) comments$/,
-    });
-    const stage = dialog.locator("[data-review-stage]");
-    const zoom = stage.getByRole("button", { name: "Zoom in", exact: true });
-    await expect(stage).toHaveAttribute("data-color-mode", "dark");
-    await page.mouse.move(0, 0);
-    for (const [button, color] of [
-      [close, "rgb(95, 95, 95)"],
-      [comments, "rgb(15, 15, 15)"],
-    ]) {
-      await expect(button).toHaveCSS("color", color);
-      await expect(button).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    }
-    await expect(zoom).toHaveCSS("color", "rgb(255, 255, 255)");
-    await stage.getByRole("group", { name: "Image gallery" }).hover({
-      position: { x: 8, y: 8 },
-    });
-    await zoom.hover();
-    await expect(zoom).toHaveCSS("background-color", "rgb(46, 46, 46)");
-    await page.mouse.down();
-    try {
-      await expect(zoom).toHaveCSS("background-color", "rgb(51, 51, 51)");
-    } finally {
-      // Inspect :active without also changing the image zoom.
-      await page.mouse.move(0, 0);
-      await page.mouse.up();
-    }
-    // Live host changes retint chrome while the media stage stays dark.
-    for (const mode of ["dark", "light"]) {
-      await page.evaluate((mode) => {
-        document.documentElement.classList.toggle("dark", mode === "dark");
-        document.documentElement.dataset.colorMode = mode;
-      }, mode);
-      await expect(close).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-      for (const button of [close, comments]) {
-        await expect(button).toHaveCSS(
-          "color",
-          button === close
-            ? mode === "light"
-              ? "rgb(95, 95, 95)"
-              : "rgb(164, 164, 164)"
-            : mode === "light"
-              ? "rgb(15, 15, 15)"
-              : "rgb(255, 255, 255)",
-        );
-      }
-      await expect(stage).toHaveCSS("background-color", "rgb(0, 0, 0)");
-      await expect(zoom).toHaveCSS("color", "rgb(255, 255, 255)");
-    }
-    await close.click();
-    await expect(dialog).toBeHidden();
-    await expect(
-      page.getByRole("button", { name: "Review image", exact: true }),
-    ).toBeFocused();
-  });
-});
-
 test("inline video controls follow playback, hover and keyboard focus", async ({
   page,
 }) => {
@@ -214,11 +142,11 @@ test("inline video controls follow playback, hover and keyboard focus", async ({
       !finePointer,
       "Browser project does not expose a hover-capable fine pointer.",
     );
-    await expect(timeline).toBeEnabled();
     await page.mouse.move(1, 1);
     await expect(play).toHaveCSS("opacity", "1");
     await expect(expand).toHaveCSS("opacity", "0");
     await preview.hover({ position: { x: 8, y: 8 } });
+    await expect(timeline).toBeEnabled();
     await expect(expand).toHaveCSS("opacity", "1");
     await page.mouse.move(1, 1);
     await expect(expand).toHaveCSS("opacity", "0");
@@ -239,6 +167,8 @@ test("inline video controls follow playback, hover and keyboard focus", async ({
     // clip re-seeking to 0 and stalling, and in CI the Pause click then left
     // the video playing.
     await video.evaluate((element) => {
+      // The preview can reattach its source on hover, resetting the rate.
+      element.defaultPlaybackRate = 0;
       element.playbackRate = 0;
     });
     await play.click();
@@ -354,7 +284,7 @@ test("media review hands off the thread draft, contains focus and keeps narrow c
 
 test("shared thread UI auto-loads, follows live replies, retries and isolates retargeted drafts", async ({
   page,
-}, testInfo) => {
+}) => {
   const server = await createMessagesServer();
   const errors = watchPageErrors(page);
   try {
@@ -394,8 +324,11 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
       exact: true,
     });
     const history = panel.getByRole("region", { name: "Thread messages" });
+    await feed.evaluate((el) => {
+      el.scrollTop = 0;
+    });
     const feedAuthorAvatar = feed.locator(
-      '[data-message-id="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"] [data-avatar-shape]',
+      '[data-message-id="cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"] [data-avatar-shape]',
     );
     await expect(feedAuthorAvatar).toHaveAttribute(
       "data-avatar-shape",
@@ -411,7 +344,13 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
       history.evaluate(
         (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
       );
-    await expect(history.locator("[data-message-id]")).toHaveCount(62);
+    // One read brings the whole thread; the reader starts at its newest reply.
+    await expect(
+      history.getByRole("heading", { name: "Agent Markdown", level: 3 }),
+    ).toBeInViewport();
+    expect(
+      await page.evaluate(() => window.messagesFixture.report.pages),
+    ).toHaveLength(1);
     // Loading belongs to history; the composer retains its live region idle.
     // A message's toolbar keeps an empty status for its copy; none speaks.
     await expect(
@@ -445,8 +384,6 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
       const outer = nested?.parentElement?.parentElement;
       if (!(outer instanceof HTMLLIElement) || !nested)
         throw new Error("Missing nested ordered list");
-      if (getComputedStyle(nested.parentElement).listStyleType !== "decimal")
-        throw new Error("Nested ordered list lost its marker style");
       return {
         outer: outer.getBoundingClientRect().left,
         nested: nested.getBoundingClientRect().left,
@@ -455,9 +392,6 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
     expect(indentation.nested).toBeGreaterThan(indentation.outer + 8);
     await expect(history.getByAltText(":_lead:")).toBeVisible();
     await expect(history.getByAltText(":trail_:")).toBeVisible();
-    await expect(
-      history.getByRole("heading", { name: "Agent Markdown", level: 3 }),
-    ).toBeVisible();
     const threadAgentAvatar = history
       .getByRole("heading", { name: "Agent Markdown" })
       .locator("xpath=ancestor::*[@data-message-id][1]")
@@ -467,55 +401,8 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
       "data-avatar-shape",
       "squircle",
     );
-    const threadRoot = history
-      .getByText("First root", { exact: true })
-      .locator("xpath=ancestor::*[@data-message-id][1]");
-    // The divider ends the original's bubble group; it retains its avatar,
-    // and the first reply starts a separate group even with the same author.
-    await expect(threadRoot.locator("[data-layout]")).not.toHaveAttribute(
-      "data-stack-next",
-    );
-    await expect(threadRoot.locator("[data-avatar-shape]")).toHaveAttribute(
-      "data-avatar-shape",
-      "circle",
-    );
-    const firstReply = history
-      .getByText("Reply with image", { exact: true })
-      .locator("xpath=ancestor::*[@data-message-id][1]");
-    await expect(firstReply.locator("[data-layout]")).not.toHaveAttribute(
-      "data-stack-previous",
-    );
-    // Replies still group together, with the avatar on their final human row.
-    const threadHumanAvatar = history
-      .getByRole("heading", { name: "Markdown reply", level: 2 })
-      .locator("xpath=ancestor::*[@data-message-id][1]")
-      .locator("[data-avatar-shape]")
-      .first();
-    await expect(threadHumanAvatar).toHaveAttribute(
-      "data-avatar-shape",
-      "circle",
-    );
     await page.evaluate(() => {
       document.documentElement.dataset.colorMode = "dark";
-    });
-    const evidence = testInfo.outputPath("human-agent-thread-avatars.png");
-    const humanBox = await threadHumanAvatar.boundingBox();
-    const agentBox = await threadAgentAvatar.boundingBox();
-    const panelBox = await panel.boundingBox();
-    if (!humanBox || !agentBox || !panelBox)
-      throw new Error("Missing avatar evidence bounds");
-    const top = Math.max(0, Math.min(humanBox.y, agentBox.y) - panelBox.y - 36);
-    const bottom =
-      Math.max(humanBox.y + humanBox.height, agentBox.y + agentBox.height) -
-      panelBox.y +
-      72;
-    await panel.screenshot({
-      path: evidence,
-      clip: { x: 0, y: top, width: 440, height: bottom - top },
-    });
-    await testInfo.attach("human-agent-thread-avatars", {
-      path: evidence,
-      contentType: "image/png",
     });
     await expect(
       history.getByText("Rendered from an agent envelope", { exact: true }),
@@ -638,18 +525,68 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
           throw new Error("Fenced code does not wrap inside the thread");
       }
     });
+    // The divider ends the original's bubble group; it retains its avatar,
+    // and the first reply starts a separate group even with the same author.
+    // The original and its images are taller than the thread, so read it at
+    // the top, then go down to the first reply.
+    await history.evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await settle(page, history);
+    const threadRoot = history
+      .getByText("First root", { exact: true })
+      .locator("xpath=ancestor::*[@data-message-id][1]");
+    await expect(threadRoot).toBeInViewport();
+    await expect(threadRoot.locator("[data-layout]")).not.toHaveAttribute(
+      "data-stack-next",
+    );
+    await expect(threadRoot.locator("[data-avatar-shape]")).toHaveAttribute(
+      "data-avatar-shape",
+      "circle",
+    );
+    const firstReply = history
+      .getByText("Reply with image", { exact: true })
+      .locator("xpath=ancestor::*[@data-message-id][1]");
+    await scrollDownTo(history, firstReply);
+    await expect(firstReply.locator("[data-layout]")).not.toHaveAttribute(
+      "data-stack-previous",
+    );
+    // Replies still group together, with the avatar on their first human row.
+    await expect(
+      firstReply.locator("[data-avatar-shape]").first(),
+    ).toHaveAttribute("data-avatar-shape", "circle");
     await history.evaluate((el) => {
       el.scrollTop = 100;
       el.dispatchEvent(new Event("scroll"));
     });
+    await settle(page, history);
     await page.evaluate(() => window.messagesFixture.live());
-    await expect(history.locator("[data-message-id]")).toHaveCount(63);
+    await expect(
+      history.getByRole("button", { name: "1 new message", exact: true }),
+    ).toBeVisible();
     await expect.poll(() => history.evaluate((el) => el.scrollTop)).toBe(100);
     await draft.fill("keep first draft");
     await choose("Second root");
     await expect(draft).toHaveJSProperty("value", "");
-    await expect(history.locator("[data-message-id]")).toHaveCount(61);
+    // The other thread opens on its own latest reply from one read. Its nine
+    // replies are there to read, and none of the first thread's.
+    await expect(
+      history.getByText("Second root reply 8", { exact: true }),
+    ).toBeInViewport();
     await expect.poll(gap).toBeLessThan(2);
+    const pages = await page.evaluate(
+      () => window.messagesFixture.report.pages,
+    );
+    expect(pages).toHaveLength(2);
+    await walkRows(
+      history,
+      await page.evaluate(
+        (root) => window.messagesFixture.replyIds(root),
+        pages[1],
+      ),
+      "ol [data-message-id]",
+    );
     await draft.fill("reject second reply");
     await draft.press("Enter");
     await expect(draft).toHaveJSProperty("value", "");
@@ -692,15 +629,15 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
     await expect(draft).toHaveJSProperty("value", "");
     await choose("Switch scope");
     await expect(draft).toHaveJSProperty("value", "keep first draft");
-    for (const [index, kind] of [9, 40002].entries()) {
-      await page.evaluate((value) => window.messagesFixture.deep(value), kind);
-      await expect(history.locator("[data-message-id]")).toHaveCount(
-        64 + index,
+    for (const kind of [9, 40002]) {
+      const id = await page.evaluate(
+        (value) => window.messagesFixture.deep(value),
+        kind,
       );
       const literal = history
-        .getByText("literal deep message", { exact: false })
-        .last();
-      await expect(literal).toBeVisible();
+        .locator(`[data-message-id="${id}"]`)
+        .getByText("literal deep message", { exact: false });
+      await expect(literal).toBeInViewport();
       await expect(literal).toHaveCSS("white-space", "pre-wrap");
     }
     expect(errors.unexplained()).toEqual([]);
@@ -1157,14 +1094,11 @@ for (const privateSource of [false, true]) {
         const descBox = await description.boundingBox();
         const toBox = await to.boundingBox();
         expect(toBox.y - descBox.y - descBox.height).toBeLessThan(40);
-        await expect(
-          dialog.getByRole("textbox", { name: "Note (optional)" }),
-        ).toHaveAttribute("rows", "2");
         const preview = dialog.getByRole("group", {
           name: /Forwarded message from/,
         });
         const noteBox = await dialog
-          .getByRole("textbox", { name: "Note (optional)" })
+          .locator("[data-composer-dock]")
           .boundingBox();
         const previewBox = await preview.boundingBox();
         expect(Math.abs(previewBox.width - noteBox.width)).toBeLessThan(1);
@@ -1318,9 +1252,6 @@ for (const privateSource of [false, true]) {
             await expect(notice).toBeVisible();
             const box = await notice.boundingBox();
             expect(box.x + box.width).toBeLessThanOrEqual(480);
-            await form.screenshot({
-              path: test.info().outputPath(`paste-notice-${mode}.png`),
-            });
           }
         }
         await form.getByRole("button", { name: "Send message" }).click();

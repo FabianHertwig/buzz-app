@@ -13,7 +13,7 @@ import { scrollAvatarPalette } from "./scroll-avatar-palette";
 import { avatarColors } from "./avatar-colors";
 import editorStyles from "./AvatarEditor.module.css";
 import { uploadAvatar } from "./avatar-upload";
-import { animatedAvatarUrl } from "./animated-avatar";
+import { animatedAvatarPicture } from "../../shared/avatar-source";
 import styles from "./AnimatedAvatarCapture.module.css";
 import {
   type AvatarCameraDevice,
@@ -275,7 +275,7 @@ export function AnimatedAvatarCapture({
         request.signal,
       );
       request.signal.throwIfAborted();
-      onApply(animatedAvatarUrl(posterUrl, animationUrl));
+      onApply(animatedAvatarPicture(posterUrl, animationUrl));
     } catch (reason) {
       if (!request.signal.aborted) {
         setError(

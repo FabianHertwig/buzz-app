@@ -86,9 +86,12 @@ const method = (body: string): unknown => {
 /** What the app's native listener does: a token per server, 404 for a wrong
  * one, 405 for `GET`, and a JSON reply or 202 for each `POST /mcp`. An
  * `initialize` that succeeds claims the server's one session, and later
- * requests must name it; before it, only discovery and `ping` are answered. A
- * second `initialize` stops the server. */
-const serve: ServeMcp = async (handler) => {
+ * requests must name it; before it, only discovery and `ping` are answered.
+ * Without `sharedSession`, a second `initialize` stops the server; with
+ * `sharedSession`, additional clients holding the token can initialize and
+ * join the same session. */
+const serve: ServeMcp = async (handler, options) => {
+  const shared = options?.sharedSession === true;
   const token = randomBytes(32).toString("base64url");
   const session = randomBytes(32).toString("base64url");
   let claim: "unclaimed" | "claiming" | "claimed" = "unclaimed";
@@ -119,15 +122,15 @@ const serve: ServeMcp = async (handler) => {
       const kind = method(body);
       const claiming = named === undefined && kind === "initialize";
       if (claiming) {
-        if (claim !== "unclaimed") {
+        if (!shared && claim !== "unclaimed") {
           server.close();
           return end(404);
         }
-        claim = "claiming";
+        if (claim === "unclaimed") claim = "claiming";
       } else if (named === undefined) {
         // goose first asks `server/discover`.
         if (
-          claim === "claimed" ||
+          (!shared && claim === "claimed") ||
           (kind !== "server/discover" && kind !== "ping")
         )
           return end(404);
@@ -136,7 +139,8 @@ const serve: ServeMcp = async (handler) => {
       if (claiming) {
         joined =
           (reply as { result?: unknown } | undefined)?.result !== undefined;
-        claim = joined ? "claimed" : "unclaimed";
+        if (joined) claim = "claimed";
+        else if (!shared) claim = "unclaimed";
       }
       end(reply === undefined ? 202 : 200, JSON.stringify(reply));
     });
@@ -189,6 +193,7 @@ type Send = {
 /** A goose whose Buzz tool calls and own requests are recorded; sends
  * succeed without reaching a relay. */
 async function live(env?: Readonly<Record<string, string | null>>) {
+  hits.length = 0;
   const calls: Call[] = [];
   const tools: ToolServer = async (conversation, message) => {
     calls.push({
@@ -872,6 +877,77 @@ describe.skipIf(!BIN)("goose-acp", () => {
       ).toMatchObject({ ok: false });
   });
 
+  it("omits Goose subagent delegation when off and enables summon plus shared Buzz MCP when on", {
+    timeout: 180_000,
+  }, async () => {
+    const { goose, cwd, tools } = await live({
+      OPENAI_API_KEY: "local-test-only",
+      OPENAI_HOST: "http://127.0.0.1:1",
+      OPENAI_BASE_URL: null,
+    });
+    const probeSecondClient = async (server: {
+      url: string;
+      headers: readonly Readonly<{ name: string; value: string }>[];
+    }) =>
+      fetch(server.url, {
+        method: "POST",
+        headers: {
+          ...Object.fromEntries(
+            server.headers.map(({ name, value }) => [name, value]),
+          ),
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "probe", version: "1.0.0" },
+          },
+        }),
+      });
+    try {
+      const offSession = await goose.open({
+        cwd,
+        tools,
+        choice: () => ({ provider: "openai", model: "gpt-4o" }),
+        systemPrompt: "You are a Buzz agent.",
+        subagents: false,
+      });
+      const offTools = (await goose.request("_goose/unstable/tools/list", {
+        sessionId: offSession.id,
+      })) as { tools: { name: string }[] };
+      const offNames = offTools.tools.map((tool) => tool.name);
+      expect(offNames).toContain("buzz__send");
+      expect(offNames).not.toContain("delegate");
+      if (!offSession.server) throw new Error("no Buzz MCP server");
+      // Single-claim MCP rejects a second initialize when subagents are off.
+      expect((await probeSecondClient(offSession.server)).status).toBe(404);
+
+      const onSession = await goose.open({
+        cwd,
+        tools,
+        choice: () => ({ provider: "openai", model: "gpt-4o" }),
+        systemPrompt: "You are a Buzz agent.",
+        subagents: true,
+      });
+      const onTools = (await goose.request("_goose/unstable/tools/list", {
+        sessionId: onSession.id,
+      })) as { tools: { name: string }[] };
+      const onNames = onTools.tools.map((tool) => tool.name);
+      expect(onNames).toContain("buzz__send");
+      expect(onNames).toContain("delegate");
+      if (!onSession.server) throw new Error("no Buzz MCP server");
+      // Shared-session MCP admits a second initialize (for delegates) when on.
+      expect((await probeSecondClient(onSession.server)).status).toBe(200);
+    } finally {
+      await goose.kill();
+    }
+  });
+
   it.each(["databricks", "databricks_v2"] as const)(
     "sends only the forwarded bearer for a %s turn and its delegate",
     {
@@ -885,6 +961,7 @@ describe.skipIf(!BIN)("goose-acp", () => {
         auth: string | undefined;
         session?: string;
       }[] = [];
+      const childTools: string[] = [];
       type Message = { role: string; content?: unknown };
       const text = (message: Message) => JSON.stringify(message);
       const provider = createServer(async (request, response) => {
@@ -908,10 +985,20 @@ describe.skipIf(!BIN)("goose-acp", () => {
           );
           return;
         }
-        const messages =
-          (JSON.parse(body) as { messages?: Message[] }).messages ?? [];
+        const payload = JSON.parse(body) as {
+          messages?: Message[];
+          tools?: { function?: { name?: string } }[];
+        };
+        const messages = payload.messages ?? [];
         const all = messages.map(text).join("\n");
         const child = all.includes("Subagent ID:");
+        if (child) {
+          childTools.push(
+            ...(payload.tools ?? [])
+              .map((tool) => tool.function?.name)
+              .filter((name): name is string => typeof name === "string"),
+          );
+        }
         const call = (name: string, args: object) => ({
           role: "assistant",
           tool_calls: [
@@ -923,19 +1010,21 @@ describe.skipIf(!BIN)("goose-acp", () => {
             },
           ],
         });
+        const finalOutputTool = childTools.includes("final_output")
+          ? "final_output"
+          : "recipe__final_output";
         const delta = child
           ? messages.at(-1)?.role === "tool"
             ? { role: "assistant", content: "ok" }
-            : call("recipe__final_output", { summary: "child done" })
+            : call(finalOutputTool, { summary: "child done" })
           : /Subagent \S+ completed/.test(all)
             ? { role: "assistant", content: "done" }
             : all.includes("Delegated to subagent")
               ? { role: "assistant", content: "Waiting for the subagent." }
-              : // Off the Buzz tools: a delegate's own connection to them
-                // would be a second claim on their one session.
+              : // Default `extensions` inherits the parent's extensions, including
+                // the Buzz MCP server over the shared session.
                 call("delegate", {
                   instructions: "Write one line.",
-                  extensions: ["developer"],
                 });
         response.writeHead(200, { "Content-Type": "text/event-stream" });
         for (const choice of [
@@ -967,7 +1056,7 @@ describe.skipIf(!BIN)("goose-acp", () => {
       );
       vi.stubEnv("DATABRICKS_TOKEN", "inherited-app-token");
       const choice = () => ({ provider: providerId, model: "fake-model" });
-      const { goose, cwd, tools } = await live({
+      const { goose, cwd, tools, calls } = await live({
         ...forwardedEnv(
           {
             url: `http://127.0.0.1:${address.port}/generation-handle`,
@@ -979,21 +1068,23 @@ describe.skipIf(!BIN)("goose-acp", () => {
         GOOSE_DISABLE_KEYRING: "1",
       });
       try {
-        // Buzz's sessions don't enable goose's `summon`; this one does, to
-        // have a delegate.
+        // Opting into Goose subagents enables `summon` and shares the Buzz MCP
+        // session with delegates, so no `platform` override is needed.
         const session = await goose.open({
           cwd,
           tools,
           choice,
           systemPrompt: "You are a Buzz agent.",
-          platform: [
-            { type: "platform", name: "developer" },
-            { type: "platform", name: "summon" },
-          ],
+          subagents: true,
         });
         expect(await session.send("Delegate one task.")).toMatchObject({
           ok: true,
         });
+        expect(childTools).toContain("buzz__send");
+        expect(
+          calls.filter((call) => call.method === "initialize").length,
+        ).toBeGreaterThanOrEqual(2);
+        expect(hits.filter((hit) => hit.status === 404)).toEqual([]);
         const path =
           providerId === "databricks_v2"
             ? "/ai-gateway/mlflow/v1/chat/completions"
@@ -1019,6 +1110,192 @@ describe.skipIf(!BIN)("goose-acp", () => {
       }
     },
   );
+
+  it("refreshes Buzz tools for fresh delegates across forwarded turns, while a resumed delegate keeps its closed turn-1 listener", {
+    timeout: 180_000,
+  }, async () => {
+    const providerId = "databricks_v2" as const;
+    const choice = () => ({ provider: providerId, model: "fake-model" });
+    type Message = { role: string; content?: unknown };
+    const text = (message: Message) => JSON.stringify(message);
+    let step = 0;
+    let firstChildId: string | undefined;
+    const childToolsByTurn = {
+      turn1: [] as string[],
+      resumed: [] as string[],
+      fresh: [] as string[],
+    };
+    const provider = createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const sessionId =
+        typeof request.headers["agent-session-id"] === "string"
+          ? request.headers["agent-session-id"]
+          : undefined;
+      if (request.method === "GET") {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(JSON.stringify({ name: "fake-model" }));
+        return;
+      }
+      const payload = JSON.parse(body) as {
+        messages?: Message[];
+        tools?: { function?: { name?: string } }[];
+      };
+      const messages = payload.messages ?? [];
+      const all = messages.map(text).join("\n");
+      const toolNames = (payload.tools ?? [])
+        .map((tool) => tool.function?.name)
+        .filter((name): name is string => typeof name === "string");
+      const child = all.includes("Subagent ID:");
+      const call = (name: string, args: object) => ({
+        role: "assistant",
+        tool_calls: [
+          {
+            index: 0,
+            id: `call-${++step}`,
+            type: "function",
+            function: { name, arguments: JSON.stringify(args) },
+          },
+        ],
+      });
+      const finalOutputTool = toolNames.includes("final_output")
+        ? "final_output"
+        : "recipe__final_output";
+      let delta: object;
+      if (child) {
+        const isResumed = all.includes("Resumed task.");
+        const isFresh = all.includes("Fresh turn-2 task.");
+        if (isResumed) childToolsByTurn.resumed.push(...toolNames);
+        else if (isFresh) childToolsByTurn.fresh.push(...toolNames);
+        else {
+          if (sessionId) firstChildId ??= sessionId;
+          childToolsByTurn.turn1.push(...toolNames);
+        }
+        const tag = isFresh
+          ? "fresh-child-sent"
+          : isResumed
+            ? "resumed-child-sent"
+            : "turn1-child-sent";
+        const calledSend = all.includes(tag);
+        const calledFinal = all.includes('"child done"');
+        const hasSend = toolNames.includes("buzz__send");
+        if (calledFinal) {
+          delta = { role: "assistant", content: "ok" };
+        } else if (hasSend && !calledSend) {
+          delta = call("buzz__send", {
+            audience: "agents",
+            text: tag,
+          });
+        } else {
+          delta = call(finalOutputTool, { summary: "child done" });
+        }
+      } else if (all.includes("Turn 2:")) {
+        if (!firstChildId) throw new Error("Expected turn-1 child session id");
+        const completed = (all.match(/Subagent \S+ completed/g) ?? []).length;
+        if (
+          completed >= 3 ||
+          (all.includes("Fresh turn-2 task.") &&
+            messages.at(-1)?.role === "tool")
+        ) {
+          delta = { role: "assistant", content: "turn 2 complete" };
+        } else if (all.includes("Resumed task.")) {
+          delta = call("delegate", { instructions: "Fresh turn-2 task." });
+        } else {
+          delta = call("delegate", {
+            resume: firstChildId,
+            instructions: "Resumed task.",
+          });
+        }
+      } else {
+        delta = /Subagent \S+ completed/.test(all)
+          ? { role: "assistant", content: "turn 1 complete" }
+          : call("delegate", { instructions: "Turn 1 task." });
+      }
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      for (const c of [
+        { index: 0, delta, finish_reason: null },
+        {
+          index: 0,
+          delta: {},
+          finish_reason: "tool_calls" in delta ? "tool_calls" : "stop",
+        },
+      ])
+        response.write(
+          `data: ${JSON.stringify({ id: `r${++step}`, object: "chat.completion.chunk", created: 1, model: "fake-model", choices: [c] })}\n\n`,
+        );
+      response.end("data: [DONE]\n\n");
+    });
+    await new Promise<void>((resolve) =>
+      provider.listen(0, "127.0.0.1", resolve),
+    );
+    const address = provider.address();
+    if (!address || typeof address === "string")
+      throw new Error("No provider address");
+    const root = mkdtempSync(join(tmpdir(), "buzz-goose-root-"));
+    mkdirSync(join(root, "config"), { recursive: true });
+    const envFor = (gen: string) => ({
+      ...forwardedEnv(
+        {
+          url: `http://127.0.0.1:${address.port}/${gen}`,
+          noProxy: "127.0.0.1,localhost",
+        },
+        { provider: providerId, choice },
+      ),
+      GOOSE_PATH_ROOT: root,
+      GOOSE_DISABLE_KEYRING: "1",
+    });
+    let savedId: string;
+    const turn1 = await live(envFor("gen-1"));
+    try {
+      const session = await turn1.goose.open({
+        cwd: turn1.cwd,
+        tools: turn1.tools,
+        choice,
+        systemPrompt: "You are a Buzz agent.",
+        subagents: true,
+      });
+      savedId = session.id;
+      expect(await session.send("Turn 1: delegate.")).toMatchObject({
+        ok: true,
+      });
+      expect(childToolsByTurn.turn1).toContain("buzz__send");
+      expect(turn1.sends().map((s) => s.arguments?.text)).toContain(
+        "turn1-child-sent",
+      );
+    } finally {
+      await turn1.goose.kill();
+    }
+
+    const turn2 = await live(envFor("gen-2"));
+    try {
+      const resumed = await turn2.goose.open({
+        cwd: turn2.cwd,
+        tools: turn2.tools,
+        choice,
+        systemPrompt: "You are a Buzz agent.",
+        load: savedId,
+        subagents: true,
+      });
+      expect(await resumed.send("Turn 2: resume then delegate.")).toMatchObject(
+        { ok: true },
+      );
+      // Resuming the turn-1 delegate across forwarded turns cannot connect to
+      // turn 1's closed Buzz MCP listener, so it does not receive `buzz__send`.
+      expect(childToolsByTurn.resumed.length).toBeGreaterThan(0);
+      expect(childToolsByTurn.resumed).not.toContain("buzz__send");
+      // A fresh delegate spawned in turn 2 inherits turn 2's refreshed Buzz
+      // listener and calls `buzz__send` successfully.
+      expect(childToolsByTurn.fresh).toContain("buzz__send");
+      expect(turn2.sends().map((s) => s.arguments?.text)).toEqual([
+        "fresh-child-sent",
+      ]);
+    } finally {
+      await turn2.goose.kill();
+      await new Promise<void>((resolve, reject) =>
+        provider.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
 
   it("resumes a session the agent's ordinary goose saved through the gateway, and starts afresh after New session", {
     timeout: 240_000,
@@ -1140,6 +1417,7 @@ describe.skipIf(!BIN)("goose-acp", () => {
         close: async () => void calls.push("close"),
         revoked: new Promise<void>(() => undefined),
         isRevoked: () => false,
+        refused: () => undefined,
         associate: async (session) => void calls.push(`associate ${session}`),
         registerChild: async () => ({ type: "registered" }),
       };
@@ -1237,6 +1515,182 @@ describe.skipIf(!BIN)("goose-acp", () => {
         expect(request.body).toContain("HERON-RESET");
         expect(request.body).not.toContain("PELICAN-ORDINARY");
       }
+    } finally {
+      await new Promise<void>((resolve, reject) =>
+        provider.close((error) => (error ? reject(error) : resolve())),
+      );
+    }
+  });
+
+  it("keeps a forwarded final send's tool result persisted for the next turn", {
+    timeout: 120_000,
+  }, async () => {
+    const requests: { path: string; body: string }[] = [];
+    const provider = createServer(async (request, response) => {
+      let body = "";
+      for await (const chunk of request) body += chunk;
+      const path = request.url ?? "";
+      requests.push({ path, body });
+      if (request.method === "GET") {
+        response.writeHead(200, { "Content-Type": "application/json" });
+        response.end(
+          JSON.stringify(
+            path.endsWith("serving-endpoints")
+              ? { endpoints: [{ name: "fake-model" }] }
+              : { name: "fake-model" },
+          ),
+        );
+        return;
+      }
+      response.writeHead(200, { "Content-Type": "text/event-stream" });
+      const choices = path.startsWith("/turn-1/")
+        ? [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "call_final_1",
+                    type: "function",
+                    function: {
+                      name: "buzz__send",
+                      arguments: JSON.stringify({
+                        audience: "everyone",
+                        text: "Staging is green.",
+                        final: true,
+                      }),
+                    },
+                  },
+                ],
+              },
+            },
+            { index: 0, delta: {}, finish_reason: "tool_calls" },
+          ]
+        : [
+            {
+              index: 0,
+              delta: { role: "assistant", content: "Prod is green too." },
+            },
+            { index: 0, delta: {}, finish_reason: "stop" },
+          ];
+      for (const choice of choices)
+        response.write(
+          `data: ${JSON.stringify({ id: `r${requests.length}`, object: "chat.completion.chunk", created: 1, model: "fake-model", choices: [choice] })}\n\n`,
+        );
+      response.end("data: [DONE]\n\n");
+    });
+    await new Promise<void>((resolve) =>
+      provider.listen(0, "127.0.0.1", resolve),
+    );
+    const address = provider.address();
+    if (!address || typeof address === "string")
+      throw new Error("No provider address");
+    const base = `http://127.0.0.1:${address.port}`;
+    const root = mkdtempSync(join(tmpdir(), "buzz-goose-final-"));
+    mkdirSync(join(root, "config"), { recursive: true });
+    writeFileSync(
+      join(root, "config", "config.yaml"),
+      `GOOSE_PROVIDER: databricks\nGOOSE_MODEL: fake-model\nDATABRICKS_HOST: ${base}/ordinary\n`,
+    );
+    writeFileSync(
+      join(root, "config", "secrets.yaml"),
+      "DATABRICKS_TOKEN: stored-owner-token\n",
+    );
+    const owned = {
+      GOOSE_PATH_ROOT: root,
+      GOOSE_DISABLE_KEYRING: "1",
+      DATABRICKS_HOST: null,
+      DATABRICKS_TOKEN: null,
+    } as const;
+    const choice = () => ({ provider: "databricks", model: "fake-model" });
+    const tools: ToolServer = async (_conversation, message) => {
+      if (message.method === "tools/call")
+        return {
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { content: [{ type: "text", text: "Sent." }] },
+        };
+      return respond(undefined, {}, message);
+    };
+    const runTurn = async (handle: string, text: string, load?: string) => {
+      const kept: string[] = [];
+      const retired: Promise<void>[] = [];
+      // Delay delivering the HTTP MCP response by a few ms after the handler
+      // returns, matching the WebView->native IPC hop in Buzz Desktop.
+      const delayedServe: ServeMcp = (handler) =>
+        serve(async (message) => {
+          const reply = await handler(message);
+          await new Promise((resolve) => setTimeout(resolve, 10));
+          return reply;
+        });
+      const generation: Generation = {
+        url: `${base}/${handle}`,
+        revision: 1,
+        isSealed: () => false,
+        admitted: () =>
+          requests.some(
+            (r) =>
+              r.path.startsWith(`/${handle}/`) &&
+              r.path.endsWith("/invocations"),
+          ),
+        noProxy: "127.0.0.1,localhost",
+        seal: () => undefined,
+        close: async () => undefined,
+        revoked: new Promise<void>(() => undefined),
+        isRevoked: () => false,
+        refused: () => undefined,
+        associate: async () => undefined,
+        registerChild: async () => ({ type: "registered" }),
+      };
+      const cwd = mkdtempSync(join(tmpdir(), "buzz-goose-"));
+      const settled = await forwardedTurn(
+        {
+          open: async () => generation,
+          start: (env, onProcess) =>
+            GooseProcess.start(spawn, {
+              cwd,
+              env: { ...owned, ...env },
+              serve: delayedServe,
+              onProcess,
+            }),
+          launch: async () => ({ cwd, systemPrompt: "You are a Buzz agent." }),
+          tools,
+          provider: "databricks",
+          choice,
+          conversation: "channel/final-test",
+          tags: sessionTags("agent-pubkey", "channel/final-test"),
+          ...(load ? { load } : {}),
+          prompt: async () => text,
+          keep: (session) => {
+            kept.push(session);
+            return true;
+          },
+          outlives: (retirement) => void retired.push(retirement),
+          signal: new AbortController().signal,
+        },
+        "The route changed",
+      );
+      await Promise.all(retired);
+      return { settled, sessionId: kept[0] };
+    };
+
+    try {
+      const first = await runTurn("turn-1", "What is the deploy status?");
+      expect(first.settled).toEqual({ ok: true, answered: true });
+      expect(first.sessionId).toBeDefined();
+
+      const second = await runTurn("turn-2", "And prod?", first.sessionId);
+      expect(second.settled).toMatchObject({ ok: true });
+
+      const turn2 = requests.filter(
+        (r) => r.path.startsWith("/turn-2/") && r.path.endsWith("/invocations"),
+      );
+      expect(turn2.length).toBeGreaterThan(0);
+      expect(turn2[0]?.body).toContain("Staging is green.");
+      expect(turn2[0]?.body).toContain("Sent.");
+      expect(turn2[0]?.body).not.toContain("interrupted");
     } finally {
       await new Promise<void>((resolve, reject) =>
         provider.close((error) => (error ? reject(error) : resolve())),

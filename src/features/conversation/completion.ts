@@ -1,5 +1,9 @@
 import type { MentionRecipient } from "../messages/mention-draft";
-import { composerToken, type ComposerToken } from "../messages/composer-token";
+import {
+  chipLabel,
+  composerToken,
+  type ComposerToken,
+} from "../messages/composer-token";
 import type { Contribution } from "../../plugins/contributions";
 import { isBundledContribution } from "../../plugins/provenance";
 import type {
@@ -13,10 +17,13 @@ import type {
 } from "./contracts";
 import { chosenWorkspace } from "./workspace-completion";
 
-/** Host-internal edits, outside the plugin contract: a semantic chip is
- * accepted only from a provider a bundled plugin registered. */
+type MentionsEdit = Extract<CompletionEdit, { mentions: readonly unknown[] }>;
+/** Host-internal edits, outside the plugin contract: a semantic chip, or the
+ * saved team `mentions` are, which go in as one `@team` chip notifying each,
+ * is accepted only from a provider a bundled plugin registered. */
 export type HostCompletionEdit =
-  | CompletionEdit
+  | Exclude<CompletionEdit, MentionsEdit>
+  | (MentionsEdit & Readonly<{ team?: string }>)
   | Readonly<{
       token: ComposerToken;
       text?: never;
@@ -88,6 +95,30 @@ export function matchCompletion(
     }
   );
 }
+/** A provider's declared popup style, or undefined for the plain list. */
+export function completionStyle(
+  value: unknown,
+): NonNullable<ComposerCompletion["style"]> | undefined {
+  return value === "emoji" || value === "mention" || value === "channel"
+    ? value
+    : undefined;
+}
+const DEFAULT_END_KEYS: readonly string[] = Object.freeze([" "]);
+/** A provider's declared end keys, keeping only Space and single punctuation
+ * or symbol characters (one UTF-16 unit, as the composer types a terminator);
+ * Space alone when it declares none. */
+export function completionEndKeys(value: unknown): readonly string[] {
+  if (!Array.isArray(value)) return DEFAULT_END_KEYS;
+  const keys = new Set<string>();
+  for (const key of value as unknown[])
+    if (
+      typeof key === "string" &&
+      /^[ \p{P}\p{S}]$/u.test(key) &&
+      key.length === 1
+    )
+      keys.add(key);
+  return Object.freeze([...keys]);
+}
 function validQuery(
   query: CompletionQuery | null,
   observation: ComposerObservation,
@@ -127,6 +158,12 @@ export function completionResult(
       continue;
     const edit = item.edit;
     const host = chosenWorkspace(edit) !== undefined;
+    // Only a bundled provider names someone without notifying them; any
+    // other provider's choice is a plain mention.
+    const mentionEdit = ({ quiet, ...mention }: MentionRecipient) =>
+      quiet === true && provider && isBundledContribution(provider)
+        ? { ...mention, quiet }
+        : mention;
     // Provenance is the registered entry, never an id, title or flag the
     // provider reports about itself.
     const token =
@@ -169,7 +206,12 @@ export function completionResult(
         label: item.label,
         ...(typeof item.detail === "string" ? { detail: item.detail } : {}),
         preview: item.preview,
-        ...(item.agent === true && !supplement ? { agent: true } : {}),
+        ...(item.agent === true &&
+        !supplement &&
+        provider &&
+        isBundledContribution(provider)
+          ? { agent: true }
+          : {}),
         ...(typeof item.group === "string" &&
         item.group &&
         !supplement &&
@@ -203,9 +245,15 @@ export function completionResult(
                           }),
                         ),
                       ),
+                      // A saved team's chip is the bundled picker's alone.
+                      ...(chipLabel(edit.team) &&
+                      provider &&
+                      isBundledContribution(provider)
+                        ? { team: edit.team }
+                        : {}),
                     }
                   : "mention" in edit
-                    ? { mention: Object.freeze({ ...edit.mention }) }
+                    ? { mention: Object.freeze(mentionEdit(edit.mention)) }
                     : { text: edit.text },
             ),
       }),
@@ -227,6 +275,12 @@ export function completionResult(
           spacePending: Object.freeze({
             name: result.spacePending.name,
             resolve: result.spacePending.resolve,
+            ...(result.spacePending.quiet === true &&
+            !supplement &&
+            provider &&
+            isBundledContribution(provider)
+              ? { quiet: true as const }
+              : {}),
           }),
         }
       : {}),

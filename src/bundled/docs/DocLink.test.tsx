@@ -7,16 +7,18 @@ import { MessageLink } from "../../features/conversation/MessageLink";
 import { eventDto } from "../../features/relay/events";
 import { signed } from "../../features/relay/testing";
 import type { Contribution } from "../../plugins/contributions";
+import { issuedContribution } from "../../plugins/provenance";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { DocLink } from "./DocLink";
+import { PLUGIN_ID } from "./links";
 import { DOC_KIND, docUrl } from "./model";
 import { advance, gate, workspaceFixture } from "./ui-testing";
 
 function docLinks(f: Awaited<ReturnType<typeof workspaceFixture>>) {
   const entries: readonly Contribution<LinkRenderer>[] = [
     {
-      key: "docs/doc",
-      pluginId: "docs",
+      key: `${PLUGIN_ID}/doc`,
+      pluginId: PLUGIN_ID,
       revision: "bundled",
       id: "doc",
       title: "Doc links",
@@ -26,6 +28,7 @@ function docLinks(f: Awaited<ReturnType<typeof workspaceFixture>>) {
       ),
     },
   ];
+  for (const entry of entries) issuedContribution(entry);
   const registry = { snapshot: () => entries, subscribe: () => () => {} };
   return (url: string, label?: string) => (
     <MessageLink
@@ -69,6 +72,21 @@ it("resolves a cold Doc link after roster discovery interrupts its first read", 
     "href",
     url,
   );
+});
+
+it("resolves a bare Doc link from metadata without fetching the body", async () => {
+  const f = await workspaceFixture({ artifactReadMode: "compact" });
+  const doc = f.seed("Meeting notes", "Signed doc content");
+  const url = docUrl(doc, f.origin);
+  render(<ToastProvider>{docLinks(f)(url)}</ToastProvider>);
+  expect(await screen.findByRole("link", { name: doc.title })).toHaveAttribute(
+    "href",
+    url,
+  );
+  expect(f.artifactReads.snapshot()).toMatchObject({
+    summaryReads: 1,
+    fullRevisions: 0,
+  });
 });
 
 it("names a bare link for the current reader, follows renames, and drops the title when access is revoked", async () => {

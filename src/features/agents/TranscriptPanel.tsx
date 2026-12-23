@@ -1,18 +1,28 @@
 import {
   type ReactNode,
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
   useRef,
   useState,
 } from "react";
-import { ArrowsClockwiseIcon } from "../../shared/design-system/icons";
+import {
+  ArrowsClockwiseIcon,
+  FoldIcon,
+  UnfoldIcon,
+} from "../../shared/design-system/icons";
 import { InlineHeader } from "../../shared/design-system/ui/Header";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { LoadingRegion } from "../../shared/design-system/ui/LoadingRegion";
+import { usePanelShown } from "../panels/pane-shown";
 import activityStyles from "./ActivityLayout.module.css";
 import { ActivityTranscript } from "./ActivityTranscript";
-import type { Transcript, TranscriptTurn } from "./activity-transcript";
+import type {
+  Transcript,
+  TranscriptItem,
+  TranscriptTurn,
+} from "./activity-transcript";
 import { AgentsContext } from "./react";
 import type { AgentViewProps } from "./service";
 
@@ -105,7 +115,50 @@ const sameFields: (a: unknown, b: unknown) => boolean = (a, b) => {
 };
 const enumerableFields = (value: Transcript) =>
   Object.keys(value).length === ownKeys(value).length;
-function reuseTurns<T extends Transcript>(prior: T, next: T) {
+function reuseItems(
+  prior: readonly TranscriptItem[],
+  next: readonly TranscriptItem[],
+): readonly TranscriptItem[] {
+  const held = new Map(prior.map((item) => [item.id, item]));
+  const counts = new Map<string, number>();
+  for (const { id } of [...prior, ...next])
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  let reused = false;
+  const items = next.map((item) => {
+    const old = counts.get(item.id) === 2 ? held.get(item.id) : undefined;
+    if (old && sameFields(old, item)) {
+      if (old !== item) reused = true;
+      return old;
+    }
+    if (
+      old?.type === "tool" &&
+      item.type === "tool" &&
+      old.children?.length &&
+      item.children?.length
+    ) {
+      const children = reuseItems(old.children, item.children);
+      if (children !== item.children) {
+        reused = true;
+        return { ...item, children: [...children] };
+      }
+    }
+    return item;
+  });
+  return reused ? items : next;
+}
+
+function sameNonItemFields(a: TranscriptTurn, b: TranscriptTurn): boolean {
+  const keys = ownKeys(a);
+  if (keys.length !== ownKeys(b).length) return false;
+  for (const key of keys) {
+    if (key === "items") continue;
+    if (!Object.hasOwn(b, key) || !sameFields(get(a, key), get(b, key)))
+      return false;
+  }
+  return true;
+}
+
+export function reuseTurns<T extends Transcript>(prior: T, next: T) {
   try {
     if (prior === next || !enumerableFields(next)) return next;
     const plain = getPrototypeOf(next) === Object.prototype;
@@ -114,8 +167,19 @@ function reuseTurns<T extends Transcript>(prior: T, next: T) {
     for (const { turnId } of [...prior.turns, ...next.turns])
       counts.set(turnId, (counts.get(turnId) ?? 0) + 1);
     const turns = next.turns.map((turn) => {
-      const old = counts.get(turn.turnId) === 2 && held.get(turn.turnId);
-      return old && sameFields(old, turn) ? old : turn;
+      const old =
+        counts.get(turn.turnId) === 2 ? held.get(turn.turnId) : undefined;
+      if (!old) return turn;
+      if (sameFields(old, turn)) return old;
+      if (
+        !Array.isArray(old.items) ||
+        !Array.isArray(turn.items) ||
+        !sameNonItemFields(old, turn)
+      ) {
+        return turn;
+      }
+      const items = reuseItems(old.items, turn.items);
+      return items === turn.items ? turn : { ...turn, items: [...items] };
     });
     const shown = plain ? { ...next, turns } : next;
     return enumerableFields(prior) && sameFields(prior, shown) ? prior : shown;
@@ -161,6 +225,7 @@ export function useLiveTranscript<T extends Transcript>({
   onRefreshRequested?: (() => void) | undefined;
 }) {
   const agents = useContext(AgentsContext);
+  const panelShown = usePanelShown();
   const [shown, setShown] = useState<Shown<T>>({ key });
   const held = useRef<Shown<T>>(shown);
   const [loading, setLoading] = useState(true);
@@ -171,6 +236,7 @@ export function useLiveTranscript<T extends Transcript>({
     again,
     working,
     refreshWhileWorking,
+    panelShown,
   });
   latest.current = {
     read,
@@ -179,6 +245,7 @@ export function useLiveTranscript<T extends Transcript>({
     again,
     working,
     refreshWhileWorking,
+    panelShown,
   };
   const running = useRef<
     | { key: string; again: string; working: boolean; abort: AbortController }
@@ -194,15 +261,19 @@ export function useLiveTranscript<T extends Transcript>({
   const stepped = useRef(false);
   /** Asked for during the running read. */
   const queued = useRef<Kind>(undefined);
-  /** Asked for while the window was hidden. */
+  /** Asked for while the window was hidden or the panel was covered. */
   const owed = useRef<Kind>(undefined);
-  /** Starts a read, or queues one; `auto` waits for the window to show.
+  /** Starts a read, or queues one; `auto` waits for the window and panel to show.
    * Returns whether a read started. */
   const request = useCallback(
     (auto: boolean, kind: Kind | "step" = "full"): boolean => {
       /** A reported step reads the latest turns, combining steps until
        * {@link STEP_READ_MS} after the last read finished. */
       const step = () => {
+        if (document.hidden || !latest.current.panelShown) {
+          owed.current = either(owed.current, "latest");
+          return;
+        }
         if (running.current) {
           stepped.current = true;
           return;
@@ -220,7 +291,7 @@ export function useLiveTranscript<T extends Transcript>({
         step();
         return false;
       }
-      if (auto && document.hidden) {
+      if (auto && (document.hidden || !latest.current.panelShown)) {
         owed.current = either(owed.current, kind);
         return false;
       }
@@ -265,11 +336,16 @@ export function useLiveTranscript<T extends Transcript>({
         if (queued.current && request(true, queued.current)) return;
         setLoading(false);
         if (stepped.current) step();
-        if (latest.current.working && latest.current.refreshWhileWorking)
-          timer.current = setTimeout(
-            () => request(true, "latest"),
-            Math.max(LIVE_READ_MS, spent.current),
-          );
+        if (latest.current.working && latest.current.refreshWhileWorking) {
+          if (document.hidden || !latest.current.panelShown) {
+            owed.current = either(owed.current, "latest");
+          } else {
+            timer.current = setTimeout(
+              () => request(true, "latest"),
+              Math.max(LIVE_READ_MS, spent.current),
+            );
+          }
+        }
       };
       reading.then(
         (transcript) => {
@@ -291,7 +367,7 @@ export function useLiveTranscript<T extends Transcript>({
   );
   // biome-ignore lint/correctness/useExhaustiveDependencies: a new key, new read inputs, or a turn starting or ending reads again.
   useEffect(() => {
-    // An obsolete read stops now, even while a hidden window defers the next.
+    // An obsolete read stops now, even while a hidden window or covered panel defers the next.
     const current = running.current;
     if (
       current &&
@@ -305,10 +381,38 @@ export function useLiveTranscript<T extends Transcript>({
     }
     request(true);
   }, [key, again, working]);
+  const prevPanelShown = useRef(panelShown);
+  useEffect(() => {
+    const wasShown = prevPanelShown.current;
+    prevPanelShown.current = panelShown;
+    if (wasShown === panelShown) return;
+    if (!panelShown) {
+      if (timer.current || stepTimer.current) {
+        owed.current = either(owed.current, "latest");
+      }
+      clearTimeout(timer.current);
+      timer.current = undefined;
+      clearTimeout(stepTimer.current);
+      stepTimer.current = undefined;
+      return;
+    }
+    if (document.hidden) return;
+    const kind = owed.current;
+    if (kind) {
+      owed.current = undefined;
+      request(true, kind);
+    } else if (
+      latest.current.working &&
+      latest.current.refreshWhileWorking &&
+      !running.current
+    ) {
+      request(true, "latest");
+    }
+  }, [panelShown, request]);
   useEffect(() => {
     const shows = () => {
       const kind = owed.current;
-      if (document.hidden || !kind) return;
+      if (document.hidden || !latest.current.panelShown || !kind) return;
       owed.current = undefined;
       request(true, kind);
     };
@@ -340,6 +444,56 @@ export function useLiveTranscript<T extends Transcript>({
   };
 }
 
+/** Opens every reply and person's prompt loaded in `panel`, or folds them once
+ * all are open. */
+function RepliesButton({
+  panel,
+  transcript,
+  onShow,
+}: {
+  panel: RefObject<HTMLElement | null>;
+  transcript: Transcript | null | undefined;
+  onShow: (open: boolean) => void;
+}) {
+  // Undefined without any to open.
+  const [allOpen, setAllOpen] = useState<boolean>();
+  const [said, setSaid] = useState("");
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a new transcript can add folded rows, which report no toggle.
+  useEffect(() => {
+    const element = panel.current;
+    if (!element) return;
+    const read = () => {
+      const rows = [
+        ...element.querySelectorAll<HTMLDetailsElement>("details[data-reply]"),
+      ];
+      setAllOpen(rows.length ? rows.every((row) => row.open) : undefined);
+    };
+    read();
+    // `toggle` doesn't bubble.
+    element.addEventListener("toggle", read, true);
+    return () => element.removeEventListener("toggle", read, true);
+  }, [panel, transcript]);
+  if (allOpen === undefined) return null;
+  const label = allOpen ? "Fold replies" : "Show all replies";
+  const Icon = allOpen ? FoldIcon : UnfoldIcon;
+  return (
+    <>
+      <IconButton
+        aria-label={label}
+        title={label}
+        icon={<Icon size="1rem" aria-hidden="true" />}
+        onClick={() => {
+          onShow(!allOpen);
+          setSaid(allOpen ? "Replies folded" : "All replies shown");
+        }}
+      />
+      <span className="sr-only" role="status">
+        {said}
+      </span>
+    </>
+  );
+}
+
 /** One conversation's transcript as an agent type reads it, kept current
  * while the agent works, under a header whose Refresh stays in view. */
 export function TranscriptPanel<T extends Transcript>({
@@ -355,6 +509,7 @@ export function TranscriptPanel<T extends Transcript>({
   missing,
   failed,
   notes,
+  openConversation,
 }: {
   agent: AgentViewProps["agent"];
   /** The agent type's read; resolves undefined when it has no transcript. */
@@ -383,6 +538,8 @@ export function TranscriptPanel<T extends Transcript>({
   failed: string;
   /** Shown above the oldest loaded turn. */
   notes?: (transcript: T) => ReactNode;
+  /** Opens a turn's conversation from its label. */
+  openConversation?: AgentViewProps["openConversation"];
 }) {
   const { shown, loading, refresh } = useLiveTranscript({
     read,
@@ -394,6 +551,8 @@ export function TranscriptPanel<T extends Transcript>({
     agentKey: agent.key,
     onRefreshRequested,
   });
+  const panel = useRef<HTMLDivElement>(null);
+  const [replies, setReplies] = useState<{ key: string; open: boolean }>();
   const holding = !working && Boolean(shown.working);
   const [holdExpired, setHoldExpired] = useState(false);
   useEffect(() => {
@@ -405,18 +564,26 @@ export function TranscriptPanel<T extends Transcript>({
   const isWorking = shown.working && (working || !holdExpired);
   const { transcript, error } = shown;
   return (
-    <div className={activityStyles.transcript} data-transcript>
+    <div ref={panel} className={activityStyles.transcript} data-transcript>
       <div className={activityStyles.transcriptHeader} data-transcript-header>
         <InlineHeader
           title="Transcript"
           actions={
-            <IconButton
-              hint="familiar"
-              aria-label="Refresh transcript"
-              title="Refresh transcript"
-              onClick={refresh}
-              icon={<ArrowsClockwiseIcon size="1rem" aria-hidden="true" />}
-            />
+            <>
+              <RepliesButton
+                key={readKey}
+                panel={panel}
+                transcript={transcript}
+                onShow={(open) => setReplies({ key: readKey, open })}
+              />
+              <IconButton
+                hint="familiar"
+                aria-label="Refresh transcript"
+                title="Refresh transcript"
+                onClick={refresh}
+                icon={<ArrowsClockwiseIcon size="1rem" aria-hidden="true" />}
+              />
+            </>
           }
         />
       </div>
@@ -427,11 +594,11 @@ export function TranscriptPanel<T extends Transcript>({
           transcript === undefined ? "visible" : "screen-reader"
         }
         feedback={
-          error !== undefined && (
+          error !== undefined ? (
             <p role="alert" className="m-0">
               {failed}: {error}
             </p>
-          )
+          ) : undefined
         }
       >
         {transcript ? (
@@ -443,6 +610,8 @@ export function TranscriptPanel<T extends Transcript>({
             community={agent.relay}
             state={() => (isWorking ? "working" : undefined)}
             before={notes?.(transcript)}
+            replies={replies?.key === readKey ? replies : undefined}
+            openConversation={openConversation}
           />
         ) : (
           transcript === null && missing

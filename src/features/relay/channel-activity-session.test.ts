@@ -1,5 +1,6 @@
 import { assert, expect, it, vi } from "vitest";
 import type { EventTemplate } from "nostr-tools";
+import { isStableArray } from "../../shared/freeze-array";
 import { createRelaySession } from "./session";
 import { PublishRejected } from "./outbox";
 import { ReadError } from "./errors";
@@ -34,8 +35,8 @@ function setup() {
       ),
   );
   const publish = vi.fn(async (_event: RelayEvent) => {});
+  const liveRetry = vi.fn();
   const sort: Record<string, SidebarSortMode> = {};
-  const filters: Record<string, "active" | "unreads"> = {};
   const owner = createRelaySession(
     {
       ...wire.transport,
@@ -56,14 +57,9 @@ function setup() {
         else sort[group] = mode;
         return { ...sort };
       },
-      writeSidebarFilter: async (group, mode) => {
-        if (mode === "all") delete filters[group];
-        else filters[group] = mode;
-        return { filters: { ...filters }, activeWindowSeconds: {} };
-      },
       subscribe(callbacks) {
         live = callbacks;
-        return { update() {}, dispose() {}, retry() {} };
+        return { update() {}, dispose() {}, retry: liveRetry };
       },
     },
     { outboxStorage: { load: () => [], save() {} } },
@@ -98,6 +94,7 @@ function setup() {
     pending,
     activity,
     publish,
+    liveRetry,
     wire,
     viewer,
     relay,
@@ -106,39 +103,13 @@ function setup() {
     initial,
   };
 }
-it("Active fetches activity independently of sort and shares Recent's demand lifetime", async () => {
+it("reads activity while a caller demands it, without an activity sort", async () => {
+  vi.stubEnv("DEV", false);
   const h = setup();
   try {
     await h.initial();
-    await h.preferences.setFilter("channels", "unreads", []);
-    expect(h.activity).not.toHaveBeenCalled();
-    await h.preferences.setFilter("channels", "active", []);
-    expect(h.activity).toHaveBeenCalledOnce();
-    const reading = take(h.pending);
-    expect(reading.ids).toEqual(["alpha", "beta"]);
-    await h.preferences.setSort("channels", "recent", []);
-    await h.preferences.setFilter("channels", "all", []);
-    expect(reading.signal.aborted).toBe(false);
-    expect(h.activity).toHaveBeenCalledOnce();
-    reading.resolve([message(h.peer, "beta", "recent activity", 100)]);
-    await flush();
-    expect(
-      h.channels.list().channels.find((c) => c.id === "beta")?.lastActivityAt,
-    ).toBe(100);
-    await h.preferences.setSort("channels", "alpha", []);
-    await h.preferences.setFilter("channels", "active", []);
-    expect(h.activity).toHaveBeenCalledTimes(2);
-    const resumed = take(h.pending);
-    await h.preferences.setFilter("channels", "all", []);
-    expect(resumed.signal.aborted).toBe(true);
-  } finally {
-    h.owner.dispose();
-  }
-});
-it("reads activity while a caller demands it, without an activity sort or filter", async () => {
-  const h = setup();
-  try {
-    await h.initial();
+    const roster = h.channels.list().channels;
+    expect(isStableArray(roster)).toBe(true);
     expect(h.activity).not.toHaveBeenCalled();
     const release = h.channels.demandActivity?.();
     assert(release);
@@ -150,6 +121,8 @@ it("reads activity while a caller demands it, without an activity sort or filter
     await flush();
     const list = h.channels.list();
     expect(list.activityStatus).toBe("ready");
+    expect(list.channels).not.toBe(roster);
+    expect(isStableArray(list.channels)).toBe(true);
     expect(list.channels.find((c) => c.id === "beta")?.activityKnown).toBe(
       true,
     );
@@ -161,6 +134,7 @@ it("reads activity while a caller demands it, without an activity sort or filter
     again?.();
     expect(take(h.pending).signal.aborted).toBe(true);
   } finally {
+    vi.unstubAllEnvs();
     h.owner.dispose();
   }
 });
@@ -407,6 +381,50 @@ it("retries a transient activity failure quietly and reports a lasting one at on
     h.owner.dispose();
   }
 });
+it("leaves an activity outage past its quiet retries to session recovery, which reads it again", async () => {
+  const h = setup();
+  try {
+    await h.initial();
+    const before = h.channels.list();
+    vi.useFakeTimers();
+    void h.preferences.setSort("channels", "recent", []);
+    await vi.advanceTimersByTimeAsync(0);
+    // The socket stays connected; only the activity read meets the outage,
+    // through the initial read and every quiet retry.
+    for (const wait of [1_000, 2_000, 4_000, 0]) {
+      take(h.pending).reject(
+        new ReadError("unavailable", "Relay read failed (502)"),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      if (wait) {
+        expect(h.channels.list().activityStatus).toBe("loading");
+        await vi.advanceTimersByTimeAsync(wait);
+      }
+    }
+    expect(h.channels.list().activityStatus).toBe("error");
+    expect(h.activity).toHaveBeenCalledTimes(4);
+    expect(h.channels.list().activityTransient).toBe(true);
+    // Recovery, not the sidebar, owns the next read: its first delay.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.activity).toHaveBeenCalledTimes(5);
+    take(h.pending).resolve([message(h.peer, "beta", "recovered", 100)]);
+    await vi.advanceTimersByTimeAsync(0);
+    const after = h.channels.list();
+    expect(after.activityStatus).toBe("ready");
+    expect(after.activityTransient).toBeUndefined();
+    expect(after.channels.find((c) => c.id === "beta")?.lastActivityAt).toBe(
+      100,
+    );
+    expect(h.liveRetry).not.toHaveBeenCalled();
+    expect(after.rosterAsOf).toBe(before.rosterAsOf);
+    expect(after.channels.map(({ id }) => id)).toEqual(
+      before.channels.map(({ id }) => id),
+    );
+  } finally {
+    vi.useRealTimers();
+    h.owner.dispose();
+  }
+});
 it("projects activity read before a later batch failed and leaves only unread channels unknown", async () => {
   const h = setup();
   try {
@@ -477,56 +495,50 @@ it("retires failed activity only when the last Recent demand ends and recovers o
     h.owner.dispose();
   }
 });
-it.each(["recent", "plugin:example.plugin/rows/oldest"] as const)(
-  "%s cancels only after the last section clears and refreshes unchanged rosters on re-entry",
-  async (mode) => {
-    const h = setup();
-    try {
-      await h.initial();
-      await h.preferences.setSort("channels", mode, []);
-      const retired = take(h.pending);
-      await h.preferences.setSort("dms", mode, []);
-      await h.preferences.setSort("channels", "alpha", []);
-      expect(retired.signal.aborted).toBe(false);
-      expect(h.activity).toHaveBeenCalledOnce();
-      await h.preferences.setSort("dms", "alpha", []);
-      expect(retired.signal.aborted).toBe(true);
-      expect(h.channels.list().activityStatus).toBe("idle");
-      // Ignoring transport cancellation must not let late history win. Live
-      // activity remains valid even while every section is A–Z.
-      retired.resolve([message(h.peer, "alpha", "retired history", 200)]);
-      h.live().receive([message(h.peer, "alpha", "live", 90)]);
-      await flush();
-      expect(
-        h.channels.list().channels.find((c) => c.id === "alpha")
-          ?.lastActivityAt,
-      ).toBe(90);
-      await h.preferences.setSort("channels", mode, []);
-      expect(h.activity).toHaveBeenCalledTimes(2);
-      const resumed = take(h.pending);
-      expect(resumed.ids).toEqual(["alpha", "beta"]);
-      resumed.resolve([message(h.peer, "alpha", "fresh history", 120)]);
-      await flush();
-      expect(h.channels.list().activityStatus).toBe("ready");
-      expect(
-        h.channels.list().channels.find((c) => c.id === "alpha")
-          ?.lastActivityAt,
-      ).toBe(120);
-      // Completed data stays useful, but a new demand lifetime still refreshes it.
-      await h.preferences.setSort("channels", "alpha", []);
-      expect(
-        h.channels.list().channels.find((c) => c.id === "alpha")
-          ?.lastActivityAt,
-      ).toBe(120);
-      await h.preferences.setSort("channels", mode, []);
-      expect(h.activity).toHaveBeenCalledTimes(3);
-      take(h.pending).resolve([]);
-      await flush();
-    } finally {
-      h.owner.dispose();
-    }
-  },
-);
+it("Recent cancels only after the last section clears and refreshes unchanged rosters on re-entry", async () => {
+  const h = setup();
+  try {
+    await h.initial();
+    await h.preferences.setSort("channels", "recent", []);
+    const retired = take(h.pending);
+    await h.preferences.setSort("dms", "recent", []);
+    await h.preferences.setSort("channels", "alpha", []);
+    expect(retired.signal.aborted).toBe(false);
+    expect(h.activity).toHaveBeenCalledOnce();
+    await h.preferences.setSort("dms", "alpha", []);
+    expect(retired.signal.aborted).toBe(true);
+    expect(h.channels.list().activityStatus).toBe("idle");
+    // Ignoring transport cancellation must not let late history win. Live
+    // activity remains valid even while every section is A–Z.
+    retired.resolve([message(h.peer, "alpha", "retired history", 200)]);
+    h.live().receive([message(h.peer, "alpha", "live", 90)]);
+    await flush();
+    expect(
+      h.channels.list().channels.find((c) => c.id === "alpha")?.lastActivityAt,
+    ).toBe(90);
+    await h.preferences.setSort("channels", "recent", []);
+    expect(h.activity).toHaveBeenCalledTimes(2);
+    const resumed = take(h.pending);
+    expect(resumed.ids).toEqual(["alpha", "beta"]);
+    resumed.resolve([message(h.peer, "alpha", "fresh history", 120)]);
+    await flush();
+    expect(h.channels.list().activityStatus).toBe("ready");
+    expect(
+      h.channels.list().channels.find((c) => c.id === "alpha")?.lastActivityAt,
+    ).toBe(120);
+    // Completed data stays useful, but a new demand lifetime still refreshes it.
+    await h.preferences.setSort("channels", "alpha", []);
+    expect(
+      h.channels.list().channels.find((c) => c.id === "alpha")?.lastActivityAt,
+    ).toBe(120);
+    await h.preferences.setSort("channels", "recent", []);
+    expect(h.activity).toHaveBeenCalledTimes(3);
+    take(h.pending).resolve([]);
+    await flush();
+  } finally {
+    h.owner.dispose();
+  }
+});
 // Clearing every value on one channel's access loss flashed Recent sections to
 // A–Z until the next read finished.
 it("losing one channel keeps the others' activity while the roster rereads", async () => {
@@ -589,15 +601,15 @@ it("projects authoritative empty activity through later loading and failed refre
   const h = setup();
   try {
     await h.initial();
-    await h.preferences.setFilter("channels", "active", []);
+    await h.preferences.setSort("channels", "recent", []);
     take(h.pending).resolve([]);
     await flush();
     const quiet = () =>
       h.channels.list().channels.find(({ id }) => id === "beta");
     expect(quiet()).toMatchObject({ activityKnown: true });
     expect(quiet()?.lastActivityAt).toBeUndefined();
-    await h.preferences.setFilter("channels", "all", []);
-    await h.preferences.setFilter("channels", "active", []);
+    await h.preferences.setSort("channels", "alpha", []);
+    await h.preferences.setSort("channels", "recent", []);
     expect(h.channels.list().activityStatus).toBe("loading");
     expect(quiet()?.activityKnown).toBe(true);
     take(h.pending).reject(new Error("offline"));

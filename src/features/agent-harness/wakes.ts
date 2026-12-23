@@ -54,16 +54,17 @@ export async function wake(
   }
 }
 
-/** The prompt for a wake as its watch or timer now is, with the end-of-turn
- * review, or undefined when it should no longer run. A `standalone` turn's
- * prompt is the whole turn, so it also has the instructions plugins give the
- * agent; a conversation's turn adds them itself. */
+/** Builds the wake prompt, or returns undefined when the wake should no longer run.
+ * Standalone wakes include plugin instructions and the Attention review. */
 export async function wakePrompt(
   agent: AgentHandle,
   trigger: WakeTrigger,
   id: string,
   stillCurrent: () => boolean,
-  { standalone = false }: Readonly<{ standalone?: boolean }> = {},
+  {
+    standalone = false,
+    includeReview = standalone,
+  }: Readonly<{ standalone?: boolean; includeReview?: boolean }> = {},
 ) {
   const { attention } = agent;
   if (!stillCurrent()) return undefined;
@@ -100,6 +101,7 @@ export async function wakePrompt(
             conversation: !!current.channel,
             event: trigger.event,
             ...(trigger.classifier ? { classifier: trigger.classifier } : {}),
+            owner: agent.owner,
           })
         : trigger.type === "catch-up"
           ? catchUpPrompt({
@@ -109,6 +111,7 @@ export async function wakePrompt(
               conversation: !!current.channel,
               events: trigger.events,
               skipped: !!trigger.skipped,
+              owner: agent.owner,
             })
           : timerPrompt({
               id,
@@ -123,7 +126,7 @@ export async function wakePrompt(
   return [
     text,
     standalone ? pluginInstructions(agent.instructions?.()) : undefined,
-    ATTENTION_REVIEW,
+    includeReview ? ATTENTION_REVIEW : undefined,
   ]
     .filter(Boolean)
     .join("\n\n");

@@ -42,21 +42,25 @@ export type HuddleAction =
   | "send"
   | "older"
   | "retry"
+  | "openThread"
+  | "closeThread"
   | "retryMessage"
   | "discardMessage";
 export type HuddleWindowAction = HuddleAction | "closed";
 export type WindowBridge = {
   resetIncoming?(): Promise<void>;
+  /** `requested`: the person asked for it, so it takes keyboard focus. */
   open(
     view: HuddleView,
     act: (id: string, action: HuddleWindowAction, text?: string) => void,
+    requested: boolean,
   ): Promise<void>;
   update(id: string, view: HuddleView | null): Promise<void>;
 };
 let sentDiscussion: { id: string; version: number | undefined } | undefined;
 export const nativeHuddleWindow: WindowBridge = {
   resetIncoming: () => invoke("huddle_window_reset_incoming"),
-  async open(view, act) {
+  async open(view, act, requested) {
     const actions = new Channel<{
       id: string;
       action: HuddleWindowAction;
@@ -66,6 +70,7 @@ export const nativeHuddleWindow: WindowBridge = {
     await invoke("huddle_window_open", {
       view: { ...view, discussionOpen: !!view.discussion },
       actions,
+      requested,
     });
     sentDiscussion = { id: view.id, version: view.discussion?.version };
   },
@@ -200,7 +205,7 @@ export function createHuddleWindow(
       ["incoming", "connected"].includes(next.phase) &&
       attempted !== next.id
     ) {
-      void open().catch(() => {});
+      void open(false).catch(() => {});
       return;
     }
     if (!opened) {
@@ -265,9 +270,35 @@ export function createHuddleWindow(
     attributes: true,
     attributeFilter: ["class"],
   });
-  async function open() {
+  // The in-flight open's focus intent; `sent` once it reached the bridge.
+  let request: { focus: boolean; sent: boolean } | undefined;
+  let promoting: Promise<void> | undefined;
+  // Open Huddle while an automatic ring is still opening keeps its focus: it
+  // rides along if the bridge call hasn't started, else the same call is
+  // opened again with focus once this one settles.
+  function promote() {
+    const current = opening;
+    const pending = request;
+    const id = opened;
+    if (!pending?.sent) {
+      if (pending) pending.focus = true;
+      return current;
+    }
+    if (pending.focus) return current;
+    promoting ??= (async () => {
+      try {
+        await current;
+      } finally {
+        promoting = undefined;
+      }
+      if (!disposed && id && opened === id && huddles.snapshot().id === id)
+        await open(true);
+    })();
+    return promoting;
+  }
+  async function open(requested: boolean) {
     if (disposed) return;
-    if (opening) return opening;
+    if (opening) return requested ? promote() : opening;
     const next = view();
     if (!next || !["incoming", "connected"].includes(next.phase)) return;
     const version = ++revision;
@@ -276,10 +307,12 @@ export function createHuddleWindow(
     stopProfiles?.();
     stopProfiles = relay.snapshot().session.profiles.subscribe(sync);
     opened = next.id;
+    const intent = { focus: requested, sent: false };
+    request = intent;
     opening = (async () => {
       await updates.catch(() => {});
       try {
-        await bridge.open(next, (id, action, text) => {
+        const act = (id: string, action: HuddleWindowAction, text?: string) => {
           const call = huddles.snapshot();
           const accepting =
             call.phase === "connecting" &&
@@ -389,12 +422,17 @@ export function createHuddleWindow(
             void discussion?.send(text);
           else if (action === "older") discussion?.older();
           else if (action === "retry") discussion?.retry();
+          else if (action === "openThread" && text)
+            discussion?.openThread(text);
+          else if (action === "closeThread") discussion?.closeThread();
           else if (
             (action === "retryMessage" || action === "discardMessage") &&
             text
           )
             discussion?.recover(text, action === "discardMessage");
-        });
+        };
+        intent.sent = true;
+        await bridge.open(next, act, intent.focus);
       } catch (error) {
         // Include partial-creation cleanup in the promise disposal waits for.
         try {
@@ -416,7 +454,8 @@ export function createHuddleWindow(
   }
   if (huddles.snapshot().phase === "incoming") sync();
   return {
-    open,
+    /** The person's own Open Huddle, which takes keyboard focus. */
+    open: () => open(true),
     snapshot: () => presentation,
     dismissError: () => publish(presentation.visible, presentation.failed),
     subscribe(listener: () => void) {

@@ -1,5 +1,6 @@
 import type { GifRequests } from "../relay/gifs";
 import { UPLOAD_FAILURES, UploadError } from "../relay/attachments";
+import { publishStable } from "../../shared/freeze-array";
 import { viewRevision } from "../../shared/view-state";
 import type { ComposerSession } from "../messages/composer-session";
 import { createNameProvider } from "../identity-names/directory";
@@ -288,6 +289,7 @@ export function createHuddleComposerClient(token: string) {
       return;
     }
     if (response.kind === "snapshot") {
+      publishStable(response.value.archives.archived);
       data = response.value;
       session ??= build(data);
       clearTimeout(deadline);

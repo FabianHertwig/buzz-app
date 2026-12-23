@@ -434,6 +434,10 @@ it("reads paginated verified profiles, excludes the viewer, and cancels with the
           picture: "https://example.com/avatar.png",
           isAgent: true,
           ownerPubkey: t.agentOwner.pubkey,
+          profileEvent: {
+            created_at: 1700000000,
+            id: expect.stringMatching(/^[0-9a-f]{64}$/),
+          },
         },
       ],
       hasMore: false,
@@ -688,6 +692,37 @@ describe("verified names for a search page", () => {
     }
   });
 
+  it.each([undefined, "foreground"] as const)(
+    "reads at the caller's priority: %s",
+    async (priority) => {
+      const relay = keypair();
+      const read = vi.fn(async (..._args: unknown[]) => []);
+      const directMessages = createDirectMessages(
+        null,
+        { read } as unknown as RelayReader,
+        undefined as never,
+        undefined,
+        undefined,
+        new AbortController().signal,
+        { read } as unknown as RelayReader,
+        {
+          verifiedHeads: () => new Map(),
+          take() {},
+          answeredAt: () => undefined,
+        } as never,
+        () => ({ pubkey: relay.pubkey, multipleIssuers: false }),
+      );
+      await directMessages.verified(
+        [keypair().pubkey],
+        new AbortController().signal,
+        priority,
+      );
+      expect(read.mock.calls[0]?.[1]).toMatchObject({
+        priority: priority ?? "background",
+      });
+    },
+  );
+
   it("cancels with the caller", async () => {
     const t = verifiedSetup(true);
     const controller = new AbortController();
@@ -765,6 +800,65 @@ describe("verified names for a search page", () => {
     },
   );
 
+  it("finds a person the relay verified who has no profile", async () => {
+    const viewer = keypair(),
+      relay = keypair(),
+      stranger = keypair(),
+      fake = keypair(),
+      forged = keypair();
+    let clock = 1_000;
+    const now = vi.spyOn(Date, "now").mockImplementation(() => clock);
+    const owner = createRelaySession({
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      query: async () => [],
+      // The search answers after a lookup may have run.
+      searchProfiles: async () => {
+        clock = 2_000;
+        return [
+          assertion(relay, fake.pubkey, {
+            display: "fname",
+            full: "Fake Name",
+          }),
+          assertion(stranger, forged.pubkey, { display: "fname" }),
+        ].map((event) => eventDto(event));
+      },
+      verifiedProfiles: {
+        pubkey: relay.pubkey,
+        multipleIssuers: false,
+        searchable: true,
+      },
+    });
+    try {
+      const signal = new AbortController().signal;
+      const { people } = await owner.session.directMessages.people(
+        "fna",
+        1,
+        signal,
+      );
+      // Its head's names, bound to the authority that signed them, let a
+      // picker's name filter keep the row.
+      expect(people).toEqual([
+        {
+          pubkey: fake.pubkey,
+          name: fake.pubkey.slice(0, 10),
+          searchedAs: {
+            authority: owner.session.profiles.verifiedAuthority?.(),
+            revision: owner.session.profiles.verifiedRevision?.(),
+            at: 2_000,
+            signedAt: expect.any(Number),
+            headId: expect.any(String),
+            names: ["fname", "fname", "Fake Name"],
+          },
+        },
+      ]);
+    } finally {
+      now.mockRestore();
+      owner.dispose();
+    }
+  });
+
   const changes: [string, () => VerifiedProfileAuthority | undefined][] = [
     ["withdrawn", () => undefined],
     ["rotated", () => ({ pubkey: keypair().pubkey, multipleIssuers: false })],
@@ -799,7 +893,11 @@ describe("verified names for a search page", () => {
         undefined,
         new AbortController().signal,
         directoryReader,
-        { verifiedHeads: () => new Map() } as never,
+        {
+          verifiedHeads: () => new Map(),
+          take() {},
+          answeredAt: () => undefined,
+        } as never,
         () => authority,
       );
       const pending = directMessages.verified(

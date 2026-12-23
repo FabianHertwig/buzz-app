@@ -1,5 +1,10 @@
-import { isSidebarSortMode, type SidebarSortMode } from "./sidebar-sort.ts";
+import {
+  isSidebarSortMode,
+  SIDEBAR_PAGES_SECTION,
+  type SidebarSortMode,
+} from "./sidebar-sort.ts";
 export type { SidebarSortMode } from "./sidebar-sort.ts";
+export { SIDEBAR_PAGES_SECTION } from "./sidebar-sort.ts";
 import {
   MAX_WORKSPACES,
   MAX_WORKSPACE_ASSIGNMENTS,
@@ -27,8 +32,6 @@ export const HOME_SIDEBAR_SECTIONS = [
   "forums",
   "dms",
 ] as const;
-/** Sidebar-placed pages, such as Activity, ordered among the sections. */
-export const SIDEBAR_PAGES_SECTION = "pages";
 export const SIDEBAR_COORDINATES = [
   "channel-sections",
   "channel-stars",
@@ -418,6 +421,19 @@ export function workspaceSectionOrder(
   return [...order, ...home.filter((key) => available.has(key))];
 }
 
+/** Workspaces in the order the sidebar shows them, for every workspace list. */
+export function orderedWorkspaces(
+  groups: Pick<SidebarGroups, "sections" | "sectionOrder"> | undefined,
+): SidebarGroups["sections"] {
+  const byKey = new Map(
+    (groups?.sections ?? []).map((group) => [`group:${group.id}`, group]),
+  );
+  return workspaceSectionOrder(groups).flatMap((key) => {
+    const group = byKey.get(key);
+    return group ? [group] : [];
+  });
+}
+
 export function validWorkspaceSectionOrder(value: unknown): value is string[] {
   return (
     Array.isArray(value) &&
@@ -783,7 +799,11 @@ export async function readSidebarPreferences(
           authors: [viewer],
           "#d": [coordinate],
           limit: 1,
-          ...(consistency ? { consistency } : {}),
+          // Mutes are compared with the last session's and sent to the relay,
+          // so a lagging replica would undo one made just before a restart.
+          ...(consistency || coordinate === "channel-mutes"
+            ? { consistency: "strong" as const }
+            : {}),
         })),
         {
           signal,

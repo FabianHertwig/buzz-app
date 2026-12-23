@@ -7,7 +7,7 @@ import type {
   Decisions,
 } from "../../features/decisions/service";
 import { checkRequest } from "../../features/decisions/service";
-import { useMessageRerank } from "./message-rerank";
+import { useCanRerank, useMessageRerank } from "./message-rerank";
 import type { SearchMessage } from "./useSearchMessages";
 
 const message = (id: string) =>
@@ -298,6 +298,50 @@ it("sends nothing once the person moves during the settle", async () => {
   expect(decide).not.toHaveBeenCalled();
 });
 
+it("reranks only where the search's own community's provider answers", async () => {
+  vi.useFakeTimers();
+  const here = "https://here.example";
+  const decide = vi.fn(async (request: DecisionRequest) =>
+    answered(request, (text) => (text === "b" ? 0.9 : 0.1)),
+  );
+  // Ready only in `here`; another community, or none, needs setup.
+  const decisions = {
+    decide,
+    status: (community?: string) =>
+      community === here ? "ready" : "needs-setup",
+  } as unknown as Decisions;
+  const can = (community: string | undefined) =>
+    renderHook(() => useCanRerank(decisions, community)).result.current;
+  expect(can(here)).toBe(true);
+  expect(can("https://elsewhere.example")).toBe(false);
+  expect(can(undefined)).toBe(false);
+  const messages = ["a", "b"].map(message);
+  const { rerender, result } = renderHook(
+    ({ community }) =>
+      useMessageRerank({
+        decisions,
+        community,
+        query: "q",
+        messages,
+        enabled: true,
+        facts,
+        held: false,
+      }),
+    { initialProps: { community: "https://elsewhere.example" } },
+  );
+  await act(async () => {
+    vi.advanceTimersByTime(2_000);
+  });
+  expect(decide).not.toHaveBeenCalled();
+  rerender({ community: here });
+  await act(async () => {
+    vi.advanceTimersByTime(2_000);
+  });
+  expect(decide).toHaveBeenCalledOnce();
+  expect(decide.mock.calls[0]?.[0].community).toBe(here);
+  expect(result.current.messages.map(({ id }) => id)).toEqual(["b", "a"]);
+});
+
 it("asks a provider still checking its setup only once it answers", async () => {
   vi.useFakeTimers();
   let status = "checking";
@@ -400,4 +444,82 @@ it("keeps an applied order for the hits that stay when one leaves", async () => 
   // Different hits for the same text aren't ordered by the old answer.
   rerender({ messages: ["d", "e"].map(message), held: true });
   expect(result.current.reranked).toBe(false);
+});
+
+it("sends people_only as a rerank signal and re-evaluates when it toggles", async () => {
+  vi.useFakeTimers();
+  const seen: DecisionRequest[] = [];
+  const decide = vi.fn(async (request: DecisionRequest) => {
+    seen.push(request);
+    return answered(request, (text) => (text === "b" ? 0.9 : 0.1));
+  });
+  const decisions = decisionsOf(decide);
+  const hits = ["a", "b"].map(message);
+  const { result, rerender } = renderHook(
+    ({ authorKind }: { authorKind?: "people" | "agents" | undefined }) =>
+      useMessageRerank({
+        decisions,
+        community: undefined,
+        query: "deploy",
+        authorKind,
+        messages: hits,
+        enabled: true,
+        facts,
+        held: false,
+      }),
+    {
+      initialProps: {
+        authorKind: undefined as "people" | "agents" | undefined,
+      },
+    },
+  );
+  await act(async () => {
+    vi.advanceTimersByTime(500);
+  });
+  expect(seen).toHaveLength(1);
+  expect(JSON.parse(seen[0]?.state ?? "{}")).not.toHaveProperty("people_only");
+
+  rerender({ authorKind: "people" });
+  await act(async () => {
+    vi.advanceTimersByTime(500);
+  });
+  expect(seen).toHaveLength(2);
+  expect(JSON.parse(seen[1]?.state ?? "{}")).toMatchObject({
+    query: "deploy",
+    people_only: true,
+  });
+  expect(seen[1]?.questions.m1?.instructions).toMatch(/people only/i);
+  expect(result.current.reranked).toBe(true);
+});
+
+it("sends agents_only as a rerank signal when authorKind is agents", async () => {
+  vi.useFakeTimers();
+  const seen: DecisionRequest[] = [];
+  const decide = vi.fn(async (request: DecisionRequest) => {
+    seen.push(request);
+    return answered(request, (text) => (text === "b" ? 0.9 : 0.1));
+  });
+  const decisions = decisionsOf(decide);
+  const hits = ["a", "b"].map(message);
+  renderHook(() =>
+    useMessageRerank({
+      decisions,
+      community: undefined,
+      query: "deploy",
+      authorKind: "agents",
+      messages: hits,
+      enabled: true,
+      facts,
+      held: false,
+    }),
+  );
+  await act(async () => {
+    vi.advanceTimersByTime(500);
+  });
+  expect(seen).toHaveLength(1);
+  expect(JSON.parse(seen[0]?.state ?? "{}")).toMatchObject({
+    query: "deploy",
+    agents_only: true,
+  });
+  expect(seen[0]?.questions.m1?.instructions).toMatch(/agents and workflows/i);
 });

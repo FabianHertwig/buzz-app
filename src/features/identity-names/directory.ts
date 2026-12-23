@@ -1,3 +1,4 @@
+import { isStableArray } from "../../shared/freeze-array.ts";
 import { scopeKeys, type NamingIdentity } from "./policy";
 import type { NameProvider, NameSource, NamingPolicy } from "./service";
 import type { LocalAgents } from "../agents/local";
@@ -11,8 +12,9 @@ function sameCommunity(left: string, right: string) {
   }
 }
 
-// A frozen candidate array, such as a channel's member list, cannot change, so
-// its normalized scope is kept instead of sorting and joining it per lookup.
+// A stable candidate array (frozen or published through publishStable), such as
+// a channel's member list, never changes, so its normalized scope is kept
+// instead of sorting and joining it per lookup.
 const normalized = new WeakMap<
   readonly string[],
   { selected: ReadonlySet<string>; selection: readonly string[]; id: string }
@@ -23,7 +25,7 @@ function normalize(candidates: readonly string[]) {
     const selected = new Set(candidates.map((key) => key.toLowerCase()));
     const selection = [...selected].sort();
     scope = { selected, selection, id: selection.join(":") };
-    if (Object.isFrozen(candidates)) normalized.set(candidates, scope);
+    if (isStableArray(candidates)) normalized.set(candidates, scope);
   }
   return scope;
 }

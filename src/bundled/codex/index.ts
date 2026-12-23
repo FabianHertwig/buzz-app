@@ -3,17 +3,20 @@ import { CODEX_HOOK_EVENTS } from "./hook-bridge";
 import { repositoriesContext } from "../../features/communities/repositories";
 import { communityDestination } from "../../features/communities/destination";
 import { relayPartition } from "../../features/relay/partition";
+import type { RelayData } from "../../features/relay/service";
 import { isTauri } from "@tauri-apps/api/core";
 import { pubkeyOf } from "../../features/agents/membership";
-import { ownerReads, readyOwnerReads } from "../../features/agents/reads";
+import { ownerReads, readyAgentReads } from "../../features/agents/reads";
 import type { PluginModule } from "../../plugins/api";
 import { CodexLogoIcon } from "../../shared/design-system/icons";
 import { type Config, config, defaults, validWorkspace } from "./config";
 import { codexRun, TYPE_ID } from "./run";
 import { CodexRuntime } from "./runtime";
-import { CodexSetup, explainTurn, reviewHome, withScript } from "./setup";
+import { CodexSetup, explainTurn, managedReleases } from "./setup";
 import { CodexProvider, createTabs } from "./tabs";
+import { codexLauncher } from "./launcher";
 import { readUsage } from "./usage";
+import { usageCache } from "../../features/agents/session-usage";
 import { reviewModel } from "./security-review";
 import {
   candidatesFor,
@@ -27,13 +30,32 @@ import { CODEX_ROUTES, HARNESS } from "./gateway";
 /** How often Buzz's copy of Codex looks for a new release. */
 const UPDATE_MS = 6 * 60 * 60_000;
 export const inject = ["agents", "host", "agentProtection"];
+/** A host file read, which only the desktop app has. */
+const unavailable = <T>(read: Promise<T> | undefined) =>
+  read ?? Promise.reject(new Error("Codex transcripts are desktop only"));
+
 export const apply: PluginModule["apply"] = (ctx) => {
-  // Only the desktop app can start `codex`, and setup and file uploads run
-  // `bash` and `base64`, which stock Windows lacks; no unusable type elsewhere.
-  if (!isTauri() || !/Mac|Linux/i.test(navigator.platform)) return;
-  const spawn = ctx.host.spawn && withScript(ctx.host.spawn.bind(ctx.host));
+  // Only the desktop app can start `codex`; no unusable type elsewhere.
+  if (!isTauri()) return;
+  const launcher = codexLauncher(ctx.host);
+  const spawn = launcher?.spawn;
   const readFile = ctx.host.readFile?.bind(ctx.host);
-  const setup = new CodexSetup(spawn, (input) => ctx.host.request(input));
+  const releases =
+    ctx.host.platform &&
+    ctx.host.managed &&
+    managedReleases(
+      ctx.host.platform.bind(ctx.host),
+      ctx.host.managed,
+      () => launcher?.runningReleases() ?? [],
+    );
+  const setup = new CodexSetup(
+    spawn,
+    (input) => ctx.host.request(input),
+    releases,
+    launcher &&
+      ((onOutput, signal, version) =>
+        launcher.login(onOutput, signal, version)),
+  );
   const start =
     spawn ??
     (async () => {
@@ -90,7 +112,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     (pubkey) => ctx.agents.handle(pubkey),
     ctx.host.resolveDirectory?.bind(ctx.host),
     (agent, signal, channelId) =>
-      readyOwnerReads(
+      readyAgentReads(
         ctx.agents.relay(agent.key),
         agent,
         signal,
@@ -99,7 +121,10 @@ export const apply: PluginModule["apply"] = (ctx) => {
         () => ctx.agents.conversationReads?.(agent.key),
       ),
     CODEX_ROUTES,
+    launcher,
+    ctx.host.probeDirectory?.bind(ctx.host),
   );
+  setup.switched = () => runtime.recycleWhenIdle();
   // Failed turns' notices link to where Codex signs in.
   runtime.explain = (notice) =>
     explainTurn(
@@ -121,19 +146,92 @@ export const apply: PluginModule["apply"] = (ctx) => {
       }
     },
     complete: (model, prompt, signal, protectedSpawn) =>
-      reviewModel(protectedSpawn, model, prompt, signal, () =>
-        reviewHome(start),
-      ),
+      reviewModel(protectedSpawn, model, prompt, signal, () => {
+        if (!launcher)
+          throw new Error("Codex agents run only in the desktop app");
+        return launcher.reviewHome();
+      }),
   });
   /** A Codex agent is running, so Buzz's copy is needed; unknown until the
    * agents have loaded. */
   let needed: boolean | undefined;
+  const watchChannels = (relay: RelayData) => {
+    const observed = new Map<string, Map<string, boolean>>();
+    const channelList = () => {
+      const snapshot = relay.snapshot();
+      return snapshot.status === "ready"
+        ? snapshot.session.channels
+        : undefined;
+    };
+    let channels = channelList();
+    let discoveryRevision = channels?.discoveryRevision?.();
+    const changed = () => {
+      const revision = channels?.discoveryRevision?.();
+      if (revision !== undefined && revision === discoveryRevision) return;
+      discoveryRevision = revision;
+      let listed: Set<string> | undefined;
+      let notify = false;
+      const current = new Map<string, boolean>();
+      // Only the channels a subscriber's last listing depended on can
+      // affect the list when discovery changes.
+      for (const reads of observed.values()) {
+        for (const [id, before] of reads) {
+          let readable = current.get(id);
+          if (readable === undefined) {
+            readable = !!channels?.get?.(id);
+            if (!readable) {
+              listed ??= new Set(channels?.list().channels.map(({ id }) => id));
+              readable = listed.has(id);
+            }
+            current.set(id, readable);
+          }
+          if (before === readable) continue;
+          reads.set(id, readable);
+          notify = true;
+        }
+      }
+      if (notify) runtime.notifySessions();
+    };
+    let off = channels?.subscribeList(changed);
+    const offRelay = relay.subscribe(() => {
+      const next = channelList();
+      if (channels === next) return;
+      off?.();
+      channels = next;
+      discoveryRevision = channels?.discoveryRevision?.();
+      off = channels?.subscribeList(changed);
+      runtime.notifySessions();
+    });
+    return {
+      observed,
+      stop() {
+        offRelay();
+        off?.();
+      },
+    };
+  };
+  const relays = new Map<RelayData, ReturnType<typeof watchChannels>>();
   // Agents that stop running stop their turns, and the last one stops the
   // server; switching communities or a reconnect does not.
   const sync = () => {
     const snapshot = ctx.agents.snapshot();
     if (snapshot.status === "loading") return;
     const running = snapshot.running.filter((agent) => agent.type === typeKey);
+    const current = new Map(
+      running.map(({ key }) => [key, ctx.agents.relay(key)]),
+    );
+    const currentRelays = new Set(current.values());
+    for (const [relay, watch] of relays) {
+      if (currentRelays.has(relay)) {
+        for (const key of watch.observed.keys())
+          if (current.get(key) !== relay) watch.observed.delete(key);
+      } else {
+        watch.stop();
+        relays.delete(relay);
+      }
+    }
+    for (const relay of currentRelays)
+      if (relay && !relays.has(relay)) relays.set(relay, watchChannels(relay));
     runtime.sync(running);
     // Once loaded, and when the first Codex agent runs, the copy is brought
     // up to date; that is also when a first copy is downloaded.
@@ -170,9 +268,12 @@ export const apply: PluginModule["apply"] = (ctx) => {
     clearInterval(timer);
     offAgents();
     offProvider();
+    for (const watch of relays.values()) watch.stop();
+    relays.clear();
     providerController.dispose();
     runtime.dispose();
     setup.dispose();
+    void launcher?.dispose();
   });
   const {
     Create,
@@ -182,8 +283,17 @@ export const apply: PluginModule["apply"] = (ctx) => {
     ProviderDialogBody,
     SettingsTab,
     ActivityTab,
-  } = createTabs(providerController, runtime, start, setup, (key) =>
-    ctx.agents.inspectExecution(key),
+  } = createTabs(
+    providerController,
+    runtime,
+    start,
+    {
+      stat: (path) => unavailable(ctx.host.stat?.(path)),
+      readFilePage: (path, from, to) =>
+        unavailable(ctx.host.readFilePage?.(path, from, to)),
+    },
+    setup,
+    (key) => ctx.agents.inspectExecution(key),
   );
   ctx.agents.register<Config>({
     mayRestartForBaseInstructions: ({ key, owner, relay }) =>
@@ -195,7 +305,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
       ),
     id: TYPE_ID,
     conversationFolders: true,
+    turnFolderFallback: true,
     conversationSections: true,
+    conversationAddsAttention: true,
     notes: true,
     skillFolders: ["$CODEX_HOME/skills", "~/.agents/skills"],
     voice: async (seat) => {
@@ -303,7 +415,21 @@ export const apply: PluginModule["apply"] = (ctx) => {
         usage: async (agent, { since, signal }) => {
           if (await ctx.agents.inspectExecution(agent.key))
             throw new Error("Usage is unavailable for remote Codex agents.");
-          return readUsage({ spawn, readFile }, agent, since, signal);
+          return runtime.withLauncherSessionIds(
+            agent.key,
+            await readUsage(
+              {
+                spawn,
+                readFile,
+                readFilePage: ctx.host.readFilePage?.bind(ctx.host),
+                stat: ctx.host.stat?.bind(ctx.host),
+                usage: usageCache(agent),
+              },
+              agent,
+              since,
+              signal,
+            ),
+          );
         },
       }),
     provider: {
@@ -315,23 +441,26 @@ export const apply: PluginModule["apply"] = (ctx) => {
     },
     sessions: {
       list: (key) => {
+        const relay = ctx.agents.relay(key);
+        const watch = relay && relays.get(relay);
+        const observed = watch && new Map<string, boolean>();
+        const conversations = runtime.conversations(key, observed);
+        if (watch && observed) watch.observed.set(key, observed);
         const views = new Map(
           runtime.sessions(key).map((view) => [view.key, view.status]),
         );
-        return runtime
-          .conversations(key)
-          .map(({ key, channelId, root, community, at }) => {
-            const status = views.get(key);
-            return {
-              channelId,
-              ...(community ? { community } : {}),
-              ...(root && { root }),
-              ...(at !== undefined && { at }),
-              ...(status && { status }),
-            };
-          });
+        return conversations.map(({ key, channelId, root, community, at }) => {
+          const status = views.get(key);
+          return {
+            channelId,
+            ...(community ? { community } : {}),
+            ...(root && { root }),
+            ...(at !== undefined && { at }),
+            ...(status && { status }),
+          };
+        });
       },
-      subscribe: runtime.subscribe,
+      subscribe: runtime.subscribeSessions,
     },
     tabs: [
       {

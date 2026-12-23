@@ -387,7 +387,7 @@ it("cleans up the preview when playback rejects", async () => {
   await act(async () => reject(new Error("blocked")));
   expect(audios[0]?.close).toHaveBeenCalledOnce();
 });
-it("keeps an explicit permission check focused and busy until the native read finishes", async () => {
+it("keeps an explicit permission check busy until the read finishes, then hands focus to Desktop alerts once granted", async () => {
   const ctx = new Context();
   contexts.push(ctx);
   const runtime = new PluginRuntime(ctx, async () => ({ apply() {} }));
@@ -431,12 +431,12 @@ it("keeps an explicit permission check focused and busy until the native read fi
   await act(() => vi.advanceTimersByTimeAsync(1000));
   expect(button).toHaveAttribute("aria-busy", "true");
   await act(async () => resolve("granted"));
-  expect(button).not.toHaveAttribute("aria-busy", "true");
-  expect(button).toHaveFocus();
+  expect(button).not.toBeInTheDocument();
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Allow notifications" }),
   ).not.toBeInTheDocument();
+  expect(screen.getByRole("switch", { name: "Desktop alerts" })).toHaveFocus();
 });
 it("the permission check never sends the automatic request; the next window focus still does", async () => {
   const ctx = new Context();
@@ -630,4 +630,8 @@ it("restores a saved sound name this build lacks with alerts on and the default 
   expect(
     screen.getByRole("combobox", { name: "Direct messages" }),
   ).toHaveTextContent(DEFAULT_SOUND);
+  // Saved before Messages from your agents existed: it starts on.
+  expect(
+    screen.getByRole("switch", { name: "Messages from your agents" }),
+  ).toBeChecked();
 });

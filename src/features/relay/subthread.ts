@@ -2,6 +2,9 @@ import type { ChannelMessage } from "./contracts";
 import type { ReadFilter } from "./events";
 import { threadReference } from "./thread-reference";
 
+/** Local proof on a reply template, kept out of its signed event. */
+export const verifiedSubthreadReplyAnchors = new WeakMap<object, string>();
+
 function descendants(
   parents: readonly { id: string; parent?: string | undefined }[],
   anchor: string,

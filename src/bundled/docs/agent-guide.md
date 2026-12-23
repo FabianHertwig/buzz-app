@@ -80,9 +80,10 @@ Pass the complete link to the tool; these are not published-note names or messag
   omit `channel` and `revision`. Reuse the same UUID on retries. Initially only
   the owner and verified creating agent have access. Ask the owner to use
   **Share doc** when someone else needs access.
-- **History:** `doc_history` with `id` and `channel`; use the returned paging
-  information. To restore an older live version, save its title and Markdown
-  with `doc_set` against the current revision.
+- **History:** Call `doc_history` with `id`, `channel`, and `metadataOnly: true`.
+  Use the returned cursor for more metadata, or the next offset on older
+  relays. Pass `revision` to read one version’s Markdown. To restore an older
+  live version, save its title and Markdown with `doc_set` against the current revision.
 - **Delete:** `doc_delete` with `id`, `channel` and the current `revision`.
   Deletion is recoverable; it does not permanently erase history.
 - **Restore a deleted doc:** read retained content with `doc_history`, then

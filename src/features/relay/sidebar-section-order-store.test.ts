@@ -149,3 +149,49 @@ it("stays gated until a full read succeeds and fences a late confirmation after 
     f.store.dispose();
   }
 });
+
+it("drops a queued order whose caller cancelled, without an error", async () => {
+  const held = gate<SidebarGroups>();
+  const write = vi
+    .fn<SidebarSectionOrderMutator>()
+    .mockImplementationOnce(() => held.promise);
+  const f = setup(write);
+  try {
+    await f.queries.ensure();
+    const first = f.queries.reorderSections("b", ["b", "a", "c"]);
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce());
+    const caller = new AbortController();
+    const second = f.queries.reorderSections(
+      "c",
+      ["c", "b", "a"],
+      caller.signal,
+    );
+    expect(ids(f.queries)).toEqual(["c", "b", "a"]);
+    caller.abort(new Error("cancelled"));
+    held.resolve(ordered(["b", "a", "c"]));
+    await first;
+    await expect(second).rejects.toThrow("cancelled");
+    expect(write).toHaveBeenCalledOnce();
+    expect(ids(f.queries)).toEqual(["b", "a", "c"]);
+    expect(f.queries.snapshot().orderError).toBeUndefined();
+  } finally {
+    f.store.dispose();
+  }
+});
+
+it("rejects an order whose caller already cancelled without projecting it", async () => {
+  const write = vi.fn<SidebarSectionOrderMutator>();
+  const f = setup(write);
+  try {
+    await f.queries.ensure();
+    const caller = new AbortController();
+    caller.abort(new Error("cancelled"));
+    await expect(
+      f.queries.reorderSections("c", ["c", "a", "b"], caller.signal),
+    ).rejects.toThrow("cancelled");
+    expect(write).not.toHaveBeenCalled();
+    expect(ids(f.queries)).toEqual(["a", "b", "c"]);
+  } finally {
+    f.store.dispose();
+  }
+});

@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { eventBody } from "../../../features/agent-harness/turn-records";
+import * as transcriptModule from "../../../features/agents/ActivityTranscript";
 import type { Agent } from "../../../features/agents/service";
 import type { IdentityNameView } from "../../../features/identity-names/service";
+import { PaneShownScope } from "../../../features/panels/pane-shown";
 import type { RelayData } from "../../../features/relay/service";
 import {
   ActivityPanel,
@@ -79,17 +81,14 @@ function record(
 
 /** A turn whose prompt is the exact record of one Buzz message. */
 function promptRecord(sender: string) {
-  const body = eventBody(
-    {
-      id: root,
-      pubkey: sender,
-      kind: 9,
-      created_at: 1,
-      content: "go",
-      tags: [],
-    },
-    "go",
-  );
+  const body = eventBody({
+    id: root,
+    pubkey: sender,
+    kind: 9,
+    created_at: 1,
+    content: "go",
+    tags: [],
+  });
   const frame = record("t1", "Done");
   const batch = JSON.parse(frame.plaintext);
   batch.payload.events.splice(1, 0, {
@@ -402,7 +401,52 @@ it("names the person whose message prompted a turn", () => {
   } as unknown as IdentityNameView;
   render(<ActivityPanel agent={agent} activity={activity} names={names} />);
   expect(screen.getByText("Salman")).toBeInTheDocument();
-  expect(
-    screen.getByText("go", { selector: "summary span" }),
-  ).toBeInTheDocument();
+  expect(screen.getByText("go")).toBeInTheDocument();
+});
+
+it("pauses live feed updates while covered and reuses unchanged turns when new records arrive", () => {
+  const spy = vi.spyOn(transcriptModule, "ActivityTranscript");
+  const initial = record("t1", "First turn reply");
+  const { activity, update } = fakeActivity({
+    records: [initial] as unknown as Snapshot["records"],
+  });
+  try {
+    const view = render(
+      <PaneShownScope shown>
+        <ActivityPanel agent={agent} activity={activity} />
+      </PaneShownScope>,
+    );
+    expect(turnText("First turn reply")).toBeInTheDocument();
+    const firstTurnRef = spy.mock.lastCall?.[0].transcript.turns[0];
+    expect(firstTurnRef).toBeDefined();
+
+    // Covering the panel stops subscribing to incoming feed records.
+    view.rerender(
+      <PaneShownScope shown={false}>
+        <ActivityPanel agent={agent} activity={activity} />
+      </PaneShownScope>,
+    );
+    const callsWhileCovered = spy.mock.calls.length;
+    const second = record("t2", "Arrived while covered");
+    act(() => {
+      update({
+        records: [initial, second] as unknown as Snapshot["records"],
+      });
+    });
+    expect(spy.mock.calls.length).toBe(callsWhileCovered);
+    expect(turnText("Arrived while covered")).not.toBeInTheDocument();
+
+    // Showing the panel again catches up and preserves the unchanged first turn object.
+    view.rerender(
+      <PaneShownScope shown>
+        <ActivityPanel agent={agent} activity={activity} />
+      </PaneShownScope>,
+    );
+    expect(turnText("Arrived while covered")).toBeInTheDocument();
+    const nextTurns = spy.mock.lastCall?.[0].transcript.turns;
+    expect(nextTurns).toHaveLength(2);
+    expect(nextTurns?.[0]).toBe(firstTurnRef);
+  } finally {
+    spy.mockRestore();
+  }
 });

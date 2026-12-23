@@ -7,9 +7,18 @@ const view = (b: Uint8Array) =>
 const invalid = () => new Error("Image container is malformed.");
 type Chunk = { kind: string; payload: Uint8Array; raw: Uint8Array };
 
-export function pngChunks(bytes: Uint8Array): Chunk[] {
+/** A file with more chunks than a reader allows. */
+export class TooManyChunks extends Error {
+  constructor() {
+    super("Image has too many chunks.");
+  }
+}
+const tooManyChunks = () => new TooManyChunks();
+/** `limit` stops reading as soon as there are more chunks than it. */
+export function pngChunks(bytes: Uint8Array, limit = Infinity): Chunk[] {
   const chunks: Chunk[] = [];
   for (let offset = 8; offset + 12 <= bytes.length; ) {
+    if (chunks.length >= limit) throw tooManyChunks();
     const length = view(bytes).getUint32(offset);
     const end = offset + length + 12;
     if (end > bytes.length) throw invalid();
@@ -23,6 +32,46 @@ export function pngChunks(bytes: Uint8Array): Chunk[] {
     offset = end;
   }
   throw invalid();
+}
+/** Canvas size from the leading PNG IHDR or WebP VP8X/VP8L/VP8 chunk, without
+ * decoding. Undefined when that chunk is missing or malformed, or a side is 0. */
+export function headerDimensions(
+  type: "image/png" | "image/webp",
+  chunks: Chunk[],
+): { width: number; height: number } | undefined {
+  const size = leadingSize(type, chunks);
+  return size?.width && size.height ? size : undefined;
+}
+function leadingSize(type: "image/png" | "image/webp", chunks: Chunk[]) {
+  const first = chunks[0];
+  if (!first) return undefined;
+  const b = first.payload;
+  const u24 = (i: number) =>
+    (b[i] ?? 0) | ((b[i + 1] ?? 0) << 8) | ((b[i + 2] ?? 0) << 16);
+  if (type === "image/png")
+    return first.kind === "IHDR" && b.length === 13
+      ? { width: view(b).getUint32(0), height: view(b).getUint32(4) }
+      : undefined;
+  if (first.kind === "VP8X" && b.length >= 10)
+    return { width: u24(4) + 1, height: u24(7) + 1 };
+  if (first.kind === "VP8L" && b.length >= 5 && b[0] === 0x2f) {
+    const bits = view(b).getUint32(1, true);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+  }
+  // A VP8 keyframe: frame tag bit 0 clear, then the 9d 01 2a start code.
+  if (
+    first.kind === "VP8 " &&
+    b.length >= 10 &&
+    !((b[0] ?? 1) & 1) &&
+    b[3] === 0x9d &&
+    b[4] === 0x01 &&
+    b[5] === 0x2a
+  )
+    return {
+      width: view(b).getUint16(6, true) & 0x3fff,
+      height: view(b).getUint16(8, true) & 0x3fff,
+    };
+  return undefined;
 }
 export function snapshotChunk(chunks: Chunk[]): Uint8Array | undefined {
   return chunks.find(
@@ -104,9 +153,15 @@ export function cleanPng(
   }
   return new Blob(parts, { type: "image/png" });
 }
-function riffChunks(bytes: Uint8Array, start: number, end: number): Chunk[] {
+function riffChunks(
+  bytes: Uint8Array,
+  start: number,
+  end: number,
+  limit = Infinity,
+): Chunk[] {
   const result: Chunk[] = [];
   for (let offset = start; offset < end; ) {
+    if (result.length >= limit) throw tooManyChunks();
     if (offset + 8 > end) throw invalid();
     const length = view(bytes).getUint32(offset + 4, true);
     const next = offset + 8 + length + (length & 1);
@@ -120,11 +175,12 @@ function riffChunks(bytes: Uint8Array, start: number, end: number): Chunk[] {
   }
   return result;
 }
-export function webpChunks(bytes: Uint8Array): Chunk[] {
+/** `limit` stops reading as soon as there are more chunks than it. */
+export function webpChunks(bytes: Uint8Array, limit = Infinity): Chunk[] {
   if (bytes.length < 12) throw invalid();
   const end = view(bytes).getUint32(4, true) + 8;
   if (end < 12 || end > bytes.length) throw invalid();
-  return riffChunks(bytes, 12, end);
+  return riffChunks(bytes, 12, end, limit);
 }
 function riffChunk(kind: string, payload: Uint8Array): Uint8Array<ArrayBuffer> {
   const result = new Uint8Array(8 + payload.length + (payload.length & 1));
@@ -191,11 +247,19 @@ function concat(parts: Uint8Array[]): Uint8Array<ArrayBuffer> {
   }
   return output;
 }
-export function cleanGif(b: Uint8Array): Blob {
+export function cleanGif(bytes: Uint8Array): Blob {
+  return readGif(bytes).toBlob();
+}
+
+export function readGif(b: Uint8Array) {
   if (b.length < 13) throw invalid();
   let i = 13 + ((b[10] ?? 0) & 0x80 ? 3 << (((b[10] ?? 0) & 7) + 1) : 0);
   if (i > b.length) throw invalid();
-  const parts = [b.slice(0, i)];
+  const parts = [b.subarray(0, i)];
+  const header = view(b);
+  let width = header.getUint16(6, true);
+  let height = header.getUint16(8, true);
+  let frames = 0;
   const blocks = (start: number) => {
     let p = start;
     while (p < b.length) {
@@ -209,24 +273,42 @@ export function cleanGif(b: Uint8Array): Blob {
   while (i < b.length) {
     const start = i;
     if (b[i] === 0x3b) {
-      parts.push(b.slice(i, i + 1));
-      return new Blob(parts, { type: "image/gif" });
+      parts.push(b.subarray(i, i + 1));
+      return {
+        toBlob: () =>
+          new Blob(
+            parts.map((part) => part.slice()),
+            { type: "image/gif" },
+          ),
+        width,
+        height,
+        frames,
+      };
     }
     if (b[i] === 0x2c) {
       if (i + 10 > b.length) throw invalid();
+      width = Math.max(
+        width,
+        header.getUint16(i + 1, true) + header.getUint16(i + 5, true),
+      );
+      height = Math.max(
+        height,
+        header.getUint16(i + 3, true) + header.getUint16(i + 7, true),
+      );
+      frames++;
       i = blocks(
         i +
           11 +
           ((b[i + 9] ?? 0) & 0x80 ? 3 << (((b[i + 9] ?? 0) & 7) + 1) : 0),
       );
-      parts.push(b.slice(start, i));
+      parts.push(b.subarray(start, i));
     } else if (b[i] === 0x21) {
       const label = b[i + 1];
       i += 2;
       if (label === 0xf9) {
         if (b[i] !== 4 || i + 6 > b.length || b[i + 5] !== 0) throw invalid();
         i += 6;
-        parts.push(b.slice(start, i));
+        parts.push(b.subarray(start, i));
       } else if (label === 0xff) {
         if (b[i] !== 11 || i + 12 > b.length) throw invalid();
         const app = text(b, i + 1, i + 12);
@@ -235,7 +317,7 @@ export function cleanGif(b: Uint8Array): Blob {
         if (["NETSCAPE2.0", "ANIMEXTS1.0"].includes(app)) {
           if (b[data] !== 3 || b[data + 1] !== 1 || data + 5 > b.length)
             throw invalid();
-          parts.push(b.slice(start, data + 4), new Uint8Array([0]));
+          parts.push(b.subarray(start, data + 4), new Uint8Array([0]));
         }
       } else i = blocks(i);
     } else throw invalid();

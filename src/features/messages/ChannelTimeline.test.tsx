@@ -1,13 +1,13 @@
 import { Button } from "../../shared/design-system/ui/Button";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ReactElement } from "react";
-import { Virtualizer } from "virtua";
 import { ChannelTimeline } from "./ChannelTimeline";
 import { JumpToLatestButton } from "./JumpToLatestButton";
 import { createAgentLibrary } from "../agents/library";
 import { createRelaySession } from "../relay/session";
 import {
   bounds,
+  cachedRoster,
   flush,
   keypair,
   message,
@@ -34,6 +34,8 @@ vi.mock("./use-reading", () => ({
   readingPositioned: vi.fn(),
   readingDocumentActive: () => true,
 }));
+// Reply-hold release positioning has its own browser journey.
+vi.mock("./reply-hold", () => ({ useReplyHold: () => ({ held: false }) }));
 const hooks = vi.hoisted(() => ({
   refs: [] as { current: unknown }[],
   states: [] as unknown[],
@@ -251,7 +253,7 @@ function setup({
     scrollOffset: 3038,
     scrollSize: 3649.5,
     viewportSize: 668,
-    cache: [],
+    cache: [[], 40],
     findItemIndex: () => 0,
     getItemOffset: () => 0,
     scrollTo: vi.fn(),
@@ -354,11 +356,10 @@ function setup({
       });
     }
     key = scoped.key;
-    // The feed renders inside the list's message context menu host, before
-    // the trailing sheet.
-    const [menus] = (
+    // The menu host sits between the optional loading overlay and sheet.
+    const [, menus] = (
       scoped.type as (props: typeof scoped.props) => ReactElement<{
-        children: [ReactElement<{ children: Section }>, unknown];
+        children: [unknown, ReactElement<{ children: Section }>, unknown];
       }>
     )(scoped.props).props.children;
     section = menus.props.children;
@@ -372,13 +373,20 @@ function setup({
       },
       getBoundingClientRect: () => ({ height: 0 }),
     };
-    const virtualizer = section.props.children.find(
-      (child) =>
-        !!child &&
-        typeof child === "object" &&
-        "type" in child &&
-        child.type === Virtualizer,
-    ) as ReactElement<{ ref: { current: unknown } }>;
+    const findVirtualizer = () =>
+      section.props.children.find(
+        (child) =>
+          !!child &&
+          typeof child === "object" &&
+          "props" in child &&
+          !!child.props &&
+          typeof child.props === "object" &&
+          "keepMounted" in child.props &&
+          "scrollRef" in child.props,
+      );
+    const virtualizer = findVirtualizer() as ReactElement<{
+      ref: { current: unknown };
+    }>;
     if (virtualizer) virtualizer.props.ref.current = handle;
     for (const effect of hooks.pending.splice(0)) effect();
     if (runFrames) flush();
@@ -406,8 +414,11 @@ function setup({
         (child) =>
           !!child &&
           typeof child === "object" &&
-          "type" in child &&
-          child.type === Virtualizer,
+          "props" in child &&
+          !!child.props &&
+          typeof child.props === "object" &&
+          "keepMounted" in child.props &&
+          "scrollRef" in child.props,
       ) as ReactElement<{ keepMounted: number[] }>;
       return virtualizer.props.keepMounted;
     },
@@ -1633,16 +1644,10 @@ it("offline top-edge input reads nothing, and the connected session pages once i
     cachedOnly: true,
     persistence: {
       ...saved,
-      readStartup: async () => ({
-        discovery: {
-          savedAt: Date.now(),
-          relayAuthor: relay.pubkey,
-          events: [
-            roster(relay, "channel", [viewer.pubkey]),
-            metadata(relay, "channel", "Channel"),
-          ],
-        },
-      }),
+      roster: cachedRoster(relay.pubkey, [
+        roster(relay, "channel", [viewer.pubkey]),
+        metadata(relay, "channel", "Channel"),
+      ]),
     },
   });
   let online: ReturnType<typeof createRelaySession> | undefined;

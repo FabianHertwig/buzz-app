@@ -1,6 +1,6 @@
 import { test, expect } from "./fixture.mjs";
 import { openPage } from "./navigation.mjs";
-import { readJournal, releasing } from "./reading.mjs";
+import { readJournal } from "./reading.mjs";
 
 const channel = "f12918e7-88d0-4ddd-aa6b-d4888ff6d3bd";
 const conversations = (inbox) =>
@@ -110,8 +110,11 @@ test("Activity filter choices combine, persist, and hold menu focus through row 
   await unreadSwitch(inbox).click();
   await rows.getByRole("button", { name: /^Open / }).focus();
   await page.keyboard.press("Shift+F10");
-  // An unread row offers only Mark as read.
-  await expect(page.getByRole("menuitem")).toHaveText(["Mark as read"]);
+  // An unread row offers Mark as read, not Mark unread.
+  await expect(page.getByRole("menuitem")).toHaveText([
+    "Mark as read",
+    "Unfollow thread",
+  ]);
   await page
     .getByRole("menuitem", { name: "Mark as read", exact: true })
     .click();
@@ -486,7 +489,7 @@ test("with Unread off, an unselected row's ✓ reads it in place and preserves t
   const target = conversations(inbox).locator(
     `[data-message-id="${app.inboxWindow.replies[0].id}"]`,
   );
-  await releasing(app, () => expect(target).toBeInViewport({ timeout: 100 }));
+  await expect(target).toBeInViewport();
   // Finish entry reveal and its next-frame acknowledgement before taking the
   // editor/row-focus baseline; list aria-busy does not cover reader positioning.
   await page.evaluate(

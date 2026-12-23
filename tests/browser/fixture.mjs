@@ -1,4 +1,8 @@
 import { fixtureRelayUrl, fixtureAliases } from "../relay-config.ts";
+import {
+  gripTipKey,
+  sidebarTourKey,
+} from "../../src/bundled/channels/seen-keys.ts";
 import { test as base, expect, stopRoutes } from "./playwright-test.mjs";
 import { preview } from "./vite-server.mjs";
 import {
@@ -16,6 +20,8 @@ import { platform, arch } from "node:os";
 import { fileURLToPath } from "node:url";
 import { execFileSync } from "node:child_process";
 import { relayBrokerPlugin } from "../../browser-host/relay-broker.mjs";
+import { verifySignatureClaims } from "../../browser-host/verify-signatures.mjs";
+import { selectThreadWindow } from "../../src/features/relay/thread-window-fixture.ts";
 import { policyRelay } from "./policy-relay.mjs";
 import { buildApp } from "./build.mjs";
 import { fixtureBody } from "./fixture-body.mjs";
@@ -30,14 +36,54 @@ const OPEN_CHANNEL = "6f70656e-0000-4000-8000-000000000001";
 export const channels = ["alpha", "beta"];
 export const historySize = 640;
 
+// Worker-scoped ephemeral keys and signed history prefix cache.
+// Each worker still generates fresh random keys (never hardcoded), while each
+// test keeps its own server, browser context, storage and mutable arrays.
+const workerEphemeralKeys = new Map();
+const signedHistoryCache = new Map();
+
+function workerEphemeralKey(seed) {
+  let secret = workerEphemeralKeys.get(seed);
+  if (!secret) {
+    secret = generateSecretKey();
+    workerEphemeralKeys.set(seed, secret);
+  }
+  return secret;
+}
+
+function freezeEvent(event) {
+  for (const tag of event.tags) Object.freeze(tag);
+  Object.freeze(event.tags);
+  return Object.freeze(event);
+}
+
+function cachedHistory(cacheKey, count, buildEvent) {
+  if (!count) return [];
+  let cached = signedHistoryCache.get(cacheKey);
+  if (!cached) {
+    cached = [];
+    signedHistoryCache.set(cacheKey, cached);
+  }
+  for (let i = cached.length; i < count; i++) {
+    cached.push(freezeEvent(buildEvent(i)));
+  }
+  return cached.slice(0, count);
+}
+
+/** The image of the `n`th custom emoji in an `emojiCounts` history. */
+export const emojiUrl = (n) =>
+  `https://primary.example/media/${n.toString(16).padStart(64, "0")}.png`;
+
 // The built app, React, services, verification, IndexedDB and Virtua stay real.
 // Layout journeys use synthetic broker HTTP; live journeys retain the production
 // broker/subscriber and model only the upstream relay policy with ephemeral keys.
 export const test = base.extend({
   productionBroker: [false, { option: true }],
   openingAdminSetup: [false, { option: true }],
+  newChatCreation: [false, { option: true }],
   enabledPlugins: [[], { option: true }],
   builderlab: [{}, { option: true }],
+  relayPolicy: [undefined, { option: true, scope: "worker" }],
   /** The production broker's live setup deadline. It runs in Node, so the
    * page clock cannot hold it; a test that keeps EOSE pending sets it longer. */
   liveSetupTimeoutMs: [undefined, { option: true }],
@@ -52,16 +98,28 @@ export const test = base.extend({
   threadPlacement: ["side", { option: true }],
   // Whether the first inline thread introduces itself; journeys skip it.
   threadIntro: [false, { option: true }],
+  sidebarTour: [false, { option: true }],
+  // Headless browsers deny notifications, so any alert would raise the missed
+  // alert reminder over the page; journeys skip it unless they opt in.
+  missedAlertReminder: [false, { option: true }],
   profilePicture: ["", { option: true }],
   // The viewer profile's `tz`. The empty opt-out keeps launch from sharing the
   // browser's zone into it; null leaves the key out so launch shares one.
   profileTimeZone: ["", { option: true }],
   readState: [false, { option: true }],
+  // Pending NIP-SL scheduled messages the viewer has in channels[0].
+  scheduledSends: [0, { option: true }],
+  // How many of those, from the first, the relay reports as failed.
+  scheduledFailed: [0, { option: true }],
+  // One more, a reply in the thread of channels[0]'s newest message.
+  scheduledThreadReply: [false, { option: true }],
   threadUnread: [false, { option: true }],
   presenceThreadAuthors: [0, { option: true }],
   threadUnreadMentions: [false, { option: true }],
   threadUnreadJoined: [false, { option: true }],
   threadUnreadOwnedRoot: [true, { option: true }],
+  // Without it, the nested reply counts only in the viewer's own thread.
+  threadUnreadDescendantMention: [true, { option: true }],
   // Newer top-level alpha rows put the threadUnread roots beyond the head page.
   threadUnreadNewerRows: [0, { option: true }],
   exactMessages: [false, { option: true }],
@@ -74,6 +132,9 @@ export const test = base.extend({
   channelWriteKinds: [null, { option: true }],
   sidebarUnread: [false, { option: true }],
   savedSidebar: [false, { option: true }],
+  savedSidebarAssignments: [{}, { option: true }],
+  // Channels a saved sidebar stars besides Alpha.
+  savedSidebarStars: [[], { option: true }],
   ownSoloChannels: [[], { option: true }],
   soloAgentNames: [[], { option: true }],
   soloOutsideAgentNames: [[], { option: true }],
@@ -122,11 +183,18 @@ export const test = base.extend({
   firstSeenHistory: [false, { option: true }],
   // Opt-in perf workload: let modeled HTTP pages arrive during wheel input.
   olderPageDelayMs: [null, { option: true }],
+  // Opt-in perf workload: every production-broker read takes this long, and
+  // older pages are served instead of held.
+  relayLatencyMs: [0, { option: true }],
+  holdThreadPages: [false, { option: true }],
   membershipActivity: [false, { option: true }],
   // Joins newer than all alpha history, by distinct new members.
   membershipBurst: [0, { option: true }],
   launchAnimation: [false, { option: true }],
   historyCounts: [{ alpha: 1, beta: 1 }, { option: true }],
+  // Opt-in perf workload: custom emoji per message, cycled through history.
+  // Each has its own image, `emojiUrl(n)`, which the test serves.
+  emojiCounts: [null, { option: true }],
   // Rows sharing each history second; above the page size, pages split seconds.
   historyRowsPerSecond: [1, { option: true }],
   // Fixed signing keys repeat event IDs, and so where pages split a second.
@@ -147,6 +215,7 @@ export const test = base.extend({
   companionFixture: [false, { option: true, scope: "worker" }],
   // Off builds the production channel settings, without Diagnostics.
   diagnostics: [true, { option: true, scope: "worker" }],
+  publisherCatalog: [null, { option: true, scope: "worker" }],
   compiledApp: [buildApp, { scope: "worker" }],
   app: async (
     {
@@ -156,22 +225,30 @@ export const test = base.extend({
       browser,
       productionBroker,
       openingAdminSetup,
+      newChatCreation,
       enabledPlugins,
       builderlab,
+      relayPolicy,
       liveSetupTimeoutMs,
       liveDraw,
       actionProfile,
       agentMessageDeletion,
       threadPlacement,
       threadIntro,
+      sidebarTour,
+      missedAlertReminder,
       profilePicture,
       profileTimeZone,
       readState,
+      scheduledSends,
+      scheduledFailed,
+      scheduledThreadReply,
       threadUnread,
       presenceThreadAuthors,
       threadUnreadMentions,
       threadUnreadJoined,
       threadUnreadOwnedRoot,
+      threadUnreadDescendantMention,
       threadUnreadNewerRows,
       exactMessages,
       openSearch,
@@ -182,6 +259,8 @@ export const test = base.extend({
       channelWriteKinds,
       sidebarUnread,
       savedSidebar,
+      savedSidebarAssignments,
+      savedSidebarStars,
       ownSoloChannels,
       soloAgentNames,
       soloOutsideAgentNames,
@@ -216,10 +295,13 @@ export const test = base.extend({
       shortMessages,
       firstSeenHistory,
       olderPageDelayMs,
+      relayLatencyMs,
+      holdThreadPages,
       membershipActivity,
       membershipBurst,
       launchAnimation,
       historyCounts,
+      emojiCounts,
       historyRowsPerSecond,
       fixedKeys,
       channelIds,
@@ -234,7 +316,7 @@ export const test = base.extend({
     const key = (seed) =>
       actionProfile || fixedKeys
         ? Uint8Array.from({ length: 32 }, (_, i) => (i === 31 ? seed : 0))
-        : generateSecretKey();
+        : workerEphemeralKey(seed);
     const relayKey = key(1);
     const typingKeys = [key(2), key(3)];
     const userKey = key(4);
@@ -290,6 +372,84 @@ export const test = base.extend({
       time = 1700000000,
     ) => finalizeEvent({ kind, tags, content, created_at: time }, key);
     let identityArchives = sign(13535, [["-"]]);
+    const scheduleTime = Math.floor(Date.now() / 1000);
+    const scheduledInstructions = Array.from(
+      { length: typeof scheduledSends === "number" ? scheduledSends : 0 },
+      (_, index) => {
+        const notBefore = scheduleTime + 3600 * (index + 1);
+        // Files only, as the composer writes uploads.
+        const photo = `https://primary.example/media/${"a".repeat(64)}.png`;
+        const notes = `https://primary.example/media/${"b".repeat(64)}.pdf`;
+        const [content, tags = []] = [
+          [`Scheduled fixture message ${index + 1}`],
+          // Formatting and a channel link render as they will once sent.
+          [`**Bold**, \`code\` and [#Beta](buzz://channel/${channels[1]})`],
+          // A long message collapses until opened.
+          [
+            `Long scheduled message\n\n\`\`\`js\n${Array.from({ length: 30 }, (_, line) => `const line${line} = ${line};`).join("\n")}\n\`\`\``,
+          ],
+          [
+            `![photo.png](<${photo}>)\n\n[notes.pdf](<${notes}>)`,
+            [
+              [
+                "imeta",
+                `url ${photo}`,
+                "m image/png",
+                "size 68",
+                `x ${"a".repeat(64)}`,
+                "filename photo.png",
+              ],
+              [
+                "imeta",
+                `url ${notes}`,
+                "m application/pdf",
+                "size 120",
+                `x ${"b".repeat(64)}`,
+                "filename notes.pdf",
+              ],
+            ],
+          ],
+        ][index % 4];
+        const inner = sign(
+          9,
+          [["h", channels[0]], ...tags],
+          content,
+          userKey,
+          notBefore,
+        );
+        return sign(
+          30360,
+          [
+            ["d", (index + 1).toString(16).padStart(32, "0")],
+            ["generation", "1"],
+            ["not_before", String(notBefore)],
+          ],
+          JSON.stringify(inner),
+          userKey,
+          scheduleTime,
+        );
+      },
+    );
+    // Relay-signed NIP-SL statuses: the conversation was archived.
+    const scheduledStatuses = scheduledInstructions
+      .slice(0, scheduledFailed)
+      .map((instruction) => {
+        const d = instruction.tags.find(([key]) => key === "d")?.[1];
+        return sign(
+          30361,
+          [
+            ["d", `${instruction.pubkey}:${d}`],
+            ["p", instruction.pubkey],
+            ["status", "failed"],
+            ["generation", "1"],
+            ["reason", "archived"],
+            ["expiration", String(scheduleTime + 2_592_000)],
+          ],
+          "",
+          relayKey,
+          scheduleTime,
+        );
+      });
     const profiles = new Map(
       ["primary", "secondary"].map((community) => [
         community,
@@ -460,14 +620,19 @@ export const test = base.extend({
                     ]
                   : []),
               ],
-              assignments: { beta: "work" },
+              assignments: { beta: "work", ...savedSidebarAssignments },
             },
           ],
           [
             "channel-stars",
             {
               version: 1,
-              channels: { alpha: { starred: true, updatedAt: 1 } },
+              channels: Object.fromEntries(
+                ["alpha", ...savedSidebarStars].map((id) => [
+                  id,
+                  { starred: true, updatedAt: 1 },
+                ]),
+              ),
             },
           ],
           ["channel-sort", { version: 1, groups: initialSidebarSort }],
@@ -483,6 +648,25 @@ export const test = base.extend({
           );
         }
       }
+    }
+    // A saved sidebar writes its own sort; otherwise a requested one is saved.
+    if (!savedSidebar && Object.keys(initialSidebarSort).length) {
+      const key = nip44.v2.utils.getConversationKey(userKey, viewer);
+      for (const community of ["primary", "secondary"])
+        readEvents
+          .get(community)
+          .set(
+            "channel-sort",
+            sign(
+              30078,
+              [["d", "channel-sort"]],
+              nip44.v2.encrypt(
+                JSON.stringify({ version: 1, groups: initialSidebarSort }),
+                key,
+              ),
+              userKey,
+            ),
+          );
     }
     if (ownSoloChannels.length) {
       if (!productionBroker)
@@ -550,20 +734,55 @@ export const test = base.extend({
       () =>
         "> Can we ship _this_ today?\n\n**Yes**, after ~~one more~~ review.",
     ];
+    const historyAuthorKey = readState ? peerKey : userKey;
+    const historyAuthorPubkey = getPublicKey(historyAuthorKey);
+    const mentionPubkey = markdownMessages ? getPublicKey(peerKey) : "";
     for (const community of ["primary", "secondary"])
-      for (const channel of channels)
+      for (const channel of channels) {
+        const count = historyCounts[channel] ?? 0;
+        const cacheKey = JSON.stringify([
+          community,
+          channel,
+          historyAuthorPubkey,
+          mentionPubkey,
+          historyRowsPerSecond,
+          markdownMessages,
+          shortMessages,
+          tallMessages,
+          emojiCounts,
+        ]);
         histories.set(
           `${community}/${channel}`,
-          Array.from({ length: historyCounts[channel] }, (_, i) => {
+          cachedHistory(cacheKey, count, (i) => {
+            if (emojiCounts?.[i % emojiCounts.length]) {
+              const cycle = emojiCounts.reduce((sum, n) => sum + n, 0);
+              const first =
+                Math.floor(i / emojiCounts.length) * cycle +
+                emojiCounts
+                  .slice(0, i % emojiCounts.length)
+                  .reduce((sum, n) => sum + n, 0);
+              const codes = Array.from(
+                { length: emojiCounts[i % emojiCounts.length] },
+                (_, n) => first + n,
+              );
+              return sign(
+                9,
+                [
+                  ["h", channel],
+                  ...codes.map((n) => ["emoji", `emoji-${n}`, emojiUrl(n)]),
+                ],
+                codes.map((n) => `:emoji-${n}:`).join(" "),
+                historyAuthorKey,
+                1700000100 + i,
+              );
+            }
             const syntax = markdownMessages ? markdown[i % 8](i) : "";
             return sign(
               9,
               [
                 ["h", channel],
                 // Mentions bind a known profile name through a p tag.
-                ...(syntax.startsWith("@")
-                  ? [["p", getPublicKey(peerKey)]]
-                  : []),
+                ...(syntax.startsWith("@") ? [["p", mentionPubkey]] : []),
                 // Shared seconds keep the send order real messages carry.
                 ...(historyRowsPerSecond > 1
                   ? [
@@ -578,16 +797,47 @@ export const test = base.extend({
                   : []),
               ],
               `${community} ${channel} message ${i}\n${"Mixed height message content. ".repeat(shortMessages ? Number(i % 5 === 0) : (1 + (i % 7) * 3) * (tallMessages ? 5 : 1))}${syntax ? `\n${syntax}` : ""}`,
-              readState ? peerKey : userKey,
+              historyAuthorKey,
               1700000100 + Math.floor(i / historyRowsPerSecond),
             );
           }),
         );
+      }
+    if (scheduledThreadReply) {
+      const root = histories.get(`primary/${channels[0]}`)?.at(-1);
+      if (!root)
+        throw new Error("scheduledThreadReply needs a message to reply to");
+      const notBefore =
+        scheduleTime + 3600 * (scheduledInstructions.length + 1);
+      const inner = sign(
+        9,
+        [
+          ["h", channels[0]],
+          ["e", root.id, "", "root"],
+        ],
+        "Scheduled thread reply",
+        userKey,
+        notBefore,
+      );
+      scheduledInstructions.push(
+        sign(
+          30360,
+          [
+            ["d", "f".repeat(32)],
+            ["generation", "1"],
+            ["not_before", String(notBefore)],
+          ],
+          JSON.stringify(inner),
+          userKey,
+          scheduleTime,
+        ),
+      );
+    }
     // The app's unread read takes the newest 500 events across joined channels.
     if (firstSeenHistory)
       histories.set(
         "primary/busy",
-        Array.from({ length: 500 }, (_, i) =>
+        cachedHistory(JSON.stringify(["primary/busy", viewer]), 500, (i) =>
           sign(
             9,
             [["h", "busy"]],
@@ -884,8 +1134,9 @@ export const test = base.extend({
             ["h", "alpha"],
             ["e", root.id.toUpperCase(), "", "root"],
             ["e", broadcast.id.toUpperCase(), "", "reply"],
-            // Nested under the peer's reply, so only the mention makes it count.
-            ["p", viewer],
+            // Nested under the peer's reply, so only the mention makes it
+            // count, outside the viewer's own thread.
+            ...(threadUnreadDescendantMention ? [["p", viewer]] : []),
           ],
           "Broadcast descendant",
           peerKey,
@@ -1035,6 +1286,7 @@ export const test = base.extend({
         shortMessages,
         firstSeenHistory,
         olderPageDelayMs,
+        holdThreadPages,
         browserVersion: browser.version(),
         node: process.version,
         platform: platform(),
@@ -1129,7 +1381,17 @@ export const test = base.extend({
         .map((entry) => entry.event);
     };
     const answer = (community, filter) => {
-      if (openingAdminSetup && (filter.ids || filter.kinds?.includes(9007)))
+      if (filter.kinds?.includes(30360))
+        return filter.authors?.includes(viewer) ? scheduledInstructions : [];
+      if (filter.kinds?.includes(30361))
+        return scheduledStatuses.filter(
+          (status) =>
+            !filter["#d"] || filter["#d"].includes(status.tags[0]?.[1] ?? ""),
+        );
+      if (
+        (openingAdminSetup || newChatCreation) &&
+        (filter.ids || filter.kinds?.includes(9007))
+      )
         return [
           report.setupCreation,
           ...report.publications.map((item) => item.event),
@@ -1194,6 +1456,13 @@ export const test = base.extend({
         });
         return [sign(13534, [["member", viewer, "member"]])];
       }
+      // The Community Marketplace's shelf of member repositories.
+      if (
+        filter.limit === 200 &&
+        filter.kinds?.length === 1 &&
+        [30617, 30618].includes(filter.kinds[0])
+      )
+        return [];
       if (filter.kinds?.includes(30617) || filter.kinds?.includes(30621)) {
         if ("#buzz-channel" in filter) {
           // A channel’s repository discovery: one kind, one channel.
@@ -1765,28 +2034,19 @@ export const test = base.extend({
           rootId = filter["#e"][0];
         const candidates = [
           ...(histories.get(`${community}/${channelId}`) ?? []),
-          ...(community === "primary" ? (threadReplies.get(rootId) ?? []) : []),
+          ...(community === "primary"
+            ? [
+                ...(threadReplies.get(rootId) ?? []),
+                ...(displacedReplies.get(rootId) ?? []),
+              ]
+            : []),
         ];
-        const rows = [
-          ...new Map(candidates.map((event) => [event.id, event])).values(),
-        ]
-          .filter(
-            (event) =>
-              filter.kinds.includes(event.kind) &&
-              event.tags.some(
-                ([k, v]) => k === "e" && v.toLowerCase() === rootId,
-              ) &&
-              (filter.until === undefined ||
-                event.created_at < filter.until ||
-                (event.created_at === filter.until &&
-                  event.id > filter.before_id)),
-          )
-          .toSorted(
-            (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
-          );
-        const page = rows.slice(0, filter.limit),
-          last = page.at(-1);
-        const hasMore = rows.length > page.length;
+        const selected = selectThreadWindow(
+          filter,
+          candidates,
+          community === "primary" ? targetEvents : [],
+        );
+        if (!selected) return [];
         const binding = createHash("sha256")
           .update(
             JSON.stringify([
@@ -1795,8 +2055,8 @@ export const test = base.extend({
               "older",
               `${community}.example`,
               viewer,
-              channelId,
-              rootId,
+              selected.channelId,
+              selected.rootId,
               filter.limit,
               filter.depth_limit ?? 100,
               [...new Set(filter.kinds)].sort((a, b) => a - b),
@@ -1808,75 +2068,31 @@ export const test = base.extend({
           )
           .digest("hex");
         return [
-          ...page,
+          ...selected.rows,
+          ...selected.aux,
           sign(
             39007,
             [
               ["d", `tw:1:${binding}`],
-              ["h", channelId],
-              ["e", rootId],
+              ["h", selected.channelId],
+              ["e", selected.rootId],
             ],
             JSON.stringify({
               version: 1,
               direction: "older",
-              has_more: hasMore,
-              next_cursor: hasMore
-                ? { created_at: last.created_at, id: last.id }
-                : null,
+              has_more: selected.cursor !== null,
+              next_cursor: selected.cursor,
             }),
           ),
         ];
       }
-      if (filter.depth_limit) {
-        const rootId = filter["#e"]?.[0];
-        const candidates = [
-          ...(community === "primary"
-            ? [
-                ...(threadReplies.get(rootId) ?? []),
-                ...(displacedReplies.get(rootId) ?? []),
-              ]
-            : []),
-          ...(histories.get(`${community}/${filter["#h"]?.[0]}`) ?? []),
-        ].filter((event) => {
-          const refs = event.tags.filter(([key]) => key === "e");
-          const root =
-            refs.find((tag) => tag[3] === "root") ??
-            refs.find((tag) => tag[3] === "reply");
-          return root?.[1]?.toLowerCase() === rootId;
-        });
-        const rows = [
-          ...new Map(candidates.map((event) => [event.id, event])).values(),
-        ]
-          .filter(
-            (event) =>
-              filter.thread_cursor === undefined ||
-              event.created_at > filter.thread_cursor ||
-              (event.created_at === filter.thread_cursor &&
-                event.id > filter.thread_cursor_id),
-          )
-          .toSorted(
-            (a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id),
-          )
-          .slice(0, filter.limit);
-        const ids = new Set(rows.map((event) => event.id));
-        const aux = [];
-        if (filter.include_aux && community === "primary")
-          for (let hop = 0; hop < 2; hop++)
-            for (const event of targetEvents) {
-              if (
-                ids.has(event.id) ||
-                ![5, 7, 9005, 39005, 40003].includes(event.kind)
-              )
-                continue;
-              if (
-                event.tags.some(([key, value]) => key === "e" && ids.has(value))
-              ) {
-                aux.push(event);
-                ids.add(event.id);
-              }
-            }
-        return [...rows, ...aux];
-      }
+      // A thread's catch-up read: its replies since a time.
+      if (filter.since !== undefined && filter["#e"]?.length === 1)
+        return (
+          community === "primary"
+            ? (threadReplies.get(filter["#e"][0]) ?? [])
+            : []
+        ).filter((event) => event.created_at >= filter.since);
       // Unread conversation lookup: the viewer's replies to undecided parents.
       if (
         filter.kinds?.includes(9) &&
@@ -2037,6 +2253,23 @@ export const test = base.extend({
         expect(validTypingTemplate(event)).toBe(true);
         expect(rosterIds).toContain(event.tags[0]?.[1]);
         report.typingPublications.push({ community, event });
+        relay?.publish(community, event, { requireSubscriber: false });
+        return;
+      }
+      if (scheduledSends && event.kind === 30360) {
+        // A changed instruction replaces the one with its address; boolean
+        // fixtures also accept newly scheduled messages.
+        const d = event.tags.find(([key]) => key === "d")?.[1];
+        const index = scheduledInstructions.findIndex((item) =>
+          item.tags.some(([key, value]) => key === "d" && value === d),
+        );
+        if (index >= 0) scheduledInstructions[index] = event;
+        else {
+          expect(scheduledSends).toBe(true);
+          scheduledInstructions.push(event);
+        }
+        report.scheduledPublications ??= [];
+        report.scheduledPublications.push(event);
         relay?.publish(community, event, { requireSubscriber: false });
         return;
       }
@@ -2277,7 +2510,9 @@ export const test = base.extend({
           searchProfiles,
           report,
           pending,
+          newChatCreation,
           olderPageDelayMs,
+          holdThreadPages,
           // The production broker advertises read-state writes for every session,
           // not only tests opting into complete snapshot reads.
           acceptPublication: acceptReadPublication,
@@ -2288,6 +2523,41 @@ export const test = base.extend({
                 acceptPublication: (community, event) => {
                   expect(verifyEvent(event)).toBe(true);
                   expect(event.pubkey).toBe(viewer);
+                  if (newChatCreation && event.kind === 9007) {
+                    const id = event.tags.find(([key]) => key === "h")[1];
+                    const name = event.tags.find(([key]) => key === "name")[1];
+                    rosterIds.push(id);
+                    histories.set(`${community}/${id}`, []);
+                    servedMembers.set(
+                      id,
+                      event.tags
+                        .filter(([key]) => key === "p")
+                        .map(([, key]) => key),
+                    );
+                    soloDetails.set(
+                      `${community}/${id}`,
+                      sign(
+                        39000,
+                        [
+                          ["d", id],
+                          ["name", name],
+                          ["t", "stream"],
+                          ["t", "buzz.solo"],
+                          ["private"],
+                          ["P", viewer],
+                        ],
+                        "",
+                        relayKey,
+                        ++lifecycleTime,
+                      ),
+                    );
+                    report.publications.push({ community, event });
+                    return;
+                  }
+                  if (newChatCreation && event.kind === 9000) {
+                    report.publications.push({ community, event });
+                    return;
+                  }
                   if (memberRoleChanges && event.kind === 9050) {
                     report.publications.push({ community, event });
                     return;
@@ -2299,7 +2569,11 @@ export const test = base.extend({
                     return acceptReadPublication(community, event);
                   if (event.kind === 30078 || event.kind === 20002)
                     return acceptReadPublication(community, event);
-                  if (openingAdminSetup && [9000, 9].includes(event.kind)) {
+                  if (
+                    openingAdminSetup &&
+                    !newChatCreation &&
+                    [9000, 9].includes(event.kind)
+                  ) {
                     // This receiver's clock is independently controlled by the journey.
                     expect(
                       Math.abs(report.setupReceiverTime - event.created_at),
@@ -2336,15 +2610,44 @@ export const test = base.extend({
                 },
               }
             : {}),
+          ...(relayLatencyMs
+            ? { latencyMs: relayLatencyMs, holdOlder: false }
+            : {}),
           discovery: (community) => ({
             self: getPublicKey(relayKey),
-            ...(openingAdminSetup ? { supported_nips: [29] } : {}),
+            ...(scheduledSends
+              ? {
+                  send_later: {
+                    v: 1,
+                    accepting: true,
+                    kinds: [9],
+                    limitation: {
+                      max_not_before_delta: 10_368_000,
+                      max_pending: 100,
+                      release_window: 900,
+                      text_retention: 604_800,
+                      status_retention: 2_592_000,
+                      max_content_len: 524_288,
+                    },
+                  },
+                  limitation: { max_limit: 500 },
+                }
+              : {}),
+            ...(openingAdminSetup || newChatCreation
+              ? { supported_nips: [29] }
+              : {}),
             // Solo details publications below retain label changes as well as names.
-            ...(ownSoloChannels.length || memberRoleChanges
+            ...(ownSoloChannels.length ||
+            memberRoleChanges ||
+            newChatCreation ||
+            scheduledSends
               ? {
                   supported_extensions: [
-                    ...(ownSoloChannels.length ? ["nip-cl"] : []),
+                    ...(ownSoloChannels.length || newChatCreation
+                      ? ["nip-cl"]
+                      : []),
                     ...(memberRoleChanges ? ["buzz-solo-member-role"] : []),
+                    ...(scheduledSends ? ["nip-sl"] : []),
                   ],
                 }
               : {}),
@@ -2375,6 +2678,8 @@ export const test = base.extend({
         response.writeHead(200, {
           "Content-Type": mediaFile.contentType,
           "Content-Length": mediaFile.bytes.length,
+          // As the hosts' media proxies answer.
+          "Cache-Control": "private, max-age=3600",
         });
         response.end(mediaFile.bytes);
         return;
@@ -2414,6 +2719,14 @@ export const test = base.extend({
         const { body } = parsed;
         if (route === "identity") return send(response, { viewer });
         if (route === "register") return send(response, {});
+        if (route === "verify-signatures" && request.method === "POST")
+          return Array.isArray(body?.claims)
+            ? send(response, await verifySignatureClaims(body.claims))
+            : send(
+                response,
+                { error: "Invalid signature verification request" },
+                400,
+              );
         if (!["primary", "secondary"].includes(community))
           throw new Error(`Unexpected community: ${request.url}`);
         if (route === "gif-info" && request.method === "GET")
@@ -2592,11 +2905,9 @@ export const test = base.extend({
           filter.search === undefined &&
           filter.until !== undefined &&
           filter["#h"]?.length &&
-          !(
-            filter.include_aux &&
-            !filter.include_summaries &&
-            !filter.thread_window
-          )
+          (filter.thread_window
+            ? holdThreadPages || olderPageDelayMs !== null
+            : !filter.include_aux || filter.include_summaries)
         ) {
           const queuedAt = performance.now();
           const receipt = {
@@ -2685,12 +2996,16 @@ export const test = base.extend({
                 });
                 const broker = relayBrokerPlugin({
                   builderlab,
+                  relayPolicy,
                   archiveFile: ":memory:",
                   relayUrl: fixtureRelayUrl,
                   communityAliases: fixtureAliases,
                   identity: () => userKey.slice(),
                   agentLibrary: () => ({ definitions: [], identities: [] }),
-                  ...(readState || channelLifecycle || memberRoleChanges
+                  ...(readState ||
+                  channelLifecycle ||
+                  memberRoleChanges ||
+                  scheduledSends
                     ? {}
                     : {
                         authority: async () => ({
@@ -2715,22 +3030,25 @@ export const test = base.extend({
         preview: { host: "127.0.0.1", port: 0, strictPort: true },
       });
       const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
-      // Intercept only other origins. A same-origin passthrough here would race
-      // page.unroute(): Playwright continues a removed page route's in-flight
-      // request itself, so a later continue() reports "Route is already handled!".
-      await context.route(
-        (url) => url.origin !== origin,
-        (route) => {
-          report.unexpected.push(
-            `Blocked external request: ${route.request().url()}`,
-          );
-          return route.abort();
-        },
-      );
-      await context.routeWebSocket("**/*", (socket) => {
-        report.unexpected.push(`Blocked WebSocket: ${socket.url()}`);
-        socket.close();
-      });
+      const isolate = async (target) => {
+        // Intercept only other origins. A same-origin passthrough here would race
+        // page.unroute(): Playwright continues a removed page route's in-flight
+        // request itself, so a later continue() reports "Route is already handled!".
+        await target.route(
+          (url) => url.origin !== origin,
+          (route) => {
+            report.unexpected.push(
+              `Blocked external request: ${route.request().url()}`,
+            );
+            return route.abort();
+          },
+        );
+        await target.routeWebSocket("**/*", (socket) => {
+          report.unexpected.push(`Blocked WebSocket: ${socket.url()}`);
+          socket.close();
+        });
+      };
+      await isolate(context);
       watchedPages.push(watchPageErrors(page));
       report.errors = watchedPages[0].errors;
       const unexplainedPageErrors = () =>
@@ -2769,95 +3087,122 @@ export const test = base.extend({
           });
         }
       });
-      // General feature journeys can hold startup data indefinitely. Keep the
-      // launch view in dedicated startup journeys so those fixtures can still
-      // exercise the feature under test.
-      if (!launchAnimation)
-        await page.addInitScript(() => {
-          const observer = new MutationObserver(() => {
-            const launch = document.getElementById("buzz-launch");
-            if (!launch) return;
-            launch.remove();
-            const root = document.getElementById("root");
-            root?.removeAttribute("inert");
-            root?.removeAttribute("aria-hidden");
-            const toastRoot = document.getElementById("buzz-toast-root");
-            toastRoot?.removeAttribute("inert");
-            toastRoot?.removeAttribute("aria-hidden");
-            observer.disconnect();
+      const seedPage = async (target) => {
+        // General feature journeys can hold startup data indefinitely. Keep the
+        // launch view in dedicated startup journeys so those fixtures can still
+        // exercise the feature under test.
+        if (!launchAnimation)
+          await target.addInitScript(() => {
+            const observer = new MutationObserver(() => {
+              const launch = document.getElementById("buzz-launch");
+              if (!launch) return;
+              launch.remove();
+              const root = document.getElementById("root");
+              root?.removeAttribute("inert");
+              root?.removeAttribute("aria-hidden");
+              const toastRoot = document.getElementById("buzz-toast-root");
+              toastRoot?.removeAttribute("inert");
+              toastRoot?.removeAttribute("aria-hidden");
+              observer.disconnect();
+            });
+            observer.observe(document, { childList: true, subtree: true });
           });
-          observer.observe(document, { childList: true, subtree: true });
-        });
-      if (threadPlacement !== "inline")
-        await seedThreadPlacement(page, threadPlacement);
-      if (!threadIntro)
-        await page.addInitScript((viewer) => {
-          localStorage.setItem(
-            `buzz.seen.v1:${viewer}:buzz.channels/inline-thread-intro`,
-            "1",
+        if (threadPlacement !== "inline")
+          await seedThreadPlacement(target, threadPlacement);
+        if (!threadIntro)
+          await target.addInitScript((viewer) => {
+            localStorage.setItem(
+              `buzz.seen.v1:${viewer}:buzz.channels/inline-thread-intro`,
+              "1",
+            );
+          }, viewer);
+        if (!missedAlertReminder)
+          await target.addInitScript(() => {
+            // Shown in the far future, so even a journey's moved clock is within its week.
+            localStorage.setItem(
+              "buzz-notification-reminder.v1",
+              "8640000000000000",
+            );
+          });
+        // The sidebar tour and grip tip stay away unless a journey opts in, so
+        // test viewers see the new sidebar as a new account does. Only the
+        // fixture's page: journeys that open their own check untouched storage.
+        if (!sidebarTour)
+          await target.addInitScript(
+            ({ viewer, keys }) => {
+              for (const key of keys)
+                localStorage.setItem(`buzz.seen.v1:${viewer}:${key}`, "1");
+            },
+            { viewer, keys: [sidebarTourKey, gripTipKey] },
           );
-        }, viewer);
-      await page.addInitScript(
-        ({
-          viewer,
-          profilePicture,
-          iconCongestion,
-          savedCommunities,
-          enabledPlugins,
-        }) => {
-          // Model fresh plugin choices before seeding an existing community.
-          // Feature journeys opt in once; reloads retain later user choices.
-          if (!localStorage.getItem("buzzodz.plugins.v1"))
-            localStorage.setItem(
-              "buzzodz.plugins.v1",
-              JSON.stringify({
-                version: 3,
-                enabled: {
-                  "buzz.reminders": false,
-                  "buzz.workflows": false,
-                  ...Object.fromEntries(enabledPlugins.map((id) => [id, true])),
-                },
-              }),
-            );
-          const key = `buzz-client.v1:${viewer}`;
-          if (!localStorage.getItem(key))
-            localStorage.setItem(
-              key,
-              JSON.stringify({
-                profile: { name: "Browser Fixture", picture: profilePicture },
-                memberships: iconCongestion
-                  ? [
-                      { id: "primary", name: "Primary" },
-                      { id: "secondary", name: "Secondary" },
-                      ...Array.from(
-                        {
-                          length: iconCongestion === true ? 6 : iconCongestion,
-                        },
-                        (_, index) => ({
-                          id: `https://saved-${index}.example`,
-                          name: `Saved ${index}`,
-                        }),
-                      ),
-                    ]
-                  : [
-                      { id: "primary", name: "Primary" },
-                      { id: "secondary", name: "Secondary" },
-                    ].filter(({ id }) => savedCommunities.includes(id)),
-                selected: "primary",
-              }),
-            );
-        },
-        {
-          viewer,
-          profilePicture,
-          iconCongestion,
-          savedCommunities,
-          enabledPlugins,
-        },
-      );
+        await target.addInitScript(
+          ({
+            viewer,
+            profilePicture,
+            iconCongestion,
+            savedCommunities,
+            enabledPlugins,
+          }) => {
+            // Model fresh plugin choices before seeding an existing community.
+            // Feature journeys opt in once; reloads retain later user choices.
+            if (!localStorage.getItem("buzzodz.plugins.v1"))
+              localStorage.setItem(
+                "buzzodz.plugins.v1",
+                JSON.stringify({
+                  version: 3,
+                  enabled: {
+                    "buzz.reminders": false,
+                    "buzz.workflows": false,
+                    ...Object.fromEntries(
+                      enabledPlugins.map((id) => [id, true]),
+                    ),
+                  },
+                }),
+              );
+            const key = `buzz-client.v1:${viewer}`;
+            if (!localStorage.getItem(key))
+              localStorage.setItem(
+                key,
+                JSON.stringify({
+                  profile: { name: "Browser Fixture", picture: profilePicture },
+                  memberships: iconCongestion
+                    ? [
+                        { id: "primary", name: "Primary" },
+                        { id: "secondary", name: "Secondary" },
+                        ...Array.from(
+                          {
+                            length:
+                              iconCongestion === true ? 6 : iconCongestion,
+                          },
+                          (_, index) => ({
+                            id: `https://saved-${index}.example`,
+                            name: `Saved ${index}`,
+                          }),
+                        ),
+                      ]
+                    : [
+                        { id: "primary", name: "Primary" },
+                        { id: "secondary", name: "Secondary" },
+                      ].filter(({ id }) => savedCommunities.includes(id)),
+                  selected: "primary",
+                }),
+              );
+          },
+          {
+            viewer,
+            profilePicture,
+            iconCongestion,
+            savedCommunities,
+            enabledPlugins,
+          },
+        );
+      };
+      await seedPage(page);
       await use({
         mediaFiles,
         sign: (template) => finalizeEvent(template, userKey),
+        // A peer's event, e.g. a message that mentions or DMs the viewer.
+        signPeer: (template) => finalizeEvent(template, peerKey),
         channelMetadata: (id, tags) => sign(39000, [["d", id], ...tags]),
         // Model an owner changing visibility; production discovery consumes the
         // signed metadata through normal reads/live traffic.
@@ -2891,6 +3236,13 @@ export const test = base.extend({
           expect(["owner", "admin", "member"]).toContain(role);
           return sign(13534, [["member", viewer, role]], "", relayKey);
         },
+        // A new browser process needs the same relay, viewer and network fence,
+        // but gets its view data from the profile, never from this setup.
+        async preparePage(target) {
+          await isolate(target.context());
+          await seedPage(target);
+          watchedPages.push(watchPageErrors(target));
+        },
         origin,
         report,
         /** The viewer's current kind 0 content in `community`. */
@@ -2914,6 +3266,7 @@ export const test = base.extend({
         pending,
         served,
         histories,
+        targetEvents,
         // Signed device-cache input for the startup scale journey; same modeled
         // wire responses as a real roster/head read, without visiting every row.
         startupCache() {
@@ -3087,6 +3440,11 @@ export const test = base.extend({
           expect(rosterIds).toContain(id);
           servedMembers.set(id, [...pubkeys]);
         },
+        // Replies only thread reads and, with `threadUnread`, the lookup of the
+        // viewer's own replies return, as when newer messages displaced them.
+        serveThreadReplies(rootId, events) {
+          displacedReplies.set(rootId, [...events]);
+        },
         // Change only modeled relay state. The app must consume the next real
         // roster response; this does not call client purge/recovery internals.
         addChannelGuest(id, pubkey) {
@@ -3094,11 +3452,6 @@ export const test = base.extend({
           const guests = channelGuests.get(id) ?? new Set();
           guests.add(pubkey);
           channelGuests.set(id, guests);
-          lifecycleTime++;
-        },
-        renameChannel(id, name) {
-          expect(rosterIds).toContain(id);
-          renamedChannels.set(id, name);
           lifecycleTime++;
         },
         hideChannel(id) {

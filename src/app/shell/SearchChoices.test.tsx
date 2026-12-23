@@ -21,9 +21,11 @@ import {
 const ROW = 40;
 const VIEW = 200;
 let scrollTop = 0;
+let bottomBorder = 0;
 // jsdom has no layout: rows stack 40px apart in a 200px scrolled view.
 beforeEach(() => {
   scrollTop = 0;
+  bottomBorder = 0;
   run.mockClear();
   vi.stubGlobal(
     "ResizeObserver",
@@ -46,6 +48,15 @@ beforeEach(() => {
       if (this.classList.contains("search-palette-scroll")) scrollTop = value;
     },
   });
+  Object.defineProperty(HTMLElement.prototype, "clientHeight", {
+    configurable: true,
+    get() {
+      // Like the browser, an integer that can round past the real clip.
+      return this.classList.contains("search-palette-scroll")
+        ? Math.round(VIEW - bottomBorder)
+        : 0;
+    },
+  });
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
     function (this: HTMLElement) {
       const index = [...document.querySelectorAll('[role="option"]')].indexOf(
@@ -63,6 +74,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
   Reflect.deleteProperty(HTMLElement.prototype, "scrollTop");
+  Reflect.deleteProperty(HTMLElement.prototype, "clientHeight");
 });
 
 const run = vi.fn();
@@ -72,12 +84,17 @@ const destinations = Array.from({ length: 20 }, (_, index) => ({
   icon: ChatCircleIcon,
   run: () => run(index),
 }));
-const choices = (place: SearchViews["place"], rows = destinations) => (
+const choices = (
+  place: SearchViews["place"],
+  rows = destinations,
+  holdFirst = false,
+) => (
   <SearchChoices
     query=""
     onQueryChange={() => {}}
     input={createRef<HTMLElement>()}
     highlightEmpty
+    holdFirst={holdFirst ? () => true : undefined}
     views={{ resultsLabel: "Channels", place }}
     groups={[{ label: "Channels", destinations: rows }]}
   />
@@ -104,6 +121,34 @@ it("forgets a highlight scrolled out of view, so Enter never opens a hidden row"
   expect(run).not.toHaveBeenCalled();
 });
 
+it.each([
+  [8, 4],
+  // The row starts 0.2px past the clip, short of the rounded client edge.
+  [8.4, 8.2],
+])("drops a highlight scrolled behind a %spx bottom border", (border, top) => {
+  bottomBorder = border;
+  render(choices({ top: 0, key: "" }));
+  const field = screen.getByRole("combobox");
+  for (let step = 0; step < 5; step++)
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+  expect(screen.getByRole("option", { name: "channel-5" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  const scroller = document.querySelector<HTMLElement>(
+    ".search-palette-scroll",
+  );
+  if (!scroller) throw new Error("No results scroller");
+  scroller.style.borderBottom = `${border}px solid transparent`;
+  // The row starts inside the border, below the visible list.
+  fireEvent.wheel(scroller);
+  scrollTop = top;
+  fireEvent.scroll(scroller);
+  expect(screen.queryByRole("option", { selected: true })).toBeNull();
+  fireEvent.keyDown(field, { key: "Enter" });
+  expect(run).not.toHaveBeenCalled();
+});
+
 it("drops a highlight scrolled out of view while open, and arrows bring one back", () => {
   render(choices({ top: 0, key: "" }));
   const field = screen.getByRole("combobox");
@@ -120,6 +165,41 @@ it("drops a highlight scrolled out of view while open, and arrows bring one back
   expect(screen.getByRole("option", { selected: true })).toBeVisible();
   fireEvent.keyDown(field, { key: "Enter" });
   expect(run).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["after", false],
+  ["before", true],
+])(
+  "never opens a hidden row for an Enter that waits for the first row, pressed %s the highlight scrolls away",
+  (_, enterFirst) => {
+    const place = { top: 0, key: "" };
+    const { rerender } = render(choices(place, destinations, true));
+    const field = screen.getByRole("combobox");
+    const scroller = document.querySelector(".search-palette-scroll");
+    if (!scroller) throw new Error("No results scroller");
+    const scrollAway = () => {
+      fireEvent.wheel(scroller);
+      scrollTop = 400;
+      fireEvent.scroll(scroller);
+    };
+    if (enterFirst) fireEvent.keyDown(field, { key: "Enter" });
+    scrollAway();
+    if (!enterFirst) fireEvent.keyDown(field, { key: "Enter" });
+    expect(run).not.toHaveBeenCalled();
+    // The first row can no longer give way.
+    rerender(choices(place, destinations, false));
+    expect(run).not.toHaveBeenCalled();
+  },
+);
+
+it("opens the first row for a waiting Enter once it can no longer give way", () => {
+  const place = { top: 0, key: "" };
+  const { rerender } = render(choices(place, destinations, true));
+  fireEvent.keyDown(screen.getByRole("combobox"), { key: "Enter" });
+  expect(run).not.toHaveBeenCalled();
+  rerender(choices(place, destinations, false));
+  expect(run).toHaveBeenCalledWith(0);
 });
 
 it("keeps a highlight still in view at the kept place", () => {
@@ -971,4 +1051,43 @@ it("reports a move before choosing the highlighted row, so the order shown holds
   expect(onMove.mock.invocationCallOrder[0]).toBeLessThan(
     run.mock.invocationCallOrder.at(-1) ?? 0,
   );
+});
+
+it("holds a chosen plugin group by its title while its source answers again", () => {
+  const peekOf = (
+    query: string,
+    rows: number,
+    unsearched?: Record<string, string>,
+  ) => (
+    <SearchChoices
+      query={query}
+      onQueryChange={() => {}}
+      input={createRef<HTMLElement>()}
+      groups={[
+        { label: "Channels", destinations: destinations.slice(0, 2) },
+        ...(rows
+          ? [
+              {
+                label: "example.docs/search",
+                title: "Docs",
+                destinations: destinations.slice(2, 2 + rows),
+              },
+            ]
+          : []),
+      ]}
+      peek={{ ranked: true, unsearched, preview: () => null }}
+    />
+  );
+  const { rerender } = render(peekOf("design", 3));
+  const shown = () =>
+    screen.getByRole("button", { pressed: true }).textContent ?? "";
+  fireEvent.click(screen.getByRole("button", { name: /^Docs/ }));
+  // Edited: the host's groups settled, the plugin hasn't answered yet.
+  rerender(peekOf("design c", 0, { "example.docs/search": "Searching Docs…" }));
+  expect(shown()).toMatch(/^Docs/);
+  expect(screen.getByText("Searching Docs…")).toBeVisible();
+  expect(screen.queryByRole("option", { name: "channel-0" })).toBeNull();
+  rerender(peekOf("design c", 2));
+  expect(shown()).toMatch(/^Docs/);
+  expect(screen.getAllByRole("option")).toHaveLength(2);
 });

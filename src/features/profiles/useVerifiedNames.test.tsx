@@ -7,6 +7,9 @@ import { keypair, signed } from "../relay/testing";
 import type { VerifiedProfile } from "../relay/verified-profile";
 import { setNamePreference } from "./name-preference";
 import {
+  rememberVerified,
+  searchedNames,
+  useVerifiedLookup,
   useVerifiedNames,
   withVerifiedNames,
   type VerifiedNamesSession,
@@ -37,7 +40,11 @@ function fake(shared = new Map<string, { verified?: VerifiedProfile }>()) {
   let release = () => {};
   let hold = false;
   const verified = vi.fn(
-    async (subjects: readonly string[], signal: AbortSignal) => {
+    async (
+      subjects: readonly string[],
+      signal: AbortSignal,
+      _priority?: string,
+    ) => {
       reads.push({ subjects, signal });
       const asked = authority;
       if (hold) await new Promise<void>((resolve) => (release = resolve));
@@ -167,14 +174,14 @@ it("names people by shared, then searched, verified names and keeps what found t
       name: "fname",
       username: "fname",
       fullName: "Fake Name",
-      profileNames: ["Fake", "fak"],
+      profileNames: ["Fake", "fak", "fname"],
     },
     {
       pubkey: key(2),
       name: "bname",
       username: "bname",
       fullName: "Bea Name",
-      profileNames: ["Bea"],
+      profileNames: ["Bea", "bname"],
     },
     people[2],
   ]);
@@ -202,6 +209,50 @@ it("asks every page of a longer list, and asks again once a lookup is stale", as
     expect(later.result.current.size).toBe(45);
   } finally {
     vi.useRealTimers();
+  }
+});
+
+it("stops waiting when its read fails, and waits again for the next lookup of the same people", async () => {
+  const t = fake();
+  const people = [{ pubkey: key(1) }];
+  let shown: typeof people = people;
+  t.verified.mockRejectedValueOnce(new Error("offline"));
+  const hook = renderHook(() => useVerifiedLookup(t.session, shown));
+  expect(hook.result.current.pending).toBe(true);
+  await waitFor(() => expect(hook.result.current.pending).toBe(false));
+  expect(hook.result.current.names.size).toBe(0);
+  // The picker closes and reopens on the same page.
+  shown = [];
+  hook.rerender();
+  t.holdReads();
+  shown = people;
+  hook.rerender();
+  expect(hook.result.current.pending).toBe(true);
+  await act(async () => t.release());
+  expect(hook.result.current.pending).toBe(false);
+  expect(hook.result.current.names.get(key(1))?.displayName).toBe("v1");
+});
+
+it("keeps an expired name without waiting while it is read again", async () => {
+  const t = fake();
+  const people = [{ pubkey: key(1) }];
+  const options = { priority: "foreground" } as const;
+  const first = renderHook(() => useVerifiedLookup(t.session, people, options));
+  await waitFor(() => expect(first.result.current.pending).toBe(false));
+  first.unmount();
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+  try {
+    t.holdReads();
+    const later = renderHook(() =>
+      useVerifiedLookup(t.session, people, options),
+    );
+    expect(t.reads).toHaveLength(2);
+    expect(t.verified.mock.lastCall?.[2]).toBe("foreground");
+    expect(later.result.current.pending).toBe(false);
+    expect(later.result.current.names.get(key(1))?.displayName).toBe("v1");
+    await act(async () => t.release());
+  } finally {
+    now.mockRestore();
   }
 });
 
@@ -512,5 +563,135 @@ it("names verified people by full name on a device that prefers it, and refolds 
     setNamePreference("username");
     directory.dispose();
     vi.useRealTimers();
+  }
+});
+
+it("matches a search's verified names only while the authority that signed them stands and no newer shared head or lookup replaces them", () => {
+  const signer = { pubkey: key(99), multipleIssuers: false };
+  let authority: typeof signer | undefined = signer;
+  let accepted = 0;
+  const profiles = {
+    snapshot: () => new Map(),
+    verifiedAuthority: () => authority,
+    verifiedSince: (_pubkey: string, since: number) => accepted > since,
+    subscribe: () => () => {},
+  } as never;
+  const person = {
+    pubkey: key(1),
+    name: key(1).slice(0, 10),
+    searchedAs: {
+      authority: signer,
+      revision: 3,
+      at: 1,
+      names: ["rvale", "Rowan Vale"],
+    },
+  };
+  expect(searchedNames(profiles, person)).toEqual([
+    person.name,
+    "rvale",
+    "Rowan Vale",
+  ]);
+  // A later shared head renamed or deactivated them.
+  accepted = 4;
+  expect(searchedNames(profiles, person)).toEqual([person.name]);
+  accepted = 0;
+  // A later lookup found them renamed; one that began earlier cannot undo it.
+  rememberVerified(
+    profiles,
+    {
+      authority: signer,
+      profiles: new Map([[key(1), name("rsmith")]]),
+      at: new Map([[key(1), 3]]),
+    },
+    [key(1)],
+    3,
+  );
+  rememberVerified(
+    profiles,
+    {
+      authority: signer,
+      profiles: new Map([[key(1), name("rvale")]]),
+      at: new Map([[key(1), 2]]),
+    },
+    [key(1)],
+    3,
+  );
+  expect(searchedNames(profiles, person)).not.toContain("rvale");
+  expect(searchedNames(profiles, person)).toContain("rsmith");
+  // Each person's evidence keeps its own time within one batch.
+  const renamed = {
+    ...person,
+    pubkey: key(2),
+    searchedAs: { ...person.searchedAs, names: ["bea"] },
+  };
+  rememberVerified(
+    profiles,
+    { authority: signer, profiles: new Map() },
+    [key(2)],
+    3,
+  );
+  rememberVerified(
+    profiles,
+    {
+      authority: signer,
+      profiles: new Map([[key(2), name("bvale")]]),
+      at: new Map([
+        [key(1), 1],
+        [key(2), Date.now() + 1],
+      ]),
+    },
+    [key(1), key(2)],
+    3,
+  );
+  expect(searchedNames(profiles, renamed)).toContain("bvale");
+  // A search answer that arrives last but was signed before a lookup's head
+  // neither matches its old names nor replaces the newer head.
+  const late = {
+    ...person,
+    pubkey: key(3),
+    searchedAs: {
+      ...person.searchedAs,
+      at: Date.now() + 10,
+      signedAt: 10,
+      names: ["cvale"],
+    },
+  };
+  const signed = (displayName: string, signedAt: number, at: number) => ({
+    authority: signer,
+    profiles: new Map([[key(3), { ...name(displayName), signedAt }]]),
+    at: new Map([[key(3), at]]),
+  });
+  rememberVerified(profiles, signed("csmith", 20, 5), [key(3)], 3);
+  expect(searchedNames(profiles, late)).not.toContain("cvale");
+  rememberVerified(profiles, signed("cvale", 10, Date.now() + 10), [key(3)], 3);
+  expect(searchedNames(profiles, late)).toContain("csmith");
+  expect(searchedNames(profiles, late)).not.toContain("cvale");
+  // Signed in the same second, the lower id wins, as on the relay.
+  const tied = {
+    ...late,
+    pubkey: key(4),
+    searchedAs: {
+      ...late.searchedAs,
+      signedAt: 30,
+      headId: "b",
+      names: ["dvale"],
+    },
+  };
+  const tie = (displayName: string, headId: string, at: number) => ({
+    authority: signer,
+    profiles: new Map([
+      [key(4), { ...name(displayName), signedAt: 30, headId }],
+    ]),
+    at: new Map([[key(4), at]]),
+  });
+  rememberVerified(profiles, tie("dsmith", "a", 5), [key(4)], 3);
+  expect(searchedNames(profiles, tied)).not.toContain("dvale");
+  rememberVerified(profiles, tie("dvale", "b", Date.now() + 10), [key(4)], 3);
+  expect(searchedNames(profiles, tied)).toContain("dsmith");
+  expect(searchedNames(profiles, tied)).not.toContain("dvale");
+  expect(searchedNames(profiles, person)).toContain("rsmith");
+  for (const next of [undefined, { pubkey: key(98), multipleIssuers: false }]) {
+    authority = next;
+    expect(searchedNames(profiles, person)).toEqual([person.name]);
   }
 });

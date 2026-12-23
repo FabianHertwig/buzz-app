@@ -27,6 +27,7 @@ import {
   createWorkflowFixture,
   fixtureChannel,
   fixtureDefinition,
+  fixtureRun,
   fixtureViewer,
   fixtureYaml,
 } from "./fixtures";
@@ -415,29 +416,43 @@ it("delivers a late webhook secret on the landing page after confirmed navigatio
   );
 });
 
-it("labels landing controls as configuration and retains the runtime caveat in detail", async () => {
-  mount();
+it("labels the landing switch Enabled and shows the in-progress caveat in the detail only while a run is unfinished", async () => {
+  const caveat = "Disabling won’t cancel runs already in progress.";
+  const fixture = mount();
   expect(
     await screen.findByRole("switch", {
-      name: "Enabled in configuration: Message helper",
+      name: "Enabled: Message helper",
     }),
   ).not.toBeChecked();
   expect(screen.queryByText("Configuration: Off")).not.toBeInTheDocument();
-  expect(
-    screen.getByText(/Turning off does not confirm runs have stopped/),
-  ).toBeVisible();
   fireEvent.click(
     screen.getByRole("button", { name: /^Open Message helper:/ }),
   );
+  const paneToggle = detailPane().getByRole("switch", { name: "Enabled" });
+  // The detail's only run has completed.
+  await detailPane().findByText("completed");
+  expect(paneToggle).not.toHaveAccessibleDescription();
+  act(() =>
+    fixture.runViews.at(-1)?.update({
+      status: "ready",
+      data: { runs: [{ ...fixtureRun, status: "running" }], next: null },
+    }),
+  );
+  expect(paneToggle).toHaveAccessibleDescription(caveat);
+  expect(detailPane().getByText(caveat)).toBeVisible();
+  // The list rows carry no caveat: it sits beside the detail's switch.
+  expect(screen.getAllByText(/runs already in progress/)).toHaveLength(1);
   fireEvent.click(detailPane().getByRole("button", { name: "Edit workflow" }));
   expect(
     await screen.findByRole("region", { name: "Workflow editor" }),
   ).toBeVisible();
+  // The editor reads run history only in its Runs tab, which replaces the
+  // switch, so it has nothing to base the caveat on.
+  const dialog = within(screen.getByRole("dialog", { name: "Message helper" }));
   expect(
-    within(screen.getByRole("dialog", { name: "Message helper" })).getByText(
-      /Turning off does not confirm runs have stopped/,
-    ),
-  ).toBeVisible();
+    dialog.getByRole("switch", { name: "Enabled" }),
+  ).not.toHaveAccessibleDescription();
+  expect(dialog.queryByText(/runs already in progress/)).toBeNull();
 });
 
 it("explains another author's disabled controls from the landing through the read-only dialog", async () => {
@@ -448,7 +463,7 @@ it("explains another author's disabled controls from the landing through the rea
     screen.getByRole("radio", { name: "All channel workflows" }),
   );
   const toggle = await screen.findByRole("switch", {
-    name: "Enabled in configuration: Message helper",
+    name: "Enabled: Message helper",
   });
   expect(toggle).toHaveAttribute("aria-disabled", "true");
   expect(toggle).toHaveAccessibleDescription(
@@ -463,7 +478,7 @@ it("explains another author's disabled controls from the landing through the rea
   );
   const pane = detailPane();
   const paneToggle = pane.getByRole("switch", {
-    name: "Enabled in configuration",
+    name: "Enabled",
   });
   expect(paneToggle).toHaveAttribute("aria-disabled", "true");
   expect(paneToggle).toHaveAccessibleDescription(
@@ -476,7 +491,7 @@ it("explains another author's disabled controls from the landing through the rea
   const dialog = screen.getByRole("dialog", { name: "Message helper" });
   const controls = within(dialog);
   const enable = controls.getByRole("switch", {
-    name: "Enabled in configuration",
+    name: "Enabled",
   });
   expect(enable).toHaveAttribute("aria-disabled", "true");
   expect(enable).toHaveAccessibleDescription(
@@ -510,7 +525,7 @@ it("explains a pending toggle until exact readback and then shows the saved stat
   const user = userEvent.setup();
   const fixture = mount();
   const toggle = await screen.findByRole("switch", {
-    name: "Enabled in configuration: Message helper",
+    name: "Enabled: Message helper",
   });
   await user.click(toggle);
   await user.click(screen.getByRole("button", { name: "Turn on" }));
@@ -522,7 +537,7 @@ it("explains a pending toggle until exact readback and then shows the saved stat
   expect(toggle).not.toBeChecked();
   await act(async () => fixture.finish("succeeded"));
   const savedToggle = screen.getByRole("switch", {
-    name: "Enabled in configuration: Message helper",
+    name: "Enabled: Message helper",
   });
   expect(savedToggle).not.toHaveAttribute("aria-disabled", "true");
   expect(savedToggle).toBeChecked();
@@ -555,7 +570,7 @@ it("shows valid omitted-enabled configuration as on", async () => {
   mount(fixtureYaml.replace("enabled: false\n", ""));
   expect(
     await screen.findByRole("switch", {
-      name: "Enabled in configuration: Message helper",
+      name: "Enabled: Message helper",
     }),
   ).toBeChecked();
 });
@@ -587,6 +602,53 @@ it("keeps the editor mounted through exact readback beneath the one-time secret"
   expect(screen.getByRole("textbox", { name: "Workflow YAML" })).toHaveValue(
     fixtureYaml.replace("message_posted", "webhook"),
   );
+});
+
+it("shows the saved URL after Webhook ready closes, with the secret nowhere on the page", async () => {
+  const secret = "DISPOSABLE-ADDRESS-SECRET";
+  const hookUrl = `https://relay.example.test/hooks/${fixtureDefinition.id}`;
+  const fixture = mount();
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^Open Message helper:/ }),
+  );
+  fireEvent.click(detailPane().getByRole("button", { name: "Edit workflow" }));
+  fireEvent.click(screen.getByRole("tab", { name: "YAML" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Workflow YAML" }), {
+    target: { value: fixtureYaml.replace("message_posted", "webhook") },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+  await act(async () => {
+    fixture.finish("succeeded", true, secret);
+  });
+  const ready = screen.getByRole("dialog", { name: "Webhook ready" });
+  // The YAML tab beneath already shows the address under its own test id.
+  expect(screen.getAllByTestId("webhook-url")).toEqual([
+    within(ready).getByTestId("webhook-url"),
+  ]);
+  expect(screen.getByTestId("webhook-address-url")).toHaveTextContent(hookUrl);
+  fireEvent.click(
+    within(ready).getByRole("button", { name: "Reveal webhook secret" }),
+  );
+  expect(within(ready).getByTestId("webhook-secret")).toHaveTextContent(secret);
+  fireEvent.click(within(ready).getByRole("button", { name: "Continue" }));
+  expect(screen.queryByRole("dialog", { name: "Webhook ready" })).toBeNull();
+
+  fireEvent.click(screen.getByRole("tab", { name: "Form" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Edit trigger: Webhook" }),
+  );
+  const settings = screen.getByRole("complementary", {
+    name: "Trigger settings",
+  });
+  expect(within(settings).getByTestId("webhook-address-url")).toHaveTextContent(
+    hookUrl,
+  );
+  expect(
+    within(settings).getByRole("button", { name: "Copy URL" }),
+  ).toBeEnabled();
+  expect(document.body.textContent).not.toContain(secret);
+  expect(screen.queryByTestId("webhook-secret")).toBeNull();
+  expect(fixture.calls.take).toBe(1);
 });
 
 it.each(["discard", "remove"])(
@@ -990,7 +1052,7 @@ it("recovers on the grid when detail deletion is refused by an unresolved save",
   const user = userEvent.setup();
   await user.click(
     await screen.findByRole("switch", {
-      name: "Enabled in configuration: Message helper",
+      name: "Enabled: Message helper",
     }),
   );
   await user.click(screen.getByRole("button", { name: "Turn on" }));
@@ -1066,7 +1128,7 @@ it("returns to the grid before completion, then shows rejection and restores act
   ).toBeEnabled();
   expect(
     screen.getByRole("switch", {
-      name: "Enabled in configuration: Message helper",
+      name: "Enabled: Message helper",
     }),
   ).toBeEnabled();
   await confirmDeletion();
@@ -1117,6 +1179,8 @@ it.each(["unknown", "succeeded"] as const)(
     expect(
       screen.getByRole("button", { name: "Checking deletion…" }),
     ).toBeDisabled();
+    expect(screen.getByText("Checking saved workflow")).toBeVisible();
+    expect(screen.queryByText(/^Couldn't confirm deletion/)).toBeNull();
     act(() =>
       fixture.definitions.update({
         status: "ready",
@@ -1160,20 +1224,12 @@ it("purges deletion recovery on access loss", async () => {
   ).toBeNull();
 });
 
-it("resumes a paused read from the deletion toast and never republishes", async () => {
+it("rereads from the deletion toast and never republishes", async () => {
   const fixture = mount();
   await confirmDeletion();
   await act(async () => {
     fixture.finish("unknown");
   });
-  act(() =>
-    fixture.definitions.update({
-      status: "error",
-      error: "Read unavailable",
-      data: { items: [fixtureDefinition], partial: false },
-    }),
-  );
-  expect(screen.getByText(/Workflow discovery paused/)).toBeVisible();
   const original = fixture.capability.definitions;
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {

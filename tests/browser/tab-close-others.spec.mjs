@@ -9,10 +9,7 @@ test.use({
 });
 
 // Close other tabs keeps the right-clicked tab open, selected and focused.
-test("a tab's Close other tabs keeps only that tab", async ({
-  page,
-  app,
-}, testInfo) => {
+test("a tab's Close other tabs keeps only that tab", async ({ page, app }) => {
   await page.addInitScript(() =>
     localStorage.setItem("buzz-thread-placement.v1", "main"),
   );
@@ -46,6 +43,7 @@ test("a tab's Close other tabs keeps only that tab", async ({
   // The popup can paint before its animation-frame focus handoff completes.
   await expect(menu).toBeFocused();
   await expect(menu.getByRole("menuitem")).toHaveText([
+    "Move inline",
     "Rename tab",
     "Close other tabs",
     "Close all tabs",
@@ -54,7 +52,6 @@ test("a tab's Close other tabs keeps only that tab", async ({
   await page.waitForFunction(() =>
     document.getAnimations().every((motion) => motion.playState !== "running"),
   );
-  await page.screenshot({ path: testInfo.outputPath("close-others-menu.png") });
   await menu.getByRole("menuitem", { name: "Close other tabs" }).click();
   await expect(menu).toBeHidden();
   await expect(threadTabs).toHaveCount(1);

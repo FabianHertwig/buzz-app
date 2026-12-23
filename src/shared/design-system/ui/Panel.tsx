@@ -5,6 +5,12 @@ type PanelProps<T extends ElementType> = {
   children?: ReactNode;
   joined?: boolean;
   shape?: "panel" | "capsule" | "card";
+  /** No edge: the fill alone separates it from the window's tint. */
+  flat?: boolean;
+  /** Clips without becoming a scroll container, so a descendant's
+   * `scrollIntoView` scrolls only the descendant's own scroller. Use only
+   * where content scrolls inside its own region. */
+  clip?: boolean;
 } & Omit<ComponentProps<T>, "as" | "children" | "className">;
 
 /**
@@ -29,6 +35,8 @@ export function Panel<T extends ElementType = "section">({
   children,
   joined,
   shape = "panel",
+  flat,
+  clip,
   ...props
 }: PanelProps<T>) {
   const Component = as ?? "section";
@@ -38,6 +46,8 @@ export function Panel<T extends ElementType = "section">({
       data-buzz-surface=""
       data-joined={joined || undefined}
       data-shape={shape}
+      data-flat={flat || undefined}
+      data-clip={clip || undefined}
       className="panel"
     >
       {children}

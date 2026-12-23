@@ -6,6 +6,7 @@ import "@fontsource-variable/inter/wght-italic.css";
 import "@fontsource/jetbrains-mono/400.css";
 import { createRoot } from "react-dom/client";
 import { MessageMarkdown } from "../../src/features/messages/MessageMarkdown";
+import { PluginMessageBody } from "../../src/features/messages/PluginMessageBody";
 import { PluginReadme } from "../../src/app/PluginReadme";
 import { CanvasEditor } from "../../src/bundled/channels/CanvasEditor";
 import { CanvasMarkdown } from "../../src/bundled/channels/CanvasView";
@@ -46,6 +47,41 @@ const LONG_CODE = `\`\`\`\n${Array.from({ length: 60 }, (_, line) => `  ${line} 
 // Fits at a wide width, but wraps past the height cap in a narrow pane.
 const RESPONSIVE_CODE = `\`\`\`\n${`responsive_${"x".repeat(60)}\n`.repeat(12)}\`\`\``;
 const TOO_DEEP = `${">".repeat(120)} ${"deep ".repeat(200)}`;
+
+// Six lines of each block that line clamping skips, and three paragraphs, for
+// the clamped body.
+const TALL_BODIES = {
+  table: `| n |\n| - |\n${Array.from({ length: 6 }, (_, n) => `| ${n} |`).join("\n")}`,
+  code: `\`\`\`\n${Array.from({ length: 6 }, (_, n) => `line ${n}`).join("\n")}\n\`\`\``,
+  card: "card:six",
+  paragraphs: "First paragraph\n\nSecond paragraph\n\nThird paragraph",
+};
+// Readers return the same snapshot until it changes, as the host's do.
+const reader = <T,>(entries: readonly T[]) => ({
+  snapshot: () => entries,
+  subscribe: () => () => {},
+});
+const none = reader([]);
+const card = {
+  key: "fixture:card",
+  pluginId: "fixture",
+  revision: "1",
+  id: "card",
+  title: "Card",
+  matches: (message: { content: string }) => message.content === "card:six",
+  component: () => (
+    <div style={{ display: "grid", gap: 4 }}>
+      {["one", "two", "three", "four", "five", "six"].map((row) => (
+        <span key={row}>Row {row}</span>
+      ))}
+    </div>
+  ),
+};
+const bodyExtensions = {
+  tools: none,
+  inline: none,
+  messages: reader([card]),
+};
 
 /** A saved Canvas holding content, with no relay behind it. */
 function canvasOf(content: string) {
@@ -186,6 +222,33 @@ createRoot(root).render(
           media={() => undefined}
           onOpenLink={() => false}
         />
+      </section>
+      <section data-screen="message-body">
+        {[1, 2].flatMap((lines) =>
+          Object.entries(TALL_BODIES).map(([kind, content]) => (
+            <div key={`${kind}-${lines}`} data-body={kind} data-lines={lines}>
+              <PluginMessageBody
+                row={{
+                  id: `fixture-${kind}`,
+                  channelId: "fixture-channel",
+                  authorId: "fixture-author",
+                  content,
+                  createdAt: 1,
+                  mentions: [],
+                  participants: [],
+                  attachments: [],
+                  reactions: [],
+                  replyCount: 0,
+                  emoji: [],
+                }}
+                media={() => undefined}
+                onOpenLink={() => false}
+                lines={lines}
+                extensions={bodyExtensions}
+              />
+            </div>
+          )),
+        )}
       </section>
       {/* The real Canvas editor, reading a local Canvas. */}
       <section data-screen="canvas">

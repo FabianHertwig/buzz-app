@@ -1,4 +1,9 @@
 import {
+  inlineMarketplaceSlug,
+  legacyPublisherMarketplaceTarget,
+  marketplaceRoute,
+} from "../features/marketplace/publisher-catalog";
+import {
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -26,11 +31,55 @@ import type {
 } from "../features/navigation/controller";
 import { isBuiltInSettingsSection } from "./settings-sections";
 import { linkedPage, linkedPageTarget } from "../features/pages/plugin-link";
-import { offerMessageLink } from "../features/pages/message-link";
+import {
+  claimsMessageLinks,
+  claimsThreadOpens,
+  offerMessageLink,
+} from "../features/pages/message-link";
 
 const channelsKey = "buzz.channels/channels";
+
+export type PluginPageTab = "all" | "installed" | "core" | "marketplace";
+
+export function pluginPageTab(target: OpenTarget): PluginPageTab {
+  if (target.kind !== "settings" || target.section !== "plugins") return "all";
+  const params = target.route?.params;
+  if (params && typeof params === "object" && "pluginTab" in params) {
+    if (
+      params.pluginTab === "installed" ||
+      params.pluginTab === "core" ||
+      params.pluginTab === "marketplace"
+    )
+      return params.pluginTab;
+  }
+  return "all";
+}
+
+export function pluginPageRoute(tab: PluginPageTab) {
+  if (tab === "all") return undefined;
+  if (tab !== "marketplace")
+    return { version: 1, params: { pluginTab: tab } } as const;
+  return marketplaceTabRoute(marketplaceRoute(null), tab);
+}
+
+export function marketplaceTabRoute<
+  Route extends ReturnType<typeof marketplaceRoute>,
+>(route: Route, tab: PluginPageTab) {
+  return tab === "marketplace"
+    ? { ...route, params: { ...route.params, pluginTab: tab } }
+    : route;
+}
+
+export function linkedPluginOverview(target: OpenTarget) {
+  if (target.kind !== "settings" || target.section !== "plugins") return;
+  const slug = inlineMarketplaceSlug(target);
+  if (slug) return { slug };
+  const source = target.route ? undefined : target.pluginImport;
+  return source && "url" in source ? { source } : undefined;
+}
+
 const isMessageLink = (target: OpenTarget) =>
-  target.kind === "conversation" && target.messageLink === true;
+  target.kind === "conversation" && !!target.messageLink;
 /** Presentation-only lease for an already-confirmed Settings departure. */
 export type PendingSettingsDeparture = {
   attempt: OpenAttempt;
@@ -121,25 +170,59 @@ export function useAppNavigation(
         ? services.settingsCards.visibility(target.section)
         : true,
   );
+  // Plugin cards are addressed by contribution key, prefixed by their plugin.
+  const cardOwner =
+    settings && target.section && !isBuiltInSettingsSection(target.section)
+      ? target.section.split("/")[0]
+      : undefined;
   // Demand belongs to the route, including pending/error presentation and retry.
+  // Built-in sections do not need the retained-attempt render marker, so skip
+  // setRetainedAttempt for them while still keeping retention keyed to each attempt.
   const [retainedAttempt, setRetainedAttempt] =
     useState<typeof state.attempt>();
   useLayoutEffect(() => {
     if (!settings) return;
     const release = services.settingsCards.retainVisibility();
-    setRetainedAttempt(state.attempt);
+    if (cardOwner !== undefined) setRetainedAttempt(state.attempt);
     return release;
-  }, [services, settings, state.attempt]);
+  }, [services, settings, cardOwner, state.attempt]);
   const lastNonSettings = useRef<
     { target: OpenTarget; entryId: string } | undefined
   >(undefined);
-  if (target.kind !== "settings")
+  const publisherLink = useMemo(
+    () => legacyPublisherMarketplaceTarget(target),
+    [target],
+  );
+  const visited = publisherLink ?? target;
+  if (visited.kind !== "settings")
     lastNonSettings.current = {
       target: state.attempt.address
         ? withoutJoin(state.attempt.address)
         : target,
       entryId: state.entry.id,
     };
+  // A modal opened from Plugins returns to that page. Back into an older
+  // Settings visit keeps its original workspace instead of treating Plugins
+  // as the opener merely because it was visible immediately before traversal.
+  const settingsOpeners = useRef(new Map<string, OpenTarget>());
+  const lastVisit = useRef({ id: state.entry.id, target });
+  if (lastVisit.current.id !== state.entry.id) {
+    const previous = lastVisit.current;
+    if (
+      visited.kind === "settings" &&
+      (visited.section !== "plugins" || linkedPluginOverview(visited)) &&
+      !state.attempt.traversal
+    ) {
+      const opener =
+        previous.target.kind === "settings" &&
+        previous.target.section === "plugins" &&
+        !linkedPluginOverview(previous.target)
+          ? previous.target
+          : settingsOpeners.current.get(previous.id);
+      if (opener) settingsOpeners.current.set(state.entry.id, opener);
+    }
+    lastVisit.current = { id: state.entry.id, target: visited };
+  }
   const scope = "scope" in target ? target.scope : undefined;
   const pageKey =
     target.kind === "page"
@@ -167,7 +250,10 @@ export function useAppNavigation(
     (client.selected === null || client.selected === departure.communityId);
   let failure: OpenFailure | undefined;
   const legacyHome = target.kind === "home";
-  const legacyPage = useMemo(() => legacyPageTarget(target), [target]);
+  const legacyPage = useMemo(
+    () => publisherLink ?? legacyPageTarget(target),
+    [publisherLink, target],
+  );
   const legacyMessagesSettings =
     settings && target.section === "buzz.channels/messages";
   let waiting =
@@ -212,11 +298,6 @@ export function useAppNavigation(
     )
       failure = "unavailable";
   }
-  // Plugin cards are addressed by contribution key, prefixed by their plugin.
-  const cardOwner =
-    settings && target.section && !isBuiltInSettingsSection(target.section)
-      ? target.section.split("/")[0]
-      : undefined;
   if (cardOwner !== undefined && !failure && !waiting && visibility !== true) {
     if (
       retainedAttempt !== state.attempt ||
@@ -297,8 +378,14 @@ export function useAppNavigation(
     failure,
   ]);
   const owner = useMemo(
-    () => ({ attempt: state.attempt, page, waiting, failure }),
-    [state.attempt, page, waiting, failure],
+    () => ({
+      attempt: state.attempt,
+      page,
+      community: client.selected,
+      waiting,
+      failure,
+    }),
+    [state.attempt, page, client.selected, waiting, failure],
   );
   // The page's request reaches only its subscribers, not the whole shell.
   const [presented] = useState(() => {
@@ -491,9 +578,9 @@ export function useAppNavigation(
       settings || !!owner.page,
       link && {
         available: () =>
-          services.pages
-            .snapshot()
-            .some((page) => page.route?.resolveMessageLink),
+          link.messageLink === "thread"
+            ? claimsThreadOpens(services.pages)
+            : claimsMessageLinks(services.pages),
         // Leave time for the ordinary reader to commit its reveal.
         remaining,
         projectInline: (target) =>
@@ -593,14 +680,35 @@ export function useAppNavigation(
     retained && !retained.presentation.request.signal.aborted
       ? retained.presentation.request
       : undefined;
-  const requestFor = (presentation: ReturnType<typeof presented.get>) =>
+  // A new visit to the page on screen leaves the page its last request, already
+  // withdrawn, until the layout effect above presents the next one in the same
+  // commit: the page renders once for the visit, not first without a request.
+  const handingOver = (
+    presentation: NonNullable<ReturnType<typeof presented.get>>,
+  ) =>
+    !settings &&
+    !waiting &&
+    !failure &&
+    !!page &&
+    presentation.owner.page === page &&
+    presentation.owner.community === client.selected &&
+    !projection &&
+    !retained?.projection &&
+    !parkedWorkspace &&
+    !restoringWorkspace;
+  const requestFor = (
+    presentation: ReturnType<typeof presented.get>,
+    sameInstance = false,
+  ) =>
     presentation?.owner === owner
       ? presentation.request
       : join && settings && !waiting && !failure
         ? settingsBeneath(settingsView.current, state.attempt)
         : !settings && sameWorkspaceVisit
           ? retainedRequest
-          : undefined;
+          : sameInstance && presentation && handingOver(presentation)
+            ? presentation.request
+            : undefined;
   const workspacePage = covered
     ? retainedRequest && retained?.owner.page
     : page;
@@ -612,7 +720,8 @@ export function useAppNavigation(
     covered && retainedRequest ? retained?.projection : projection;
   const workspaceRequestFor = (
     presentation: ReturnType<typeof presented.get>,
-  ) => (covered ? retainedRequest : requestFor(presentation));
+    sameInstance = false,
+  ) => (covered ? retainedRequest : requestFor(presentation, sameInstance));
   useEffect(() => {
     if (state.attempt.signal.aborted) return;
     if (failure) {
@@ -726,6 +835,7 @@ export function useAppNavigation(
     pages,
     page,
     presented,
+    pluginsOpener: settingsOpeners.current.get(state.entry.id),
     requestFor,
     workspaceRequestFor,
     select,
@@ -755,7 +865,6 @@ export function useAppNavigation(
       },
       target: workspaceTarget,
       key: workspaceProjection?.key ?? workspacePage?.key,
-      projected: !!workspaceProjection,
       /** The retained page's request under Settings; a page's own request
        * reaches only subscribers of `presented`, through `workspaceRequestFor`. */
       request: settings ? retainedRequest : undefined,
@@ -789,6 +898,23 @@ export function useAppNavigation(
       const { pluginImport: _pluginImport, ...settings } = current;
       navigation.dismiss([request.entryId], settings);
     },
+    dismissMarketplaceProduct(request: PageNavigation | undefined) {
+      const current = request?.target;
+      if (
+        !request ||
+        current?.kind !== "settings" ||
+        current.section !== "plugins"
+      )
+        return;
+      const { pluginImport: _pluginImport, ...settings } = current;
+      navigation.dismiss([request.entryId], {
+        ...settings,
+        route: marketplaceTabRoute(
+          marketplaceRoute(null),
+          pluginPageTab(current),
+        ),
+      });
+    },
     dismissPluginDetails(request: PageNavigation | undefined) {
       const current = request?.target;
       if (!request || current?.kind !== "settings" || !current.pluginId) return;
@@ -804,6 +930,7 @@ export function useAppNavigation(
     leaveSettings() {
       const current = navigation.snapshot().entry.target;
       if (current.kind !== "settings") return;
+      const closingOverview = linkedPluginOverview(current);
       const selectedClient = services.communities.snapshot();
       const here =
         selectedClient.viewer && selectedClient.selected
@@ -818,12 +945,17 @@ export function useAppNavigation(
         navigation.dismiss(
           (target) =>
             target.kind === "settings" &&
-            settingsDialogKey(target, here) === dialogKey,
+            (closingOverview
+              ? !!linkedPluginOverview(target)
+              : target.section !== "plugins" &&
+                settingsDialogKey(target, here) === dialogKey),
           fallback,
         );
-      const previous = lastNonSettings.current;
-      if (previous) {
-        dismiss(previous.target);
+      const opener =
+        settingsOpeners.current.get(navigation.snapshot().entry.id) ??
+        lastNonSettings.current?.target;
+      if (opener) {
+        dismiss(opener);
         return;
       }
       if (!selectedClient.viewer) return;

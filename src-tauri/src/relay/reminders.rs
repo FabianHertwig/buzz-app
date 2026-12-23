@@ -26,15 +26,26 @@ fn text(value: &Value, max: usize) -> bool {
         .is_some_and(|s| s.encode_utf16().count() <= max)
 }
 
+/// A saved item's label: a stable id such as `reply` or a UUID, never its display name.
+fn label(value: &Value) -> bool {
+    value.as_str().is_some_and(|id| {
+        (1..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
 /// The Buzz target dialect shared with beta desktop and mobile: `{eventId, channelId, preview, authorPubkey}`.
 fn validate_content(content: &Value, status: &str) -> Result<()> {
     let invalid = || "Invalid reminder".to_owned();
     let data = content.as_object().ok_or_else(invalid)?;
     if data
         .keys()
-        .any(|key| !["target", "note", "status"].contains(&key.as_str()))
+        .any(|key| !["target", "note", "status", "label"].contains(&key.as_str()))
         || data.get("status").and_then(Value::as_str) != Some(status)
         || data.get("note").is_some_and(|note| !text(note, 4096))
+        || data.get("label").is_some_and(|value| !label(value))
     {
         return Err(invalid());
     }
@@ -66,6 +77,7 @@ fn validate_content(content: &Value, status: &str) -> Result<()> {
 /// Exactly the tags `relay_sign_reminder` writes; the tag selects the status it may carry.
 fn tag_status(tags: &[Vec<String>]) -> Option<&'static str> {
     match tags {
+        [d] if d.len() == 2 && d[0] == "d" && hex(&d[1], 32) => Some("pending"),
         [d, schedule] if d.len() == 2 && d[0] == "d" && hex(&d[1], 32) && schedule.len() == 2 => {
             let digits = !schedule[1].is_empty()
                 && schedule[1].bytes().all(|b| b.is_ascii_digit())
@@ -173,13 +185,13 @@ fn now() -> Result<u64> {
 
 async fn sign_reminder(host: &IdentityHost, intent: ReminderIntent, now: u64) -> Result<Value> {
     let invalid = || "Invalid reminder".to_owned();
-    let schedule = match (intent.not_before, intent.expiration) {
-        (Some(at), None) if at < (1 << 53) => ("not_before", at, "pending"),
+    let (schedule, status) = match (intent.not_before, intent.expiration) {
+        (None, None) => (None, "pending"),
+        (Some(at), None) if at < (1 << 53) => (Some(("not_before", at)), "pending"),
         (None, Some(at)) if (now + 29 * DAY..=now + 91 * DAY).contains(&at) => {
             let status = intent.content.get("status").and_then(Value::as_str);
             (
-                "expiration",
-                at,
+                Some(("expiration", at)),
                 if status == Some("done") {
                     "done"
                 } else {
@@ -193,7 +205,7 @@ async fn sign_reminder(host: &IdentityHost, intent: ReminderIntent, now: u64) ->
     if !hex(&intent.d, 32) || intent.created_at + 60 < now || intent.created_at > now + 3600 {
         return Err(invalid());
     }
-    validate_content(&intent.content, schedule.2)?;
+    validate_content(&intent.content, status)?;
     let plaintext = serde_json::to_string(&intent.content).map_err(|_| invalid())?;
     if plaintext.len() > MAX_PLAINTEXT {
         return Err(invalid());
@@ -206,13 +218,55 @@ async fn sign_reminder(host: &IdentityHost, intent: ReminderIntent, now: u64) ->
                 .map_err(|_| "Could not encrypt reminder".into())
         })
         .await?;
+    let mut tags = vec![vec!["d".into(), intent.d]];
+    if let Some((name, at)) = schedule {
+        tags.push(vec![name.into(), at.to_string()]);
+    }
     host.sign(EventTemplate {
         kind: KIND,
         created_at: intent.created_at,
         content,
+        tags,
+    })
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct ReminderDeletionIntent {
+    d: String,
+    created_at: u64,
+}
+
+/// Sign NIP-ER's hard delete of one of the viewer's own reminders: a NIP-09
+/// kind 5 naming `30300:<viewer>:<d>`, with the `k` tag the relay requires for
+/// author-only kinds. It names no other coordinate, author or kind.
+#[tauri::command]
+pub(crate) async fn relay_sign_reminder_deletion(
+    host: tauri::State<'_, IdentityHost>,
+    intent: ReminderDeletionIntent,
+) -> Result<Value> {
+    sign_reminder_deletion(host.inner(), intent, now()?).await
+}
+
+async fn sign_reminder_deletion(
+    host: &IdentityHost,
+    intent: ReminderDeletionIntent,
+    now: u64,
+) -> Result<Value> {
+    // A deletion removes only versions dated at or before it, so it may lead a
+    // future-dated head the way a reminder write may.
+    if !hex(&intent.d, 32) || intent.created_at + 60 < now || intent.created_at > now + 3600 {
+        return Err("Invalid reminder deletion".into());
+    }
+    let viewer = host.viewer().await?;
+    host.sign(EventTemplate {
+        kind: 5,
+        created_at: intent.created_at,
+        content: String::new(),
         tags: vec![
-            vec!["d".into(), intent.d],
-            vec![schedule.0.into(), schedule.1.to_string()],
+            vec!["a".into(), format!("{KIND}:{viewer}:{}", intent.d)],
+            vec!["k".into(), KIND.to_string()],
         ],
     })
     .await
@@ -263,6 +317,32 @@ mod tests {
             validate_content(&json!({"target": target(), "status": "pending"}), "pending").is_ok()
         );
         assert!(validate_content(&json!({"note": "call", "status": "done"}), "done").is_ok());
+        // Saved items carry a label id of 1-64 `a-z0-9-`; older clients must still read them.
+        let labeled =
+            |label: Value| json!({"target": target(), "status": "pending", "label": label});
+        for good in [
+            json!("0b8e2a3c-1d4f-4a5b-8c6d-7e8f9a0b1c2d"),
+            json!("a".repeat(64)),
+        ] {
+            assert!(
+                validate_content(&labeled(good.clone()), "pending").is_ok(),
+                "{good}"
+            );
+        }
+        for bad in [
+            json!(""),
+            json!("a".repeat(65)),
+            json!("Reply"),
+            json!("0B8E2A3C-1D4F-4A5B-8C6D-7E8F9A0B1C2D"),
+            json!("ré"),
+            json!(1),
+            Value::Null,
+        ] {
+            assert!(
+                validate_content(&labeled(bad.clone()), "pending").is_err(),
+                "{bad}"
+            );
+        }
         // NIP-ER spec shape, unknown keys, status mismatch and empty records stay rejected.
         for bad in [
             json!({"target": {"id": "x", "a": "y", "relays": [], "preview": "p"}, "status": "pending"}),
@@ -307,9 +387,25 @@ mod tests {
     async fn signs_decodes_and_admits_only_own_reminders() {
         let host = IdentityHost::fixture();
         let now = 1_000_000;
-        let pending = sign_reminder(&host, intent(Some(now + 60), None, "pending"), now)
+        let undated = sign_reminder(&host, intent(None, None, "pending"), now)
             .await
             .unwrap();
+        assert_eq!(
+            undated["tags"],
+            json!([["d", "0123456789abcdef0123456789abcdef"]])
+        );
+        admit_reminder(&host, &undated).await.unwrap();
+        let decoded_undated = host
+            .with_key(move |secret, viewer| Ok(decrypt(secret, viewer, &undated)))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decoded_undated["content"]["status"], "pending");
+        let labeled = ReminderIntent {
+            content: json!({"target": target(), "status": "pending", "label": "reply"}),
+            ..intent(Some(now + 60), None, "pending")
+        };
+        let pending = sign_reminder(&host, labeled, now).await.unwrap();
         assert_eq!(pending["kind"], 30300);
         assert_eq!(pending["tags"][1], json!(["not_before", "1000060"]));
         admit_reminder(&host, &pending).await.unwrap();
@@ -323,6 +419,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(decoded["content"]["target"], target());
+        assert_eq!(decoded["content"]["label"], json!("reply"));
         assert_eq!(pending["pubkey"], viewer);
 
         let done = sign_reminder(&host, intent(None, Some(now + 40 * DAY), "done"), now)
@@ -333,6 +430,8 @@ mod tests {
 
         // Wrong schedule/status pairing, out-of-window expiration, stale clocks and bad d tags.
         for bad in [
+            intent(None, None, "done"),
+            intent(None, None, "cancelled"),
             intent(Some(now), None, "done"),
             intent(None, Some(now + DAY), "done"),
             intent(Some(now), Some(now + 40 * DAY), "pending"),
@@ -359,8 +458,66 @@ mod tests {
         assert!(skipped.is_none());
     }
 
+    #[tokio::test]
+    async fn deletes_only_the_viewers_own_reminder_coordinate() {
+        let host = IdentityHost::fixture();
+        let now = 1_000_000;
+        let viewer = host.viewer().await.unwrap();
+        let d = "0123456789abcdef0123456789abcdef";
+        let deletion = |created_at| ReminderDeletionIntent {
+            d: d.into(),
+            created_at,
+        };
+        let signed = sign_reminder_deletion(&host, deletion(now + 5), now)
+            .await
+            .unwrap();
+        assert_eq!(signed["kind"], 5);
+        assert_eq!(signed["pubkey"], viewer);
+        assert_eq!(signed["content"], "");
+        assert_eq!(signed["created_at"], now + 5);
+        assert_eq!(
+            signed["tags"],
+            json!([["a", format!("30300:{viewer}:{d}")], ["k", "30300"]])
+        );
+        let event: Event = serde_json::from_value(signed).unwrap();
+        assert!(event.verify().is_ok());
+
+        // Stale or far-future clocks and coordinates that aren't a reminder id.
+        for bad in [
+            deletion(now - 61),
+            deletion(now + 3601),
+            ReminderDeletionIntent {
+                d: "not-hex".into(),
+                created_at: now,
+            },
+            ReminderDeletionIntent {
+                d: d.to_uppercase(),
+                created_at: now,
+            },
+            ReminderDeletionIntent {
+                d: format!("{d}00"),
+                created_at: now,
+            },
+        ] {
+            assert!(sign_reminder_deletion(&host, bad, now).await.is_err());
+        }
+        // Callers pass intent only: no other author, kind or tag can ride along.
+        for extra in [
+            json!({"d": d, "createdAt": now, "pubkey": "b".repeat(64)}),
+            json!({"d": d, "createdAt": now, "kind": 30300}),
+            json!({"d": d, "createdAt": now, "tags": []}),
+        ] {
+            assert!(serde_json::from_value::<ReminderDeletionIntent>(extra).is_err());
+        }
+    }
+
     /// Encrypt and sign arbitrary content, as beta or mobile may have written it.
     async fn seal(host: &IdentityHost, content: Value) -> Value {
+        seal_tagged(host, content, vec!["not_before".into(), "1000060".into()]).await
+    }
+
+    /// `seal` with any schedule tag; an empty one leaves only the `d` tag, an undated saved item.
+    async fn seal_tagged(host: &IdentityHost, content: Value, schedule: Vec<String>) -> Value {
         let plaintext = content.to_string();
         let sealed = host
             .with_key(move |secret, _| {
@@ -374,10 +531,13 @@ mod tests {
             kind: KIND,
             created_at: 1_000_000,
             content: sealed,
-            tags: vec![
+            tags: [
                 vec!["d".into(), "0123456789abcdef0123456789abcdef".into()],
-                vec!["not_before".into(), "1000060".into()],
-            ],
+                schedule,
+            ]
+            .into_iter()
+            .filter(|tag| !tag.is_empty())
+            .collect(),
         })
         .await
         .unwrap()
@@ -390,6 +550,22 @@ mod tests {
             |event: Value| host.with_key(move |secret, viewer| Ok(decrypt(secret, viewer, &event)));
         let normal = seal(&host, json!({"target": target(), "status": "pending"})).await;
         assert!(decode(normal).await.unwrap().is_some());
+        let labeled = seal(
+            &host,
+            json!({"target": target(), "status": "pending", "label": "bookmark"}),
+        )
+        .await;
+        let decoded = decode(labeled).await.unwrap().unwrap();
+        assert_eq!(decoded["content"]["label"], json!("bookmark"));
+        // A newer client's undated saved item has only a `d` tag.
+        let undated = seal_tagged(
+            &host,
+            json!({"target": target(), "status": "pending", "label": "a".repeat(64)}),
+            vec![],
+        )
+        .await;
+        let decoded = decode(undated).await.unwrap().unwrap();
+        assert_eq!(decoded["content"]["label"], json!("a".repeat(64)));
         let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}".repeat(100);
         let mut emoji = target();
         emoji["preview"] = json!(family);
@@ -412,6 +588,10 @@ mod tests {
             (
                 "17,000-char note",
                 json!({"note": "n".repeat(17_000), "status": "pending"}),
+            ),
+            (
+                "uppercase label",
+                json!({"target": target(), "status": "pending", "label": "Reply"}),
             ),
         ] {
             let event = seal(&host, content).await;

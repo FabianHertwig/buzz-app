@@ -220,7 +220,8 @@ export async function saveFeature(
  * memory section of an earlier version is replaced where it is by the
  * current one, whose chat turns keep no prose in mem/memory for the nightly
  * review to rebuild. A failure there leaves the section to be tried again.
- * With `timerOnly`, the instructions, which each of the agent's communities
+ * With no old check-in, only the memory section is upgraded. With
+ * `timerOnly`, the instructions, which each of the agent's communities
  * shares, are left as they are. */
 export async function replaceCheckIn(
   agents: FeatureAgents,
@@ -228,7 +229,6 @@ export async function replaceCheckIn(
   options: { timerOnly?: boolean; signal?: AbortSignal } = {},
 ) {
   const old = LEGACY.filter((feature) => featurePresent(agent, feature));
-  if (!old.length) return;
   const [channel] = old.flatMap(({ timer }) => {
     const wake = timer && agent.attention[watchSlug(timer.id)]?.value;
     return wake?.type === "timer" && wake.channel ? [wake.channel] : [];

@@ -12,9 +12,13 @@ import {
   type ReactNode,
   type RefObject,
 } from "react";
-import { CONVERSATION_LIST_LABEL, UNREAD_MARKERS } from "./conversation-rows";
+import { CONVERSATION_LIST_LABEL, NEEDS_YOU } from "./conversation-rows";
 import { sidebarScrollAnchor } from "./sidebar-scroll-anchor";
+import { SidebarSubnavHost } from "./SidebarSectionSubnav";
 import styles from "./Channels.module.css";
+import { dmIdentity } from "../../features/identity-names/participant-order";
+import { avatarMedia } from "../../shared/avatar-source";
+import type { ChannelSummary, Profile } from "../../features/relay/contracts";
 
 export type UnreadDmPreview = {
   name: string;
@@ -22,45 +26,123 @@ export type UnreadDmPreview = {
   isAgent?: boolean | undefined;
 };
 
+type PreviewProfile = Pick<Profile, "name" | "picture" | "isAgent">;
+
+/** The face unread cues show for each DM its row shows a face for, matching
+ * the row you're looking for. Other conversations still count, without one. */
+export function unreadPreviews(
+  channels: readonly ChannelSummary[],
+  dmProfiles: ReadonlyMap<string, PreviewProfile>,
+  media: Parameters<typeof avatarMedia>[1],
+) {
+  const previews = new Map<string, UnreadDmPreview>();
+  for (const channel of channels) {
+    const identity =
+      channel.channelType === "dm" && dmIdentity(channel.participants ?? []);
+    if (!identity || !("face" in identity)) continue;
+    const profile = dmProfiles.get(identity.face);
+    previews.set(channel.id, {
+      name: channel.name,
+      src: avatarMedia(profile?.picture, media),
+      isAgent: profile?.isAgent,
+    });
+  }
+  return previews;
+}
+
 type EdgeTarget = {
+  /** The row to reveal, or the card's unread row when the row is past its edge. */
   row: HTMLButtonElement;
   channelId: string;
-  attention: boolean;
 };
 type Edges = { above: EdgeTarget[]; below: EdgeTarget[] };
+/** An unread destination and the element whose box places it. */
+type Destination = EdgeTarget & {
+  anchor: Element;
+  cardBody?: HTMLElement | undefined;
+};
+type Box = Pick<DOMRectReadOnly, "top" | "bottom" | "width" | "height">;
 
-/** Geometry over rendered unread destinations, not another unread store. */
-function unreadEdges(list: HTMLElement): Edges {
-  const edges: Edges = { above: [], below: [] };
-  const visible = new Set<string>();
-  const viewport = list.getBoundingClientRect();
-  if (!list.clientHeight || !viewport.width) return edges;
+function unreadScrollport(list: HTMLElement) {
+  return list.querySelector<HTMLElement>("[data-sidebar-page-rows]") ?? list;
+}
+
+/** A scrollable contribution card body that clips rows independently of the outer sidebar list. */
+function cardScrollContainer(
+  anchor: Element,
+  list: HTMLElement,
+): HTMLElement | null {
+  const body = anchor.closest<HTMLElement>("[data-contribution-body]");
+  return body && body !== list && list.contains(body) ? body : null;
+}
+
+/** Rendered unread destinations in roster order, not another unread store. */
+function unreadDestinations(list: HTMLElement): Destination[] {
+  const destinations: Destination[] = [];
+  const isCardPage = list.hasAttribute("data-sidebar-page-rows");
   const rows = new Set<HTMLButtonElement>();
-  for (const marker of list.querySelectorAll(UNREAD_MARKERS)) {
-    // Muting keeps unread evidence but excludes it from scroll notifications.
-    if (marker.hasAttribute("data-channel-muted")) continue;
+  // Only conversations that need you earn a cue; ordinary backlog stays bold.
+  for (const marker of list.querySelectorAll(NEEDS_YOU)) {
     const row = marker.closest("button");
-    if (row) rows.add(row);
+    if (row && !row.closest("[data-card-leaving]")) rows.add(row);
   }
   for (const row of rows) {
-    const channelId = row.getAttribute("data-channel-id");
+    const channelId =
+      row.dataset.channelId ??
+      row.dataset.sidebarChannelId ??
+      row.dataset.sidebarRowId ??
+      (isCardPage ? row.dataset.soloChannelId : undefined);
     if (!channelId) continue;
     // A collapsed section represents its hidden rows at the summary.
     const closed = row
       .closest("[data-sidebar-section]")
       ?.querySelector("details:not([open])");
-    const anchor = closed?.querySelector("summary") ?? row;
-    const rect = anchor.getBoundingClientRect();
-    if (!rect.height || !rect.width) continue;
-    const attention =
-      row.getAttribute("data-channel-type") === "dm" ||
-      row.querySelector('[data-priority="true"]') !== null ||
-      row.querySelector("[data-channel-activity]") !== null;
-    const target = { row, channelId, attention };
-    if (rect.bottom <= viewport.top) edges.above.push(target);
-    else if (rect.top >= viewport.top + list.clientHeight)
+    // A row past a resized card's edge can't be scrolled to; the card's unread row
+    // stands in for it, so the cue leads there.
+    const clipped = !closed && row.closest("[data-card-clipped]") !== null;
+    const unreadRow = clipped
+      ? row
+          .closest("[data-card-body]")
+          ?.querySelector<HTMLButtonElement>("button[data-card-waiting]")
+      : undefined;
+    if (clipped && !unreadRow) continue;
+    const anchor = closed?.querySelector("summary") ?? unreadRow ?? row;
+    const cardBody = closed
+      ? undefined
+      : (cardScrollContainer(anchor, list) ?? undefined);
+    destinations.push({ anchor, cardBody, row: unreadRow ?? row, channelId });
+  }
+  return destinations;
+}
+
+/** Sorts destinations to the cue above or below the list's view. */
+function edgesOf(
+  destinations: readonly Destination[],
+  boxOf: (anchor: Element) => Box | undefined,
+  view: Box,
+): Edges {
+  const edges: Edges = { above: [], below: [] };
+  if (!view.height || !view.width) return edges;
+  const visible = new Set<string>();
+  for (const { anchor, cardBody, row, channelId } of destinations) {
+    const rect = boxOf(anchor);
+    if (!rect?.height || !rect.width) continue;
+    const bodyRect = cardBody ? boxOf(cardBody) : undefined;
+    if (cardBody && (!bodyRect?.height || !bodyRect.width)) continue;
+    const target = { row, channelId };
+    if (bodyRect && bodyRect.bottom <= view.top) {
+      edges.above.push(target);
+    } else if (bodyRect && bodyRect.top >= view.bottom) {
       edges.below.push(target);
-    else visible.add(channelId);
+    } else {
+      const clipTop = bodyRect ? Math.max(view.top, bodyRect.top) : view.top;
+      const clipBottom = bodyRect
+        ? Math.min(view.bottom, bodyRect.bottom)
+        : view.bottom;
+      if (rect.bottom <= clipTop) edges.above.push(target);
+      else if (rect.top >= clipBottom) edges.below.push(target);
+      else visible.add(channelId);
+    }
   }
   // Count destinations, not repeated rows. Any visible copy wins; otherwise
   // keep the nearest copy for reveal and for the avatar ordering.
@@ -75,6 +157,110 @@ function unreadEdges(list: HTMLElement): Edges {
     if (edge === "above") edges[edge].reverse();
   }
   return edges;
+}
+
+/** The edges now, from layout this reads. */
+function unreadEdges(list: HTMLElement): Edges {
+  const { top, width } = list.getBoundingClientRect();
+  const height = list.clientHeight;
+  return edgesOf(
+    unreadDestinations(list),
+    (anchor) => anchor.getBoundingClientRect(),
+    { top, bottom: top + height, width, height },
+  );
+}
+
+const sameEdges = (previous: Edges, next: Edges) =>
+  (["above", "below"] as const).every(
+    (edge) =>
+      previous[edge].length === next[edge].length &&
+      previous[edge].every(
+        (target, i) =>
+          target.row === next[edge][i]?.row &&
+          target.channelId === next[edge][i]?.channelId,
+      ),
+  );
+
+/**
+ * One intersection observer at a time, rooted at the scrollport it was last
+ * asked for. An observer's root is fixed, and an open card page scrolls its
+ * own rows. Each pass asks once; later crossings come with their own pass.
+ */
+function scrollportObserver(
+  onEntries: (entries: IntersectionObserverEntry[]) => void,
+) {
+  let observer: IntersectionObserver | undefined;
+  let observedRoot: HTMLElement | undefined;
+  return {
+    /** The observer for `root`, or none where the engine has none. */
+    for(root: HTMLElement) {
+      if (typeof IntersectionObserver === "undefined") return undefined;
+      if (observer && observedRoot === root) return observer;
+      observer?.disconnect();
+      observedRoot = root;
+      const next: IntersectionObserver = new IntersectionObserver(
+        (entries) => {
+          next.disconnect();
+          // A replaced or disposed observer's queued report is stale.
+          if (next === observer) onEntries(entries);
+        },
+        { root },
+      );
+      observer = next;
+      return next;
+    },
+    dispose() {
+      observer?.disconnect();
+      observer = undefined;
+    },
+  };
+}
+
+/**
+ * Calls `report` with the edges after the next frame's layout. Agents change
+ * rows all the time; an intersection observer gets their boxes from the
+ * layout the engine does anyway, where reading them in the frame would lay
+ * out each change early.
+ */
+function edgeWatch(
+  scrollport: () => HTMLElement,
+  report: (edges: Edges) => void,
+) {
+  let frame = 0;
+  let destinations: Destination[] = [];
+  const observers = scrollportObserver((entries) => {
+    const view = entries[0]?.rootBounds;
+    if (!view) return;
+    const boxes = new Map(
+      entries.map((entry) => [entry.target, entry.boundingClientRect]),
+    );
+    report(edgesOf(destinations, (anchor) => boxes.get(anchor), view));
+  });
+  const measure = () => {
+    frame = 0;
+    const root = scrollport();
+    const observer = observers.for(root);
+    if (!observer) return report(unreadEdges(root));
+    // Collected in the frame, so every change before its layout counts.
+    observer.disconnect();
+    destinations = unreadDestinations(root);
+    if (!destinations.length) return report({ above: [], below: [] });
+    const observed = new Set<Element>();
+    for (const { anchor, cardBody } of destinations) {
+      observed.add(anchor);
+      if (cardBody) observed.add(cardBody);
+    }
+    for (const target of observed) observer.observe(target);
+  };
+  return {
+    schedule() {
+      if (!frame) frame = requestAnimationFrame(measure);
+    },
+    dispose() {
+      cancelAnimationFrame(frame);
+      observers.dispose();
+    },
+  };
 }
 
 export function SidebarUnread({
@@ -110,28 +296,29 @@ export function SidebarUnread({
       anchor.capture();
       if (captureScrollAnchor) captureScrollAnchor.current = anchor.capture;
     }
-    let frame = 0;
-    const measure = () => {
-      frame = 0;
-      const next = unreadEdges(viewport);
-      setEdges((previous) =>
-        (["above", "below"] as const).every(
-          (edge) =>
-            previous[edge].length === next[edge].length &&
-            previous[edge].every(
-              (target, i) =>
-                target.row === next[edge][i]?.row &&
-                target.channelId === next[edge][i]?.channelId &&
-                target.attention === next[edge][i]?.attention,
-            ),
-        )
-          ? previous
-          : next,
-      );
+    let upperOffset = 0;
+    const scrollport = () => {
+      const port = unreadScrollport(viewport);
+      // Only an open card page offsets the upper cue; the main list reads no layout here.
+      const top =
+        port === viewport
+          ? 0
+          : port.getBoundingClientRect().top -
+            viewport.getBoundingClientRect().top;
+      if (top !== upperOffset) {
+        upperOffset = top;
+        upperCue.current?.style.setProperty(
+          "--unread-edge-top-offset",
+          `${top}px`,
+        );
+        schedulePosition();
+      }
+      return port;
     };
-    const schedule = () => {
-      if (!frame) frame = requestAnimationFrame(measure);
-    };
+    const watch = edgeWatch(scrollport, (next) =>
+      setEdges((previous) => (sameEdges(previous, next) ? previous : next)),
+    );
+    const schedule = watch.schedule;
     const cue = lowerCue.current;
     const upper = upperCue.current;
     const action = floatingAction?.current;
@@ -158,6 +345,7 @@ export function SidebarUnread({
           2 * Math.max(center - actionRect.right, actionRect.left - center) -
           2 * gap;
         cue.removeAttribute("data-preview-limit");
+        upper.removeAttribute("data-preview-limit");
         if (actionRect.width > 0 && cue.offsetWidth > available) {
           // Try the widest option first and drop the farthest avatars first.
           const previews = cue.querySelectorAll("[data-unread-dm]").length;
@@ -203,6 +391,21 @@ export function SidebarUnread({
             }
           }
         }
+        // The count outranks faces: drop the farthest faces before it clips.
+        for (const edge of [upper, cue]) {
+          const label = edge.querySelector(`.${styles.unreadEdgeLabel}`);
+          if (!label) continue;
+          const shown =
+            Number(edge.dataset.previewLimit) ||
+            edge.querySelectorAll("[data-unread-dm]").length;
+          for (
+            let limit = shown - 1;
+            limit >= 0 && label.scrollWidth > label.clientWidth;
+            limit--
+          ) {
+            edge.dataset.previewLimit = String(limit);
+          }
+        }
       });
     };
     const resize = new ResizeObserver(() => {
@@ -218,6 +421,10 @@ export function SidebarUnread({
       resize.observe(action);
       schedulePosition();
     }
+    const indicatorTarget = (target: Node) =>
+      (target instanceof Element ? target : target.parentElement)?.closest(
+        "[data-channel-indicators]",
+      ) !== null;
     const mutations = new MutationObserver((records) => {
       if (
         records.some(
@@ -225,8 +432,12 @@ export function SidebarUnread({
         )
       )
         schedulePosition();
-      if (records.some(({ target }) => rows.contains(target))) {
-        anchor?.refresh(
+      if (
+        records.some(
+          ({ target }) => rows.contains(target) && !indicatorTarget(target),
+        )
+      ) {
+        anchor?.refreshBeforePaint(
           records.some(
             ({ attributeName, target }) =>
               attributeName === "data-moving" &&
@@ -234,10 +445,10 @@ export function SidebarUnread({
               !target.hasAttribute("data-moving"),
           ),
         );
-        schedule();
       }
+      if (records.some(({ target }) => viewport.contains(target))) schedule();
     });
-    mutations.observe(rows, {
+    mutations.observe(viewport, {
       subtree: true,
       childList: true,
       characterData: true,
@@ -248,13 +459,13 @@ export function SidebarUnread({
         "inert",
         "style",
         "class",
-        "data-channel-unread",
-        "data-channel-muted",
-        "data-channel-activity",
+        "data-channel-needs-you",
         "data-channel-type",
         "data-channel-id",
-        "data-priority",
+        "data-sidebar-channel-id",
         "data-moving",
+        "data-card-clipped",
+        "data-card-leaving",
       ],
     });
     if (cue && upper && action) {
@@ -267,18 +478,22 @@ export function SidebarUnread({
         });
       }
     }
-    const scrolled = () => {
-      anchor?.scrolled();
+    const scrolled = (event: Event) => {
+      if (event.target === viewport) anchor?.scrolled();
       schedule();
     };
-    viewport.addEventListener("scroll", scrolled, { passive: true });
+    // Scroll events from the open page are captured by the shared list.
+    viewport.addEventListener("scroll", scrolled, {
+      passive: true,
+      capture: true,
+    });
     schedule();
     return () => {
-      cancelAnimationFrame(frame);
+      watch.dispose();
       cancelAnimationFrame(positionFrame);
       resize.disconnect();
       mutations.disconnect();
-      viewport.removeEventListener("scroll", scrolled);
+      viewport.removeEventListener("scroll", scrolled, true);
       if (anchor) {
         anchor.dispose();
         if (captureScrollAnchor) captureScrollAnchor.current = undefined;
@@ -291,11 +506,14 @@ export function SidebarUnread({
       sidebarFrame?.removeAttribute("data-stacked-cues");
       cue?.removeAttribute("data-lifted");
       cue?.removeAttribute("data-preview-limit");
+      upper?.removeAttribute("data-preview-limit");
+      upper?.style.removeProperty("--unread-edge-top-offset");
     };
   }, [list, floatingAction, adjustScrollAnchor, captureScrollAnchor]);
   const reveal = (edge: keyof Edges) => {
-    const viewport = list.current;
-    if (!viewport) return;
+    const listViewport = list.current;
+    if (!listViewport) return;
+    const viewport = unreadScrollport(listViewport);
     // Recheck at activation: unread/roster changes may precede the queued frame.
     const targets = unreadEdges(viewport)[edge];
     const target = edge === "above" ? targets.at(-1) : targets[0];
@@ -310,12 +528,34 @@ export function SidebarUnread({
       else heading?.click();
     }
     requestAnimationFrame(() => {
+      if (
+        !viewport.isConnected ||
+        !row.isConnected ||
+        row.closest("[data-card-leaving]")
+      )
+        return;
+      const cardBody = cardScrollContainer(row, viewport);
+      if (cardBody) {
+        const rowRect = row.getBoundingClientRect();
+        const bodyRect = cardBody.getBoundingClientRect();
+        const bodyHeight = cardBody.clientHeight || bodyRect.height;
+        if (
+          rowRect.top < bodyRect.top ||
+          rowRect.bottom > bodyRect.top + bodyHeight
+        ) {
+          cardBody.scrollTop = Math.max(
+            0,
+            cardBody.scrollTop +
+              (rowRect.top - bodyRect.top - (bodyHeight - rowRect.height) / 2),
+          );
+        }
+      }
       const rect = row.getBoundingClientRect();
       viewport.scrollTop +=
         rect.top -
         viewport.getBoundingClientRect().top -
         (viewport.clientHeight - rect.height) / 2;
-      captureScrollAnchor?.current?.();
+      if (viewport === listViewport) captureScrollAnchor?.current?.();
       // Continue keyboard navigation at the revealed row, not the start of the
       // roster. Its existing focus preparation still applies; focus is not selection.
       row.focus({ preventScroll: true });
@@ -332,25 +572,20 @@ export function SidebarUnread({
       })
       .slice(0, 3);
     const Icon = edge === "above" ? ArrowUpIcon : ArrowDownIcon;
-    // Spend the strong fill only when a DM, a mention of you or a thread
-    // reply waits past this edge; ordinary unread uses the quiet gray fill.
-    const attention = edges[edge].some((target) => target.attention);
     return (
       <div
         ref={edge === "below" ? lowerCue : upperCue}
         className={styles.unreadEdge}
         data-edge={edge}
         key={edge}
-        data-attention={attention}
         data-visible={count > 0}
         inert={count === 0}
         aria-hidden={count === 0}
       >
         <Button
-          variant={attention ? "prominent" : "subtle"}
+          variant="prominent"
           aria-label={`${count} unread ${count === 1 ? "conversation" : "conversations"} ${edge}`}
           data-edge={edge}
-          data-attention={attention}
           size="xs"
           shape="capsule"
           type="button"
@@ -393,6 +628,7 @@ export function SidebarUnread({
       navigation={{ label: CONVERSATION_LIST_LABEL, ref: list }}
       contentRef={content}
       overlay={edgeCues}
+      layer={<SidebarSubnavHost />}
     >
       {children}
     </SidebarList>

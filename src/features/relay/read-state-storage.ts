@@ -20,6 +20,7 @@ import {
   READ_RESERVE_BYTES,
   READ_RESERVE_KEYS,
 } from "./read-state-retention";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export const READ_LOCAL_UNREAD_KEYS = 10_000;
 
@@ -166,8 +167,8 @@ function readUnread(raw: unknown, slots: readonly string[]): UnreadJournal {
       )
     )
       throw new Error("Invalid saved held unread group");
-    held[key] = Object.freeze(
-      groups.map((group) => Object.freeze([...group]) as unknown as HeldGroup),
+    held[key] = freezeArray(
+      groups.map((group) => freezeArray([...group]) as unknown as HeldGroup),
     );
   }
   return Object.freeze({
@@ -179,10 +180,10 @@ function readUnread(raw: unknown, slots: readonly string[]): UnreadJournal {
       : { blockedClear: raw.blockedClear as string }),
     ...(raw.blockedKeys === undefined
       ? {}
-      : { blockedKeys: Object.freeze([...(raw.blockedKeys as string[])]) }),
+      : { blockedKeys: freezeArray([...(raw.blockedKeys as string[])]) }),
     ...(raw.capacityKeys === undefined
       ? {}
-      : { capacityKeys: Object.freeze([...(raw.capacityKeys as string[])]) }),
+      : { capacityKeys: freezeArray([...(raw.capacityKeys as string[])]) }),
   });
 }
 /** Keeps only the covers of marks still saved at the same revision. */
@@ -205,7 +206,7 @@ function readLocalCovers(
     )
       throw new Error("Invalid saved local unread covers");
     if (localUnread[key] === value[0])
-      covers[key] = Object.freeze([...value]) as unknown as LocalCover;
+      covers[key] = freezeArray([...value]) as unknown as LocalCover;
   }
   return Object.freeze(covers);
 }
@@ -424,7 +425,7 @@ export function readJournal(raw: unknown, viewer: string): ReadJournal {
     homes: Object.freeze(homes),
     ...(raw.floor ? { floor: raw.floor } : {}),
     own: Object.freeze({ ...own }),
-    spill: Object.freeze([...(spill as string[])]),
+    spill: freezeArray([...(spill as string[])]),
     ...(raw.capturedReadUndo !== undefined && {
       capturedReadUndo: raw.capturedReadUndo as string,
     }),

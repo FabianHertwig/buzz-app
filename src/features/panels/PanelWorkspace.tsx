@@ -14,12 +14,9 @@ import {
   BrowserIcon,
   TerminalWindowIcon,
 } from "../../shared/design-system/icons";
-import {
-  Tabs,
-  TabMenu,
-  type TabAction,
-} from "../../shared/design-system/ui/Tabs";
+import { Tabs, type TabAction } from "../../shared/design-system/ui/Tabs";
 import { PanelHeader } from "../../shared/design-system/ui/PanelHeader";
+import { PaneShownScope, usePanelShown } from "./pane-shown";
 import styles from "./Panels.module.css";
 import type { TabDragHost } from "./useTabDrag";
 
@@ -60,6 +57,10 @@ const TabHost = createContext<{
   title(owner: string, identity: Identity | undefined): void;
   slots: ReadonlyMap<string, HTMLDivElement>;
 } | null>(null);
+const LocalTabShown = createContext<{
+  selected: string | undefined;
+  workspaceShown: boolean;
+}>({ selected: undefined, workspaceShown: true });
 export function usePanelTabHost() {
   return useContext(TabHost);
 }
@@ -158,6 +159,7 @@ export function PanelWorkspace({
   drag,
 }: PanelWorkspaceProps) {
   const prefix = useId();
+  const workspaceShown = usePanelShown();
   const panelId = (id: string) => `${prefix}-${id}`;
   const [titles, setTitles] = useState<Record<string, Identity | undefined>>(
     {},
@@ -323,6 +325,10 @@ export function PanelWorkspace({
     };
   });
   const previous = useRef<string>(focusOnMount ? undefined : selected);
+  // A strip the person scrolled since its selected tab was scrolled into view,
+  // and the offset this workspace last left the strip at.
+  const scrolledStrip = useRef<Element | null>(null);
+  const leftAt = useRef<number>(undefined);
   const instance = items.find((item) => item.id === selected)?.instance;
   const previousInstance = useRef<object>(focusOnMount ? undefined : instance);
   const adopted = useRef(adoptSelection);
@@ -369,6 +375,8 @@ export function PanelWorkspace({
         block: "nearest",
         inline: "nearest",
       });
+      scrolledStrip.current = null;
+      leftAt.current = tab?.parentElement?.parentElement?.scrollLeft;
       if (main && previous.current && previous.current !== selected)
         setMotion(
           items.find((item) => item.id === selected)?.close && !suppressPush()
@@ -382,24 +390,43 @@ export function PanelWorkspace({
       closingTab.current = undefined;
     }
   });
+  // A tab can be named after it is scrolled into view (a thread once its first
+  // message loads); a longer name would push its close button past the edge.
+  // A strip the person has scrolled since stays where they left it.
+  const shownLabel = useRef(active?.label);
+  useLayoutEffect(() => {
+    if (shownLabel.current === active?.label) return;
+    shownLabel.current = active?.label;
+    const item = root.current?.querySelector<HTMLElement>(
+      '[role="tab"][aria-selected="true"]',
+    )?.parentElement;
+    const strip = item?.parentElement;
+    if (strip && strip !== scrolledStrip.current)
+      item?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    // A shorter name clamps the offset; that scroll isn't the person's.
+    leftAt.current = strip?.scrollLeft;
+  });
+  useLayoutEffect(() => {
+    const node = root.current;
+    const scrolled = ({ target }: Event) => {
+      if (
+        target instanceof Element &&
+        target.matches('[role="tablist"]') &&
+        target.scrollLeft !== leftAt.current
+      )
+        scrolledStrip.current = target;
+    };
+    node?.addEventListener("scroll", scrolled, {
+      capture: true,
+      passive: true,
+    });
+    return () =>
+      node?.removeEventListener("scroll", scrolled, { capture: true });
+  }, []);
   const identityOnly = !!identity && tabs.length === 1 && !tabs[0]?.close;
   const heading = identity ? (
     <div data-workspace-identity="" className={styles.workspaceIdentity}>
-      {identityOnly && tabMenu ? (
-        <TabMenu
-          key={tabMenu.key}
-          label={tabs[0]?.label ?? label}
-          actions={undefined}
-          onClose={undefined}
-          onRename={undefined}
-          closeAll={tabMenu.closeAll}
-          closeOthers={undefined}
-        >
-          {identity}
-        </TabMenu>
-      ) : (
-        identity
-      )}
+      {identity}
     </div>
   ) : undefined;
   return (
@@ -528,52 +555,61 @@ export function PanelWorkspace({
           )
         }
       />
-      <div className={styles.workspaceBody}>
-        {items.map((item) => (
-          <TabScope
-            key={item.id}
-            owner={item.id}
-            activate={activate}
-            title={title}
-            register={register}
-            slots={slots}
-          >
-            <div
-              {...(identityOnly
-                ? { role: "region", "aria-label": item.label }
-                : {
-                    role: "tabpanel",
-                    "aria-labelledby": `${panelId(item.id)}-tab`,
-                  })}
-              id={panelId(item.id)}
-              className={styles.workspacePane}
-              data-covered={selected !== item.id || undefined}
-              data-entering={motion?.enter === item.id || undefined}
-              data-leaving={motion?.leave === item.id || undefined}
-              onAnimationEnd={(event) => {
-                if (
-                  event.target === event.currentTarget &&
-                  motion?.enter === item.id
-                )
-                  setMotion(undefined);
-              }}
-              inert={selected !== item.id}
-              aria-hidden={selected !== item.id || undefined}
+      <LocalTabShown.Provider
+        value={useMemo(
+          () => ({ selected, workspaceShown }),
+          [selected, workspaceShown],
+        )}
+      >
+        <div className={styles.workspaceBody}>
+          {items.map((item) => (
+            <TabScope
+              key={item.id}
+              owner={item.id}
+              activate={activate}
+              title={title}
+              register={register}
+              slots={slots}
             >
-              {item.content}
-            </div>
-          </TabScope>
-        ))}
-        {owned.map((tab) => (
-          <LocalSlot
-            key={tab.id}
-            id={tab.id}
-            panelId={panelId(tab.id)}
-            selected={selected === tab.id}
-            setSlot={setSlot}
-          />
-        ))}
-      </div>
+              <div
+                {...(identityOnly
+                  ? { role: "region", "aria-label": item.label }
+                  : {
+                      role: "tabpanel",
+                      "aria-labelledby": `${panelId(item.id)}-tab`,
+                    })}
+                id={panelId(item.id)}
+                className={styles.workspacePane}
+                data-covered={selected !== item.id || undefined}
+                data-entering={motion?.enter === item.id || undefined}
+                data-leaving={motion?.leave === item.id || undefined}
+                onAnimationEnd={(event) => {
+                  if (
+                    event.target === event.currentTarget &&
+                    motion?.enter === item.id
+                  )
+                    setMotion(undefined);
+                }}
+                inert={selected !== item.id}
+                aria-hidden={selected !== item.id || undefined}
+              >
+                <PaneShownScope shown={selected === item.id}>
+                  {item.content}
+                </PaneShownScope>
+              </div>
+            </TabScope>
+          ))}
+          {owned.map((tab) => (
+            <LocalSlot
+              key={tab.id}
+              id={tab.id}
+              panelId={panelId(tab.id)}
+              selected={selected === tab.id}
+              setSlot={setSlot}
+            />
+          ))}
+        </div>
+      </LocalTabShown.Provider>
     </div>
   );
 }
@@ -643,12 +679,16 @@ export function PanelLocalTab({
       close: (options) => onClose.current(options),
     });
   }, [register, owner, id, title]);
+  const { selected, workspaceShown } = useContext(LocalTabShown);
   const slot = host?.slots.get(id);
+  const tabShown = Boolean(workspaceShown && selected === id);
   return slot
     ? createPortal(
-        <section className={styles.tabDetail} aria-label={title}>
-          {children}
-        </section>,
+        <PaneShownScope shown={tabShown} reset>
+          <section className={styles.tabDetail} aria-label={title}>
+            {children}
+          </section>
+        </PaneShownScope>,
         slot,
       )
     : null;

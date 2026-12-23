@@ -11,10 +11,12 @@ afterEach(() => {
 });
 function registered(
   registerWorkspace: (...args: unknown[]) => void = () => {},
+  provide: (...args: unknown[]) => void = () => {},
 ) {
   const shortcuts = { register: vi.fn() };
   apply({
     reflect: { get: () => undefined },
+    provide,
     shortcuts,
     conversation: {
       registerCompletion() {},
@@ -58,11 +60,13 @@ it.each([
   expect(shortcut.allowInModal).toBeUndefined();
 });
 
-it("declares the workspace slots that Channels renders", () => {
-  const registerWorkspace = vi.fn();
-  registered(registerWorkspace);
-  expect(registerWorkspace).toHaveBeenCalledWith(expect.any(Function), {
-    slots: { headerActions: true, trailing: true, aside: true },
+it("provides the conversation in view to other plugins", () => {
+  const provide = vi.fn();
+  registered(undefined, provide);
+  expect(provide).toHaveBeenCalledWith("conversationFocus", {
+    snapshot: expect.any(Function),
+    subscribe: expect.any(Function),
+    openInSide: expect.any(Function),
   });
 });
 

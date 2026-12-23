@@ -5,10 +5,15 @@ import {
   readComposerDocument,
   readComposerSnapshot,
 } from "./composer-document";
-import { composerMarkdown } from "./composer-markdown";
+import {
+  composerMarkdown,
+  createChatDraftSerializer,
+} from "./composer-markdown";
 import { profileMentionParts } from "./profile-mentions";
 import { profileTarget } from "../profiles/target";
-import { mentionDraft } from "./mention-draft";
+import { mentionDraft, type MentionRecipient } from "./mention-draft";
+import type { Node as EditorNode } from "prosemirror-model";
+import { readByEarlierBuild } from "./composer-testing";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { gfmStrikethroughFromMarkdown } from "mdast-util-gfm-strikethrough";
 import { gfmStrikethrough } from "micromark-extension-gfm-strikethrough";
@@ -20,6 +25,7 @@ const paragraph = (...children: ReturnType<typeof schema.text>[]) =>
 const bold = (text: string) => schema.text(text, [schema.marks.bold.create()]);
 const doc = (...blocks: ReturnType<typeof paragraph>[]) =>
   schema.nodes.doc.create(null, blocks);
+const chipText = (node: EditorNode) => String(node.attrs.source);
 const serialize = (...children: ReturnType<typeof schema.text>[]) =>
   composerMarkdown(projectComposerDocument(doc(paragraph(...children))).draft);
 
@@ -31,7 +37,7 @@ describe("composer document boundary", () => {
     expect(readComposerSnapshot(snapshot, "document")?.eq(original)).toBe(true);
     expect(readComposerSnapshot(snapshot)).toBeUndefined();
     const oversized = projectComposerDocument(
-      doc(paragraph(bold("x".repeat(100001)))),
+      doc(paragraph(bold("x".repeat(524_289)))),
     ).draft.document;
     expect(readComposerSnapshot(oversized, "document")).toBeUndefined();
   });
@@ -49,6 +55,68 @@ describe("composer document boundary", () => {
       expect(readComposerDocument(draft, []).eq(original)).toBe(true);
       expect(composerMarkdown(draft)).toBe("**a**\nb");
     }
+    // A name typed with `@.` persists under `reference`, never `recipient`:
+    // a build without quiet mentions drops the attribute it doesn't know and
+    // keeps the plain `@Bea`, so it can't turn her into a recipient.
+    const bea = { pubkey: "b".repeat(64), name: "Bea", quiet: true as const };
+    const quiet = doc(
+      paragraph(
+        schema.text("ask "),
+        schema.nodes.token.create({ source: "@Bea", reference: bea }),
+      ),
+    );
+    const saved = JSON.parse(
+      JSON.stringify(projectComposerDocument(quiet).draft),
+    );
+    expect(JSON.stringify(saved.document)).not.toContain('"recipient":{');
+    const draft = mentionDraft(saved);
+    expect(draft.recipients).toEqual([]);
+    expect(draft.quiet).toEqual([{ ...bea, start: 4, end: 8 }]);
+    expect(readComposerDocument(draft, []).eq(quiet)).toBe(true);
+    expect(composerMarkdown(draft)).toBe("ask @Bea");
+    // Automatic recipients (both tokens and edited recipient marks), explicit
+    // recipients and quiet references all survive persisted round-trips apart.
+    const ada = {
+      pubkey: "a".repeat(64),
+      name: "Ada",
+      automatic: true as const,
+    };
+    const cam = {
+      pubkey: "c".repeat(64),
+      name: "Cam",
+      explicit: true as const,
+    };
+    const dan = {
+      pubkey: "d".repeat(64),
+      name: "Dan",
+      automatic: true as const,
+    };
+    const mixed = doc(
+      paragraph(
+        schema.nodes.token.create({ source: "@Ada", recipient: ada }),
+        schema.text(" "),
+        schema.nodes.token.create({ source: "@Cam", recipient: cam }),
+        schema.text(" "),
+        schema.text("@Dan", [schema.marks.recipient.create(dan)]),
+        schema.text(" ask "),
+        schema.nodes.token.create({ source: "@Bea", reference: bea }),
+      ),
+    );
+    const mixedDraft = mentionDraft(
+      JSON.parse(JSON.stringify(projectComposerDocument(mixed).draft)),
+    );
+    expect(mixedDraft.recipients).toEqual([
+      { ...ada, start: 0, end: 4 },
+      { ...cam, start: 5, end: 9 },
+      { ...dan, start: 10, end: 14 },
+    ]);
+    expect(mixedDraft.quiet).toEqual([{ ...bea, start: 19, end: 23 }]);
+    // A suggested tag edited as text comes back as its chip, with its text.
+    const reopened = readComposerDocument(mixedDraft, []);
+    expect(reopened.textBetween(0, reopened.content.size, "\n", chipText)).toBe(
+      mixedDraft.text,
+    );
+    expect(composerMarkdown(mixedDraft)).toBe("@Ada @Cam @Dan ask @Bea");
   });
   it("uses document text as authoritative and rejects malformed snapshots", () => {
     const original = doc(paragraph(bold("saved")));
@@ -142,6 +210,14 @@ describe("composer document boundary", () => {
 });
 
 describe("composer Markdown boundary", () => {
+  it("does not reuse a paragraph whose text is the same but formatting changed", () => {
+    const cached = createChatDraftSerializer(100);
+    const draft = (text: ReturnType<typeof schema.text>) =>
+      projectComposerDocument(doc(paragraph(text))).draft;
+    expect(cached(draft(schema.text("hello")))).toBe("hello");
+    expect(cached(draft(bold("hello")))).toBe("**hello**");
+  });
+
   it("retains raw source and surrounding whitespace byte-for-byte", () => {
     for (const text of [
       "__bold__ and **bold**",
@@ -440,6 +516,11 @@ describe("composer Markdown boundary", () => {
       }
     },
   );
+  it("keeps authored source that is too costly to scan", () => {
+    // The scan reads container markers in code too.
+    const source = `\`\`\`\n${"> ".repeat(101)}a*b\n\`\`\`\n\nthen `;
+    expect(serialize(schema.text(source), bold("c"))).toBe(`${source}**c**`);
+  });
   it.each([
     "<https://example.com/a*b>",
     "[a*b](https://example.com/c*d)",
@@ -722,6 +803,19 @@ describe("inline formatting batch", () => {
       serialize(marked("hi ", "italic"), chip("italic"), schema.text(" there")),
     ).toBe("*hi @Honey* there");
     expect(serialize(chip("bold", "italic"))).toBe("***@Honey***");
+    // Strong stays on ** beside another * span, where __ would not bind.
+    const output = serialize(
+      marked("x", "italic"),
+      chip("bold"),
+      schema.text(" ok"),
+    );
+    expect(output).toBe("*x***@Honey** ok");
+    expect(
+      profileMentionParts(
+        { content: output, mentions: [honey.pubkey] },
+        new Map([[honey.pubkey, { name: honey.name }]]),
+      ).filter((part) => "target" in part),
+    ).toEqual([{ text: "@Honey", target: profileTarget(honey.pubkey) }]);
     // Only the span holding the recipient changes marker.
     expect(
       serialize(marked("x", "italic"), schema.text(" "), chip("italic")),
@@ -779,3 +873,74 @@ it.each(["chat", "document"] as const)(
     expect(readComposerDocument(draft, []).eq(original)).toBe(true);
   },
 );
+
+describe("a tag a set suggested", () => {
+  const ada = { pubkey: "a".repeat(64), name: "Ada" };
+  const bea = { pubkey: "b".repeat(64), name: "Bea" };
+  const chip = (recipient: MentionRecipient) =>
+    schema.nodes.token.create({
+      source: `@${recipient.name}`,
+      recipient,
+    });
+  const draftOf = (...content: (string | EditorNode)[]) =>
+    projectComposerDocument(
+      doc(
+        paragraph(
+          ...content.map((item) =>
+            typeof item === "string" ? schema.text(item) : item,
+          ),
+        ),
+      ),
+    ).draft;
+  it.each<[string, (string | EditorNode)[]]>([
+    ["before the words", [chip({ ...ada, automatic: true }), " please look"]],
+    [
+      "inside a sentence",
+      ["ask ", chip({ ...ada, automatic: true }), " about it"],
+    ],
+    ["after the words", ["for ", chip({ ...ada, automatic: true })]],
+  ])(
+    "reopens as it was, and an earlier build reads only its text: %s",
+    (_where, content) => {
+      const draft = draftOf(...content);
+      const reopened = mentionDraft(JSON.parse(JSON.stringify(draft)));
+      expect(reopened.text).toBe(draft.text);
+      expect(reopened.recipients).toEqual(draft.recipients);
+      expect(reopened.recipients[0]?.automatic).toBe(true);
+      const earlier = readByEarlierBuild(draft);
+      expect(earlier.text).toBe(draft.text);
+      expect(earlier.recipients).toEqual([]);
+    },
+  );
+
+  it("keeps the words of a suggested tag the viewer edited, notifying no one it no longer names", () => {
+    const mark = schema.marks.recipient.create({ ...ada, automatic: true });
+    const edited = draftOf("ask ", schema.text("@Ad", [mark]), " about it");
+    for (const draft of [
+      mentionDraft(JSON.parse(JSON.stringify(edited))),
+      readByEarlierBuild(edited),
+    ]) {
+      expect(draft.text).toBe("ask @Ad about it");
+      expect(draft.recipients).toEqual([]);
+    }
+  });
+
+  it("leaves tags from the viewer and the history to every build", () => {
+    const draft = draftOf(
+      chip({ ...ada, automatic: true }),
+      " and ",
+      chip(bea),
+    );
+    expect(
+      readByEarlierBuild(draft).recipients.map(({ pubkey }) => pubkey),
+    ).toEqual([bea.pubkey]);
+    expect(
+      mentionDraft(JSON.parse(JSON.stringify(draft))).recipients.map(
+        ({ pubkey, automatic }) => [pubkey, !!automatic],
+      ),
+    ).toEqual([
+      [ada.pubkey, true],
+      [bea.pubkey, false],
+    ]);
+  });
+});

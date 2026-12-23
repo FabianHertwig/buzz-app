@@ -1,30 +1,48 @@
-import { ByteLru, PROFILE_CACHE_BASE, PROFILE_ENTRY_BYTES } from "./budget";
+import {
+  ByteLru,
+  cachedByteSize,
+  PROFILE_CACHE_BASE,
+  PROFILE_ENTRY_BYTES,
+} from "./budget";
 import { newer, type RelayEvent } from "./events";
 import {
   VERIFIED_PROFILE_BATCH,
+  VERIFIED_PROFILE_MAX_SYNCS,
   verifiedProfile,
   verifiedProfileFilter,
   verifiedProfileSubject,
   type VerifiedProfileAuthority,
   type VerifiedProfile,
   type VerifiedProfileFilter,
+  type VerifiedProfileResume,
   type VerifiedProfileSink,
 } from "./verified-profile";
 
 /** One community/session owns this cache. No persistence across relay identities. */
 export function createVerifiedProfileDirectory(
   initialAuthority: VerifiedProfileAuthority | undefined,
+  /** Starts one sync of one or two filters; stopping it returns where a
+   * replacement may resume, if the sync was live. */
   subscribe: (
-    filter: VerifiedProfileFilter,
+    filters: readonly VerifiedProfileFilter[],
     sink: VerifiedProfileSink,
-  ) => (() => void) | undefined,
-  changed: () => void,
+  ) => (() => VerifiedProfileResume | undefined) | undefined,
+  changed: (replaySettled?: boolean) => void,
   readDiscovery?: (
     signal: AbortSignal,
   ) => Promise<VerifiedProfileAuthority | null>,
+  /** Identities a view shows now; evicted last. */
+  observed?: (subject: string) => boolean,
+  /** Identities the owner protects without a view, such as DM partners:
+   * evicted before observed ones and saved first by `heads`. */
+  kept?: (subject: string) => boolean,
 ) {
   let limit = PROFILE_CACHE_BASE;
-  const heads = new ByteLru<RelayEvent>(limit, limit * PROFILE_ENTRY_BYTES);
+  const heads = new ByteLru<RelayEvent>(
+    limit,
+    limit * PROFILE_ENTRY_BYTES,
+    (subject) => !!observed?.(subject) || !!kept?.(subject),
+  );
   // Least recently ensured first.
   const wanted = new Set<string>();
   const checked = new Set<string>();
@@ -33,8 +51,11 @@ export function createVerifiedProfileDirectory(
   const answered = new Set<string>();
   // Subjects whose head changed since the owner last took them.
   const accepted = new Set<string>();
+  /** Subjects a replacement asks for only if changed since `since`. */
+  type Resume = { since: number; known: ReadonlySet<string> };
   type Batch = {
-    stop(): void;
+    /** Returns where a replacement may resume the subjects it answered. */
+    stop(): Resume | undefined;
     subjects: readonly string[];
     /** A change accepted before EOSE that is not yet published. */
     pending(): boolean;
@@ -135,13 +156,22 @@ export function createVerifiedProfileDirectory(
   }
 
   /** Returns whether the head changed; the caller owns notification. */
-  function accept(event: RelayEvent) {
+  function accept(event: RelayEvent, fromDisk = false) {
     if (!authority || !enabled) return false;
     const subject = verifiedProfileSubject(event, authority);
     if (!subject || !wanted.has(subject)) return false;
     const old = heads.peek(subject);
     if (newer(old, event) === old) return false;
-    heads.set(subject, event);
+    if (fromDisk) {
+      const { entries, bytes } = heads.stats();
+      const size = cachedByteSize(event);
+      if (
+        (!old && entries >= heads.maxEntries) ||
+        bytes - (old ? cachedByteSize(old) : 0) + size > heads.maxBytes
+      )
+        return false;
+      heads.set(subject, event, size);
+    } else heads.set(subject, event);
     accepted.add(subject);
     return true;
   }
@@ -150,69 +180,114 @@ export function createVerifiedProfileDirectory(
     chunk: readonly string[],
     // A change accepted before EOSE that is not yet published.
     dirty = false,
-    // A resume after a planned renewal: heads changed since this cursor only.
-    since?: number,
+    // Subjects this batch's predecessor answered: only heads changed since
+    // its cursor. The rest of the chunk gets a full answer.
+    resume?: Resume,
   ) {
     let active = true;
     let ready = false;
+    const known = new Set(
+      chunk.filter((subject) => resume?.known.has(subject)),
+    );
+    const fresh = chunk.filter((subject) => !known.has(subject));
     const seen = new Set<string>();
+    // Events for fresh subjects, against their filter's limit.
     let count = 0;
-    let stopWire: (() => void) | undefined;
+    let stopWire: (() => VerifiedProfileResume | undefined) | undefined;
+    /** Where a replacement resumes: from the socket's cursor once this batch
+     * is live, else from this batch's own start point. Only subjects it still
+     * holds and that are checked carry over; the rest need a full answer. */
+    const carry = (cursor: VerifiedProfileResume | undefined) => {
+      const since = ready ? cursor?.since : resume?.since;
+      if (since === undefined) return undefined;
+      return {
+        since,
+        known: new Set(
+          batch.subjects.filter(
+            (subject) => checked.has(subject) && (ready || known.has(subject)),
+          ),
+        ),
+      };
+    };
     const batch: Batch = {
       subjects: chunk,
       pending: () => !ready && dirty,
       stop() {
+        const live = active ? stopWire?.() : undefined;
         active = false;
         clearTimeout(timeout);
-        stopWire?.();
+        return carry(live);
       },
     };
     const fail = () => {
       if (!active) return;
+      const wasPending = batch.pending();
       batch.stop();
       batches.delete(batch);
-      for (const subject of chunk) checked.delete(subject);
-      changed();
+      // A subject evicted since may be live on another batch now.
+      for (const subject of batch.subjects) checked.delete(subject);
+      changed(wasPending);
       // No hot retry loop. A later ensure or connection recovery restarts it.
     };
     const timeout = setTimeout(fail, 10_000);
     batches.add(batch);
     try {
       stopWire = subscribe(
-        verifiedProfileFilter(currentAuthority.pubkey, chunk, since),
+        [
+          ...(known.size
+            ? [
+                verifiedProfileFilter(
+                  currentAuthority.pubkey,
+                  [...known],
+                  resume?.since,
+                ),
+              ]
+            : []),
+          ...(fresh.length
+            ? [verifiedProfileFilter(currentAuthority.pubkey, fresh)]
+            : []),
+        ],
         {
           event(event) {
             if (!active) return;
             const subject = verifiedProfileSubject(event, currentAuthority);
             if (!subject || !chunk.includes(subject)) return;
+            // A key evicted since may have moved to a newer batch, which
+            // owns its head now; it still counts toward truncation.
+            const current = batch.subjects.includes(subject);
             // Each notification refolds the whole profile directory, so a
             // replay notifies once at EOSE (or failure), not per event.
             if (!ready) {
-              count++;
+              if (!known.has(subject)) count++;
               seen.add(subject);
-              if (accept(event)) dirty = true;
-            } else if (accept(event)) changed();
+              if (current && accept(event)) dirty = true;
+            } else if (current && accept(event)) changed();
           },
           eose() {
             if (!active) return;
             clearTimeout(timeout);
             ready = true;
-            if (since !== undefined) {
-              // A resume sends only changed heads; the batch was live until
-              // its cursor, so an omitted subject keeps its status and head.
-              for (const subject of seen) {
-                if (!wanted.has(subject) || checked.has(subject)) continue;
-                checked.add(subject);
-                answered.add(subject);
-                dirty = true;
-              }
-              if (dirty) changed();
-              return;
+            // A resume sends only changed heads; the predecessor was live
+            // until its cursor, so an omitted known subject keeps its status
+            // and head. A key evicted since may wait on a fresh batch's answer.
+            for (const subject of seen) {
+              if (
+                !known.has(subject) ||
+                !batch.subjects.includes(subject) ||
+                checked.has(subject)
+              )
+                continue;
+              checked.add(subject);
+              answered.add(subject);
+              dirty = true;
             }
             // A full response with missing subjects may be truncated. It is
             // never evidence that an omitted key has no current projection.
-            const complete = count < chunk.length || seen.size === chunk.length;
-            for (const subject of chunk) {
+            const freshSeen = fresh.filter((subject) => seen.has(subject));
+            const complete =
+              count < fresh.length || freshSeen.length === fresh.length;
+            for (const subject of batch.subjects) {
+              if (known.has(subject)) continue;
               const had = checked.has(subject);
               if (wanted.has(subject) && (seen.has(subject) || complete)) {
                 checked.add(subject);
@@ -223,11 +298,12 @@ export function createVerifiedProfileDirectory(
               if (had !== checked.has(subject)) dirty = true;
               if (complete && !seen.has(subject) && heads.peek(subject)) {
                 heads.delete(subject);
+                accepted.add(subject);
                 dirty = true;
               }
             }
             // A replay that confirmed what was already shown changes nothing.
-            if (dirty) changed();
+            if (dirty) changed(true);
           },
           closed(reason, resume) {
             if (!reason.startsWith("disconnected:")) return fail();
@@ -237,7 +313,7 @@ export function createVerifiedProfileDirectory(
             // its checked status until the replacement answers, as a rebuilt
             // batch does. One that reached EOSE resumes from the socket's
             // cursor; a resume that did not keeps its own start point.
-            const next = ready ? resume?.since : since;
+            const next = carry(resume);
             queueMicrotask(() => {
               if (!active || !online) return fail();
               batch.stop();
@@ -262,8 +338,10 @@ export function createVerifiedProfileDirectory(
       const currentAuthority = authority;
       // Membership is stable: new subjects fill an open batch or a new one, and
       // evicted subjects leave membership but stay on the wire until their batch
-      // is rebuilt. A rebuilt batch keeps checked status until its replacement
-      // REQ responds; an incomplete response clears it for omitted keys.
+      // is rebuilt. A rebuilt batch asks again only for heads changed since its
+      // predecessor was live, plus full answers for its new subjects. It keeps
+      // checked status until its replacement REQ responds; an incomplete
+      // response clears it for omitted new keys.
       const assigned = new Set<string>();
       const open: Batch[] = [];
       for (const batch of batches) {
@@ -277,9 +355,17 @@ export function createVerifiedProfileDirectory(
       const unassigned = [...wanted.keys()].filter(
         (subject) => !assigned.has(subject),
       );
+      // Full pages get their own batch while there is room, so new subjects
+      // do not reissue the partial batches eviction left live.
+      const room = Math.min(
+        VERIFIED_PROFILE_MAX_SYNCS,
+        2 * Math.ceil(limit / VERIFIED_PROFILE_BATCH),
+      );
+      while (unassigned.length >= VERIFIED_PROFILE_BATCH && batches.size < room)
+        start(currentAuthority, unassigned.splice(0, VERIFIED_PROFILE_BATCH));
       for (const batch of open) {
         if (!unassigned.length) break;
-        batch.stop();
+        const resume = batch.stop();
         batches.delete(batch);
         start(
           currentAuthority,
@@ -291,6 +377,7 @@ export function createVerifiedProfileDirectory(
             ),
           ],
           batch.pending(),
+          resume,
         );
       }
       while (unassigned.length)
@@ -302,13 +389,22 @@ export function createVerifiedProfileDirectory(
       }
     });
   }
-  /** Drops the least recently ensured identities past the limit. */
-  function trim() {
+  /** Drops the least recently ensured unprotected identities first, then
+   * protected ones no view shows, then observed ones. */
+  function trim(protect = true) {
     const gone = new Set<string>();
-    for (const oldest of wanted) {
-      if (wanted.size - gone.size <= limit) break;
-      gone.add(oldest);
-    }
+    const tiers = protect
+      ? [
+          (subject: string) => !observed?.(subject) && !kept?.(subject),
+          (subject: string) => !observed?.(subject),
+          () => true,
+        ]
+      : [() => true];
+    for (const evictable of tiers)
+      for (const oldest of wanted) {
+        if (wanted.size - gone.size <= limit) break;
+        if (evictable(oldest)) gone.add(oldest);
+      }
     forget(gone);
   }
   /** Evicted identities leave membership, so a later ensure asks again. */
@@ -357,17 +453,28 @@ export function createVerifiedProfileDirectory(
     /** The current authority, or undefined while discovery disables marks. */
     authority: (): VerifiedProfileAuthority | undefined =>
       enabled ? authority : undefined,
+    discoveryReady: () =>
+      online && (discoveryFresh || (!readDiscovery && !authority)),
+    /** A replacement replay or queued publication still has newer evidence. */
+    hasUnpublishedHeads: () =>
+      accepted.size > 0 || [...batches].some((batch) => batch.pending()),
+    /** Completed current reads, including identities with no verified head. */
+    checked: (): ReadonlySet<string> =>
+      enabled && discoveryFresh ? new Set(checked) : new Set(),
     /** Whether a head is held for `subject`: its snapshot entry, or its absence
      * for an inactive or malformed head, is then the answer. */
     holds: (subject: string) => enabled && !!heads.peek(subject),
-    /** Up to `count` held heads, most recently ensured last, for the device mirror. */
-    heads: (count: number) =>
-      [...wanted.keys()]
-        .flatMap((subject) => {
-          const event = heads.peek(subject);
-          return event ? [event] : [];
-        })
-        .slice(-count),
+    /** Up to `count` held heads, least valued first, for the device mirror:
+     * protected identities last, the rest by least recent ensure. */
+    heads(count: number) {
+      const rest: RelayEvent[] = [];
+      const protectedHeads: RelayEvent[] = [];
+      for (const subject of wanted) {
+        const event = heads.peek(subject);
+        if (event) (kept?.(subject) ? protectedHeads : rest).push(event);
+      }
+      return [...rest, ...protectedHeads].slice(-count);
+    },
     /** Heads an earlier session saved, shown as cached until a sync answers.
      * Restored subjects are the least recently ensured. A subject a sync has
      * already answered keeps that answer, even after a disconnect, so a
@@ -386,11 +493,12 @@ export function createVerifiedProfileDirectory(
         wanted.delete(subject);
         wanted.add(subject);
       }
-      // Trim first: past the limit, the restored subjects go, and a restored
-      // head can never push out a head a sync already answered.
-      trim();
+      // Restored subjects only fill spare room, even if a view observes them.
+      // Entry trimming drops new disk subjects first, and byte admission below
+      // likewise cannot evict a head already in memory.
+      trim(false);
       let shown = false;
-      for (const { event } of restored) shown = accept(event) || shown;
+      for (const { event } of restored) shown = accept(event, true) || shown;
       schedule();
       if (shown) changed();
     },

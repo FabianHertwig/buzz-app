@@ -11,7 +11,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "../relay/session";
-import { keypair, message } from "../relay/testing";
+import { keypair, message, threadWindowQuery } from "../relay/testing";
 import { AttachmentImage } from "./AttachmentImage";
 import { MediaAttachment } from "./MediaAttachment";
 import { MediaReviewViewer } from "./MediaReviewViewer";
@@ -54,6 +54,8 @@ function setup(kind: "image" | "video", reduced = false) {
     },
   );
   const viewer = keypair();
+  const relay = keypair();
+  const scope = "https://relay.example";
   const attachment = { url: `https://fixture.test/${kind}`, kind };
   const root = message(viewer, "one", "Media", 1, [
     [
@@ -68,9 +70,16 @@ function setup(kind: "image" | "video", reduced = false) {
   });
   const owner = createRelaySession({
     viewer: viewer.pubkey,
-    relayAuthor: keypair().pubkey,
+    relayAuthor: relay.pubkey,
+    scope,
     media: (url) => url,
     async query(filters) {
+      const window = threadWindowQuery(
+        { relay, scope, viewer: viewer.pubkey },
+        filters,
+        [root],
+      );
+      if (window) return window;
       if (filters.some((filter) => filter.ids?.includes(root.id))) {
         await gate;
         return [root];

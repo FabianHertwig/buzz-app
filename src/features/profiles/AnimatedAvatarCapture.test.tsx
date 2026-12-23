@@ -116,7 +116,9 @@ it("uploads the poster and animation before applying the mobile-compatible URL",
   vi.mocked(capture.encodeAvatarAnimation).mockReturnValue(new Uint8Array([2]));
   const animationUpload = deferred<string>();
   vi.mocked(uploadAvatar)
-    .mockResolvedValueOnce("https://relay.example/poster.png")
+    .mockResolvedValueOnce(
+      "https://relay.example/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    )
     .mockReturnValueOnce(animationUpload.promise);
   const { apply } = mount();
   fireEvent.click(screen.getByRole("button", { name: "Start camera" }));
@@ -131,10 +133,12 @@ it("uploads the poster and animation before applying the mobile-compatible URL",
   ).toHaveAttribute("aria-disabled", "true");
   expect(apply).not.toHaveBeenCalled();
   await act(async () =>
-    animationUpload.resolve("https://relay.example/animation.png"),
+    animationUpload.resolve(
+      "https://relay.example/media/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    ),
   );
   expect(apply).toHaveBeenCalledWith(
-    "https://relay.example/poster.png#buzz-anim=https%3A%2F%2Frelay.example%2Fanimation.png",
+    "https://relay.example/media/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#buzz-anim=https%3A%2F%2Frelay.example%2Fmedia%2Fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   );
 });
 it("reports denied camera permission and allows retry", async () => {

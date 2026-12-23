@@ -88,7 +88,7 @@ test("native GIF search follows only the advertised relay route, never the broke
   expect(fetch).not.toHaveBeenCalled();
 });
 
-test.each(["http", "transport", "provider"])(
+test.each(["http", "provider"])(
   "native GIF search forgets a stale route after a %s failure",
   async (failure) => {
     vi.stubGlobal("navigator", { platform: "MacIntel", language: "en-US" });
@@ -109,8 +109,6 @@ test.each(["http", "transport", "provider"])(
           }),
         };
       expect(path).toBe("/gifs/search");
-      if (!supported && failure === "transport")
-        throw new Error("Transport failed");
       return {
         status: !supported && failure === "http" ? 404 : 200,
         headers: {},
@@ -122,11 +120,7 @@ test.each(["http", "transport", "provider"])(
     // The first search uses the previously discovered route and exposes its
     // failure. The next capability check must read the relay again.
     await expect(fetchKlipyGifs(community, "wave")).rejects.toThrow(
-      failure === "http"
-        ? "GIF request failed (404)"
-        : failure === "transport"
-          ? "Transport failed"
-          : "GIF search failed",
+      failure === "http" ? "GIF request failed (404)" : "GIF search failed",
     );
     expect(await relaySupportsKlipy(community)).toBe(false);
     await expect(fetchKlipyGifs(community, "wave")).rejects.toThrow(

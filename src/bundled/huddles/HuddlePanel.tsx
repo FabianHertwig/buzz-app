@@ -81,6 +81,8 @@ export function HuddlePanel({
       older={owner.older}
       retry={owner.retry}
       recover={owner.recover}
+      openThread={owner.openThread}
+      closeThread={owner.closeThread}
     />
   ) : (
     <p className="p-4 text-secondary">

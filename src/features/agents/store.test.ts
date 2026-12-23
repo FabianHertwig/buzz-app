@@ -1,11 +1,13 @@
-import { expect, it, vi } from "vitest";
+import { assert, expect, it, vi } from "vitest";
 import {
   OBJECT_LIMIT,
   sourceCompleted,
   sourceSignature,
   validateObject,
 } from "./attention";
-import { fileStore } from "./state";
+import { checkedWrite, objectAt, token } from "./attention-objects";
+import { attentionWakes } from "./attention-spend";
+import { fileStore, loadAgentStorage, MOVED_KEY } from "./state";
 import {
   STORAGE_KEY,
   TEAMS_KEY,
@@ -15,6 +17,8 @@ import {
   setAttention,
   removeRecord,
   splitLegacyRecords,
+  recordText,
+  withTimerOnto,
   writeRecord,
   writeTeams,
   type AgentRecord,
@@ -63,6 +67,49 @@ it("round-trips records and drops attention objects a reader would ignore", asyn
   // Fixing it moves it back to the attention it applies.
   const fixed = setAttention(read[pubkey] as AgentRecord, "watch/bad", null);
   expect(fixed.skipped).toEqual({});
+});
+
+it("skips a saved watch whose Interest is skipped, and saves it back as it was", async () => {
+  const storage = memoryStorage();
+  const watch = {
+    slug: "watch/tick",
+    value: {
+      type: "timer",
+      interest_id: "x",
+      prompt: "tick",
+      enabled: true,
+      interval_secs: 60,
+      armed_at: 1,
+      max_occurrences: null,
+      expires_at: null,
+    },
+    modifiedAt: 1,
+  };
+  storage.setItem(
+    recordKey(pubkey),
+    JSON.stringify({
+      ...record,
+      attention: {
+        "interest/x": {
+          slug: "interest/x",
+          value: { type: "interest" },
+          modifiedAt: 1,
+        },
+        "watch/tick": watch,
+      },
+    }),
+  );
+  const read = readRecords(storage)[pubkey] as AgentRecord;
+  expect(read.attention).toEqual({});
+  expect(read.skipped?.["watch/tick"]?.problem).toBe(
+    "Its Interest interest/x is skipped",
+  );
+  await writeRecord(storage, read);
+  expect(
+    JSON.parse(storage.getItem(recordKey(pubkey)) as string).attention[
+      "watch/tick"
+    ],
+  ).toEqual(watch);
 });
 
 it("keeps each agent's record under its own key and moves the old shared value", async () => {
@@ -155,6 +202,54 @@ it("skips objects over the count limit in slug order, and refuses to add more", 
   expect(() =>
     setAttention(read, "interest/new", { type: "interest", instructions: "x" }),
   ).toThrow(`at most ${OBJECT_LIMIT}`);
+});
+
+it("treats a schedule's days as a set when deciding it changed", () => {
+  const timer = {
+    type: "timer",
+    interest_id: "x",
+    prompt: "tick",
+    enabled: true,
+    schedule: { time: "09:00", days: ["mon", "tue"], time_zone: "UTC" },
+    armed_at: 0,
+    max_occurrences: null,
+    expires_at: null,
+  } as const;
+  const armed = setAttention(record, "watch/t", timer, 0);
+  // Overdue: due at the first Monday 09:00, now long past.
+  const state = armed.timers?.["watch/t"];
+  const later = 30 * 86_400;
+  // Another writer's order of days, or of the schedule's keys, is no change.
+  const reordered = {
+    ...timer,
+    schedule: { time_zone: "UTC", days: ["tue", "mon"], time: "09:00" },
+  } as const;
+  expect(
+    setAttention(armed, "watch/t", reordered, later).timers?.["watch/t"],
+  ).toEqual(state);
+  // Every day listed is the same as no days.
+  const daily = { ...timer, schedule: { time: "09:00", time_zone: "UTC" } };
+  const all = {
+    ...timer,
+    schedule: {
+      time: "09:00",
+      days: ["sun", "mon", "tue", "wed", "thu", "fri", "sat"],
+      time_zone: "UTC",
+    },
+  } as const;
+  const dailyArmed = setAttention(record, "watch/t", daily, 0);
+  expect(
+    setAttention(dailyArmed, "watch/t", all, later).timers?.["watch/t"],
+  ).toEqual(dailyArmed.timers?.["watch/t"]);
+  // A new time is a change: the next run moves after now.
+  expect(
+    setAttention(
+      armed,
+      "watch/t",
+      { ...timer, schedule: { ...timer.schedule, time: "10:00" } },
+      later,
+    ).timers?.["watch/t"]?.nextDue,
+  ).toBeGreaterThan(later);
 });
 
 it("keeps a timer's budget across edits; only a rearm moves its deadline", () => {
@@ -322,6 +417,57 @@ it("keeps a record saved since, when a late move from the old shared value lands
   await late;
   expect(readRecords(open())[pubkey]?.config).toEqual({ word: "newer" });
   expect(readRecords(second)[pubkey]?.config).toEqual({ word: "newer" });
+});
+
+it("keeps a pause or deletion saved by another copy when retrying a removal", async () => {
+  const { open } = sharedFiles();
+  const first = open();
+  const interest = setAttention(
+    record,
+    "interest/releases",
+    { type: "interest", instructions: "Check releases." },
+    1,
+  );
+  const watch = {
+    type: "event" as const,
+    interest_id: "releases",
+    enabled: true,
+    since: 1,
+    channels: "all" as const,
+    kinds: [9],
+  };
+  const starting = setAttention(
+    setAttention(interest, "watch/old", watch, 1),
+    "watch/keep",
+    watch,
+    1,
+  );
+  await writeRecord(first, starting);
+  const expected = await token(objectAt(starting, "watch/old", 2));
+  const removeWatch = async () => {
+    const local = readRecords(first)[pubkey];
+    assert(local, "Missing the first copy's settings");
+    const next = await checkedWrite(local, "watch/old", null, { expected }, 2);
+    await writeRecord(first, next);
+  };
+  await removeWatch();
+
+  const second = open();
+  const local = readRecords(second)[pubkey];
+  assert(local, "Missing the second copy's settings");
+  await writeRecord(
+    second,
+    setAttention(local, "watch/keep", { ...watch, enabled: false }, 3),
+  );
+  await removeWatch();
+  expect(readRecords(open())[pubkey]?.attention["watch/keep"]?.value).toEqual({
+    ...watch,
+    enabled: false,
+  });
+
+  await removeRecord(second, pubkey);
+  await removeWatch();
+  expect(await open().read(recordKey(pubkey))).toBeNull();
 });
 
 it("keeps source completion across reload and clears it when a source is edited", async () => {
@@ -596,6 +742,43 @@ it("stores paused-interest watches fail-closed and restores their exact settings
   );
 });
 
+it("keeps a scheduled timer's used runs when an older build rewrites the record", async () => {
+  const storage = memoryStorage();
+  const timer = {
+    type: "timer",
+    interest_id: "task",
+    prompt: "Daily recap",
+    enabled: true,
+    schedule: { time: "09:00", time_zone: "Australia/Hobart" },
+    armed_at: 1,
+    max_occurrences: 3,
+    expires_at: null,
+  } as const;
+  let saved = setAttention(
+    record,
+    "interest/task",
+    { type: "interest", instructions: "Recap the day." },
+    1,
+  );
+  saved = setAttention(saved, "watch/recap", timer, 1);
+  saved = {
+    ...saved,
+    timers: { "watch/recap": { armedAt: 1, nextDue: 90_000, used: 2 } },
+  };
+  await writeRecord(storage, saved);
+  const raw = JSON.parse(storage.getItem(recordKey(pubkey)) ?? "{}");
+  // An older build skips the timer it cannot read, keeps its value and drops
+  // the record's run state for it.
+  expect(
+    validateObject("watch/recap", raw.attention["watch/recap"].value),
+  ).toMatch(/Unknown field/);
+  delete raw.timers;
+  storage.setItem(recordKey(pubkey), JSON.stringify(raw));
+  const restored = readRecords(storage)[pubkey];
+  expect(restored?.timers).toEqual(saved.timers);
+  expect(restored?.attention["watch/recap"]?.value).toEqual(timer);
+});
+
 it("retains the original pause envelope when a child exceeds the supported object limit", async () => {
   const storage = memoryStorage();
   const value = {
@@ -833,3 +1016,151 @@ it("saves a model route beside the config, so older readers run their default", 
     JSON.parse(storage.getItem(recordKey(pubkey)) as string),
   ).not.toHaveProperty("modelRoute");
 });
+
+it("keeps the activity generation another copy saved while a conditional write was saving onto the record", async () => {
+  const pubkey = "a".repeat(64);
+  const key = recordKey(pubkey);
+  const files = new Map<string, string>();
+  let theirs: (() => void) | undefined;
+  const storage = fileStore(
+    new Map(),
+    async (name, value) => {
+      if (value === null) files.delete(name);
+      else files.set(name, value);
+    },
+    undefined,
+    async (name) => files.get(name) ?? null,
+    undefined,
+    async (name, value, expected) => {
+      theirs?.();
+      theirs = undefined;
+      if ((files.get(name) ?? null) !== expected)
+        return { status: "changed", current: files.get(name) ?? null };
+      files.set(name, value);
+      return { status: "saved" };
+    },
+  );
+  const record: AgentRecord = { pubkey, attention: {}, config: {} };
+  await writeRecord(storage, record);
+  expect(JSON.parse(files.get(key) ?? "{}").activityGeneration).toBeTruthy();
+  // Another copy saves the record, with a new generation, just before this
+  // write's first try lands.
+  theirs = () =>
+    files.set(
+      key,
+      JSON.stringify({
+        ...JSON.parse(files.get(key) ?? "{}"),
+        activityGeneration: "0123-abcd",
+      }),
+    );
+  await writeRecord(
+    storage,
+    { ...record, config: { name: "ours" } },
+    (_saved, value) => value,
+  );
+  expect(JSON.parse(files.get(key) ?? "{}")).toMatchObject({
+    config: { name: "ours" },
+    activityGeneration: "0123-abcd",
+  });
+});
+
+it.each([
+  ["can", "before it", "a new text", false],
+  ["can", "while it saves", "a new text", false],
+  ["can", "while it saves", "the same text", false],
+  ["can", "never", "", true],
+  ["can't", "while it saves", "the same text", false],
+  ["can't", "never", "", true],
+] as const)(
+  "shows history from before an older build replaced a record without its marker only when it did not, as a conditional save that %s read the record first carries the file it saves onto (%s, %s)",
+  async (reads, when, text, kept) => {
+    const pubkey = "a".repeat(64);
+    const key = recordKey(pubkey);
+    const timer = {
+      type: "timer",
+      interest_id: "default",
+      enabled: true,
+      prompt: "hourly",
+      interval_secs: 3600,
+      max_occurrences: 20,
+      armed_at: 1000,
+      expires_at: null,
+    } as const;
+    const base = setAttention(
+      setAttention(
+        { pubkey, attention: {}, config: {} },
+        "interest/default",
+        { type: "interest", instructions: "Check" },
+        1000,
+      ),
+      "watch/one",
+      timer,
+      1000,
+    );
+    const items = new Map([
+      [MOVED_KEY, "1"],
+      [key, recordText(base)],
+    ]);
+    // The files' identity of each write, as the native side gives it.
+    let version = "aaaa";
+    const replace = () => {
+      items.set(
+        key,
+        text === "the same text"
+          ? recordText(base)
+          : recordText({ ...base, config: { name: "theirs" } }),
+      );
+      version = "bbbb";
+    };
+    let replaced = false;
+    let unreadable = false;
+    const storage = await loadAgentStorage(memoryStorage(), {
+      load: async () => Object.fromEntries(items),
+      scan: async (prefix) =>
+        Object.fromEntries([...items].filter(([k]) => k.startsWith(prefix))),
+      entry: async (k) => {
+        if (unreadable && k === key) throw new Error("unreadable");
+        const value = items.get(k);
+        return value === undefined ? null : { value, version };
+      },
+      set: async (k, v) => {
+        if (v === null) items.delete(k);
+        else items.set(k, v);
+        if (k === key) version = crypto.randomUUID();
+      },
+      setIf: async (k, v, expected, expectedVersion) => {
+        if (when === "while it saves" && !replaced) {
+          replaced = true;
+          replace();
+        }
+        const current = items.get(k) ?? null;
+        if (
+          current !== expected ||
+          (expectedVersion != null && expectedVersion !== version)
+        )
+          return { status: "changed", current, version };
+        items.set(k, v);
+        version = "cccc";
+        return { status: "saved" };
+      },
+    });
+    const wakes = attentionWakes(storage, pubkey, () => 1_000_000_000_000);
+    const one = base.attention["watch/one"];
+    assert(one);
+    await wakes.activity(one, { event: "fired", wake: "before" });
+    expect(await wakes.recentActivity()).toHaveLength(1);
+    if (when === "before it") replace();
+    unreadable = reads === "can't";
+    await writeRecord(
+      storage,
+      setAttention(base, "watch/one", { ...timer, prompt: "updated" }, 1001),
+      (saved, draft) =>
+        withTimerOnto(saved, pubkey, "watch/one", draft) ?? false,
+    );
+    unreadable = false;
+    const saved = JSON.parse(items.get(key) ?? "{}");
+    expect(saved.attention["watch/one"].value.prompt).toBe("updated");
+    expect(saved.activityGeneration).toBe(kept ? "aaaa" : "bbbb");
+    expect(await wakes.recentActivity()).toHaveLength(kept ? 1 : 0);
+  },
+);

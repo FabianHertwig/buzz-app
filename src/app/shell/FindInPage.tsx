@@ -58,25 +58,113 @@ function registered(highlights: HighlightRegistry, name: string) {
  * already placed. So keep one registered highlight per name, change it in place
  * (which repaints the old ranges and the new), and give it fresh copies.
  */
-function paint(ranges: readonly Range[], active: number) {
+const paintedScopes = new Set<HTMLElement>();
+const FIND_LANDMARK = 'main, header, [role="dialog"]';
+
+function setHighlightScopes(next: ReadonlySet<HTMLElement>) {
+  for (const prev of [...paintedScopes]) {
+    if (!next.has(prev)) {
+      delete prev.dataset.findOnScreenScope;
+      paintedScopes.delete(prev);
+    }
+  }
+  for (const el of next) {
+    if (!paintedScopes.has(el)) {
+      el.dataset.findOnScreenScope = "";
+      paintedScopes.add(el);
+    }
+  }
+}
+function scopesForRanges(
+  root: Element,
+  ranges: readonly Range[],
+): Set<HTMLElement> {
+  const scopes = new Set<HTMLElement>();
+  if (!ranges.length) return scopes;
+  if (root !== document.body) {
+    scopes.add(root instanceof HTMLElement ? root : document.documentElement);
+    return scopes;
+  }
+  for (const range of ranges) {
+    if (range.collapsed) continue;
+    const node = range.startContainer;
+    const parent =
+      node instanceof Element ? node : (node.parentElement ?? null);
+    const landmark = parent?.closest<HTMLElement>(FIND_LANDMARK);
+    const scope =
+      landmark ?? (parent instanceof HTMLElement ? parent : document.body);
+    scopes.add(scope);
+  }
+  return scopes;
+}
+function paint(
+  root: Element,
+  ranges: readonly Range[],
+  active: number,
+): (Range | undefined)[] {
   // Without the Custom Highlight API the bar still counts and scrolls.
   const highlights = globalThis.CSS?.highlights;
-  if (!highlights) return;
+  if (!highlights) return [];
   // Highlight rules apply only while painting: any ::highlight rule makes
-  // Chromium compute highlight styles in every style recalc.
-  document.documentElement.dataset.findOnScreen = "";
+  // Chromium compute highlight styles in every style recalc. Scoping the CSS
+  // rule to the matched landmark(s) avoids invalidating the sidebar and chrome.
+  if (!("findOnScreen" in document.documentElement.dataset)) {
+    document.documentElement.dataset.findOnScreen = "";
+  }
+  setHighlightScopes(scopesForRanges(root, ranges));
   const matches = registered(highlights, MATCHES);
   const current = registered(highlights, ACTIVE);
   matches.clear();
   current.clear();
-  ranges.forEach((range, index) => {
+  return ranges.map((range, index) => {
     // A range whose text was removed has collapsed; there's nothing to paint.
-    if (!range.collapsed)
-      (index === active ? current : matches).add(range.cloneRange());
+    if (range.collapsed) return undefined;
+    const copy = range.cloneRange();
+    (index === active ? current : matches).add(copy);
+    return copy;
   });
 }
+function paintStep(
+  ranges: readonly Range[],
+  painted: (Range | undefined)[],
+  previous: number,
+  next: number,
+) {
+  const highlights = globalThis.CSS?.highlights;
+  if (!highlights) return;
+  if (!("findOnScreen" in document.documentElement.dataset)) {
+    document.documentElement.dataset.findOnScreen = "";
+  }
+  if (previous === next) return;
+  const matches = registered(highlights, MATCHES);
+  const current = registered(highlights, ACTIVE);
+  const oldActive = painted[previous];
+  if (oldActive) current.delete(oldActive);
+  const prevRange = ranges[previous];
+  if (prevRange && !prevRange.collapsed) {
+    // Fresh clone: older WebKit never paints a range moved between highlights.
+    const copy = prevRange.cloneRange();
+    matches.add(copy);
+    painted[previous] = copy;
+  } else {
+    painted[previous] = undefined;
+  }
+  const oldMatch = painted[next];
+  if (oldMatch) matches.delete(oldMatch);
+  const nextRange = ranges[next];
+  if (nextRange && !nextRange.collapsed) {
+    const copy = nextRange.cloneRange();
+    current.add(copy);
+    painted[next] = copy;
+  } else {
+    painted[next] = undefined;
+  }
+}
 function unpaint() {
-  delete document.documentElement.dataset.findOnScreen;
+  if ("findOnScreen" in document.documentElement.dataset) {
+    delete document.documentElement.dataset.findOnScreen;
+  }
+  setHighlightScopes(new Set());
   globalThis.CSS?.highlights?.delete(MATCHES);
   globalThis.CSS?.highlights?.delete(ACTIVE);
 }
@@ -93,27 +181,45 @@ function reveal(range: Range) {
   // jsdom lays out nothing and has no range geometry.
   if (!range.getBoundingClientRect)
     return parent?.scrollIntoView({ block: "center", inline: "nearest" });
+  const scrolling = document.scrollingElement;
+  let match: DOMRect | undefined;
   for (let element = parent; element; element = element.parentElement) {
+    const canScrollY = element.scrollHeight > element.clientHeight;
+    const canScrollX = element.scrollWidth > element.clientWidth;
+    if (!canScrollY && !canScrollX) continue;
     const box =
-      element === document.scrollingElement
+      element === scrolling
         ? { top: 0, left: 0 }
         : element.getBoundingClientRect();
-    const top = box.top + element.clientTop;
-    const left = box.left + element.clientLeft;
-    const match = range.getBoundingClientRect();
-    // Elements that don't scroll ignore these.
-    element.scrollTop += offset(
-      match.top,
-      match.bottom,
-      top,
-      top + element.clientHeight,
-    );
-    element.scrollLeft += offset(
-      match.left,
-      match.right,
-      left,
-      left + element.clientWidth,
-    );
+    match ??= range.getBoundingClientRect();
+    let moved = false;
+    if (canScrollY) {
+      const top = box.top + element.clientTop;
+      const dy = offset(
+        match.top,
+        match.bottom,
+        top,
+        top + element.clientHeight,
+      );
+      if (dy) {
+        element.scrollTop += dy;
+        moved = true;
+      }
+    }
+    if (canScrollX) {
+      const left = box.left + element.clientLeft;
+      const dx = offset(
+        match.left,
+        match.right,
+        left,
+        left + element.clientWidth,
+      );
+      if (dx) {
+        element.scrollLeft += dx;
+        moved = true;
+      }
+    }
+    if (moved) match = undefined;
   }
 }
 
@@ -136,27 +242,38 @@ export function FindInPage({
   const input = useRef<HTMLElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const ranges = useRef<Range[]>([]);
+  const painted = useRef<(Range | undefined)[]>([]);
   const active = useRef(0);
   const typing = useRef<ReturnType<typeof setTimeout>>(undefined);
   const latest = useRef({ root, query });
   latest.current = { root, query };
 
-  const show = useCallback((index: number, scroll: boolean) => {
-    const list = ranges.current;
-    active.current = list.length ? (index + list.length) % list.length : 0;
-    paint(list, active.current);
-    setCount({
-      active: active.current,
-      total: list.length,
-      query: latest.current.query.trim(),
-    });
-    const range = list[active.current];
-    if (scroll && range) reveal(range);
-  }, []);
+  const show = useCallback(
+    (index: number, scroll: boolean, repaintAll = false) => {
+      const list = ranges.current;
+      const previous = active.current;
+      active.current = list.length ? (index + list.length) % list.length : 0;
+      const scope = latest.current.root ?? document.body;
+      if (repaintAll || painted.current.length !== list.length) {
+        painted.current = paint(scope, list, active.current);
+      } else {
+        paintStep(list, painted.current, previous, active.current);
+      }
+      setCount({
+        active: active.current,
+        total: list.length,
+        query: latest.current.query.trim(),
+      });
+      const range = list[active.current];
+      if (scroll && range) reveal(range);
+    },
+    [],
+  );
   const close = useCallback(() => {
     const scope = latest.current.root;
     unpaint();
     ranges.current = [];
+    painted.current = [];
     setRoot(null);
     const focus = returnFocus.current;
     returnFocus.current = null;
@@ -180,7 +297,7 @@ export function FindInPage({
               range.compareBoundaryPoints(Range.START_TO_START, previous) >= 0,
           )
         : 0;
-      show(Math.max(next, 0), scroll);
+      show(Math.max(next, 0), scroll, true);
     },
     [close, show],
   );

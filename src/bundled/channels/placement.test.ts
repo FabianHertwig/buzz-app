@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
 import { setThreadPlacementPreference } from "../../features/messages/thread-preferences";
-import { canHoldInline, placeOpening } from "./placement";
+import { canHoldInline, placeLinkedThread, placeOpening } from "./placement";
 
 const open = { hasTab: false, canHold: true };
 const live = { kind: "panel", panel: { inline: false } } as const;
@@ -38,7 +38,7 @@ describe("placeOpening", () => {
 
   it("keeps a live panel, an existing tab and a view without dialogs as tabs", () => {
     setThreadPlacementPreference("inline");
-    // Huddles, Canvas and apps declare `inline: false`.
+    // Huddles and apps declare `inline: false`.
     expect(placeOpening(live, open)).toBe("tab");
     expect(
       placeOpening({ kind: "panel", panel: {} }, { ...open, hasTab: true }),
@@ -103,5 +103,59 @@ describe("canHoldInline", () => {
         { channelId: "alpha" },
       ),
     ).toBe(false);
+  });
+});
+
+describe("placeLinkedThread", () => {
+  const host = {
+    addressed: true,
+    channelId: "alpha",
+    composes: true,
+    threadsInPane: false,
+  };
+  const link = {
+    fromPane: false,
+    readable: true,
+    hasTab: false,
+    plain: false,
+    claimed: false,
+  };
+  afterEach(() => {
+    localStorage.clear();
+    setThreadPlacementPreference("side");
+  });
+
+  it("reads another conversation's thread over the one on screen under inline", () => {
+    setThreadPlacementPreference("inline");
+    expect(placeLinkedThread(host, link)).toBe("sheet");
+    // Its tab is selected instead: never inline and in a tab at once.
+    expect(placeLinkedThread(host, { ...link, hasTab: true })).toBe("tab");
+  });
+
+  it("goes to the link's conversation whenever a condition fails", () => {
+    setThreadPlacementPreference("inline");
+    for (const change of [
+      // The conversation on screen can't hold a thread sheet.
+      { addressed: false },
+      { composes: false },
+      { threadsInPane: true },
+      { channelId: undefined },
+    ])
+      expect(placeLinkedThread({ ...host, ...change }, link)).toBe("channel");
+    for (const change of [
+      // Chosen in the side pane; not joined, unconfirmed or a Solo chat; a
+      // top-level message with no replies; a page may claim the link.
+      { fromPane: true },
+      { readable: false },
+      { plain: true },
+      { claimed: true },
+    ])
+      expect(
+        placeLinkedThread(host, { ...link, ...change, hasTab: true }),
+      ).toBe("channel");
+    for (const setting of ["side", "main"] as const) {
+      setThreadPlacementPreference(setting);
+      expect(placeLinkedThread(host, link)).toBe("channel");
+    }
   });
 });

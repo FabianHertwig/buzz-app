@@ -3,8 +3,8 @@ import { ActivityNavigationProvider } from "./ActivityNavigation";
 import { PageNavigation } from "./PageNavigation";
 import {
   navigationOwner,
-  orderPages,
-  pagePlacement,
+  listsInSidebar,
+  pinnedPages,
   legacySidebarAvailable,
 } from "./presentation";
 import {
@@ -21,7 +21,6 @@ import {
 import { isApplePlatform } from "../../features/shortcuts/format";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import { SidebarIcon } from "../../shared/design-system/icons";
-import { Panel } from "../../shared/design-system/ui/Panel";
 import { isTauri } from "@tauri-apps/api/core";
 import type { SettingsCards } from "../../features/settings/service";
 import type { RegisteredPage } from "../../features/pages/service";
@@ -43,7 +42,16 @@ import type { Appearance } from "../../shared/theme/service";
 import { PageSearch, type SearchServices } from "./PageSearch";
 import { FindInPage } from "./FindInPage";
 import { BestieNavigationProvider } from "./BestieNavigation";
-import type { NavigationOpenOptions } from "../../features/navigation/controller";
+import type {
+  Navigation,
+  NavigationOpenOptions,
+} from "../../features/navigation/controller";
+import type { NavigationToolbarService } from "../../features/navigation/toolbar";
+import {
+  createToolbarRoom,
+  NavigationHistoryControls,
+  PluginNavigationControls,
+} from "./NavigationControls";
 import { PanelFrame } from "../../features/panels/PanelFrame";
 import { useRelayConnection } from "../../features/relay/react";
 import { macTitleBarDragHandlers } from "./title-bar";
@@ -86,12 +94,14 @@ function AppShellContent({
   joinReports,
   onInviteClose,
   settingsCards,
+  settingsOpen = false,
   federatedIdentity,
   accountActions,
   appearance,
   pluginRecommendations = 0,
   searchServices,
-  navigationControls,
+  navigation: navigationService,
+  navigationToolbar,
   onCommunitySelect,
   onOpenTarget,
   launchers,
@@ -99,6 +109,8 @@ function AppShellContent({
   companion,
   creationAction,
   creationInSidebar = true,
+  pluginPins,
+  allPlugins,
   children,
 }: {
   pages: readonly RegisteredPage[];
@@ -113,6 +125,10 @@ function AppShellContent({
   /** Centered modal frame below window chrome. */
   workspaceRef?: Ref<HTMLDivElement>;
   sidebar?: (pages: ReactNode, creationAction: ReactNode) => ReactNode;
+  /** Plugin ids pinned to the Plugins card, in order; undefined lists every page. */
+  pluginPins?: readonly string[] | undefined;
+  /** The Plugins card's last row, which opens every plugin. */
+  allPlugins?: ReactNode;
   sidebarAvailable?: boolean;
   communities: Communities;
   /** Unread for communities other than the selected one, on the switcher. */
@@ -124,13 +140,16 @@ function AppShellContent({
   joinReports?: JoinReports | undefined;
   onInviteClose?: ((requestId: string) => void) | undefined;
   settingsCards?: SettingsCards | undefined;
+  /** Settings is open over the shell. */
+  settingsOpen?: boolean;
   federatedIdentity?: FederatedIdentity | undefined;
   accountActions: AccountActionsService;
   appearance: Appearance;
   /** Managed plugin recommendations awaiting review, pointed out beside Plugins. */
   pluginRecommendations?: number;
   searchServices?: SearchServices;
-  navigationControls?: ReactNode;
+  navigation?: Navigation;
+  navigationToolbar?: NavigationToolbarService;
   onCommunitySelect?: (id: string | null) => void;
   /** Community menu destinations, opened through the host's navigation. */
   onOpenTarget?: (target: OpenTarget) => void;
@@ -149,6 +168,9 @@ function AppShellContent({
   const header = useRef<HTMLElement>(null);
   useToastClearance(header);
   const historyRef = useRef<HTMLDivElement>(null);
+  const pluginControlsRef = useRef<HTMLDivElement>(null);
+  const forwardRef = useRef<HTMLButtonElement>(null);
+  const [toolbarRoom] = useState(createToolbarRoom);
   const actionsRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -166,16 +188,31 @@ function AppShellContent({
         parseFloat(style.paddingLeft) -
         parseFloat(style.paddingRight);
       const searchStyle = getComputedStyle(search);
-      const controls =
-        history.offsetWidth +
-        actions.offsetWidth +
-        2 * parseFloat(style.columnGap);
+      const historyWidth = history.getBoundingClientRect().width;
+      const pluginWidth =
+        pluginControlsRef.current?.getBoundingClientRect().width ?? 0;
+      const rightWidth = actions.getBoundingClientRect().width;
+      const gaps = 2 * parseFloat(style.columnGap);
+      const searchMin = parseFloat(searchStyle.minWidth);
+      const buttonWidth =
+        forwardRef.current?.getBoundingClientRect().width ?? 0;
+      const controls = history.offsetWidth + actions.offsetWidth + gaps;
+      // Keep the existing title bar layout when no plugin controls are drawn.
+      const centeredControls = pluginWidth ? 2 * wing + gaps : controls;
       element.dataset.searchFluid = String(
-        available < controls + parseFloat(searchStyle.maxWidth),
+        available < centeredControls + parseFloat(searchStyle.maxWidth),
       );
       element.style.setProperty("--shell-header-wing", `${wing}px`);
-      element.dataset.searchWrapped = String(
-        available < controls + parseFloat(searchStyle.minWidth),
+      element.dataset.searchWrapped = String(available < controls + searchMin);
+      // Reserve Search's space even when it wraps: plugin controls use overflow
+      // rather than expanding into the room freed by Search's second row.
+      toolbarRoom.measure(
+        available -
+          (historyWidth - pluginWidth) -
+          rightWidth -
+          gaps -
+          searchMin,
+        buttonWidth,
       );
     };
     // Header wrapping resizes the workspace below it. Apply it outside resize
@@ -194,7 +231,7 @@ function AppShellContent({
       observer.disconnect();
       if (frame !== undefined) cancelAnimationFrame(frame);
     };
-  }, []);
+  }, [toolbarRoom]);
   const fillsWorkspace = workspace || selected === "settings";
   const [creationContainer, setCreationContainer] =
     useState<HTMLDivElement | null>(null);
@@ -266,12 +303,14 @@ function AppShellContent({
   // sidebar subtree instead of re-rendering every row on each click.
   const navigation = useMemo(() => {
     // Sidebars retain their documented app-link and creation slots.
-    const sidebarPages = orderPages(
-      pages.filter((page) => pagePlacement(page) === "sidebar"),
+    const sidebarPages = pinnedPages(
+      pages.filter(listsInSidebar),
+      pluginPins,
+      selected,
     );
     const content = sidebar
       ? sidebar(
-          sidebarPages.length > 0 && (
+          (sidebarPages.length > 0 || !!allPlugins) && (
             <nav aria-label="Pages" className="shell-pages">
               <PageNavigation
                 pages={sidebarPages}
@@ -279,36 +318,26 @@ function AppShellContent({
                 onSelect={onSelect}
                 previews
               />
+              {allPlugins}
             </nav>
           ),
           creationInNavigation ? <div ref={setCreationContainer} /> : null,
         )
       : null;
     return content;
-  }, [pages, selected, sidebar, onSelect, creationInNavigation]);
-  const dockPages = orderPages(
-    pages.filter((page) => page.primary && pagePlacement(page) !== "sidebar"),
-    "dock",
-  );
-  const selectedDockPage = dockPages.some((page) => page.key === owner);
-  return (
-    <div
-      data-shell-tone={tone}
-      className="shell-background flex h-dvh min-h-0 flex-col overflow-hidden text-ink"
-    >
-      {backdrop}
-      {/* biome-ignore lint/a11y/useValidAnchor: A skip link navigates to a real fragment; enhance focus without replacing the app route hash. */}
-      <a
-        href="#main-content"
-        onClick={(event) => {
-          // Focus intent is not a navigation visit and must not replace the route hash.
-          event.preventDefault();
-          document.getElementById("main-content")?.focus();
-        }}
-        className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:rounded-lg focus:bg-surface focus:p-3"
-      >
-        Skip to content
-      </a>
+  }, [
+    pages,
+    selected,
+    sidebar,
+    onSelect,
+    creationInNavigation,
+    pluginPins,
+    allPlugins,
+  ]);
+  // The header's chrome follows its own inputs, not each visit the shell
+  // renders for: a channel switch changes only the page and the sidebar.
+  const chrome = useMemo(
+    () => (
       <header
         ref={header}
         data-integrated-window-controls={
@@ -349,7 +378,19 @@ function AppShellContent({
               icon={<SidebarIcon aria-hidden="true" size={16} />}
             />
           )}
-          {navigationControls}
+          {navigationService && (
+            <NavigationHistoryControls
+              navigation={navigationService}
+              forwardRef={forwardRef}
+            />
+          )}
+          {navigationToolbar && (
+            <PluginNavigationControls
+              controls={navigationToolbar}
+              ref={pluginControlsRef}
+              room={toolbarRoom}
+            />
+          )}
         </div>
         <div ref={searchRef} className="shell-menu-search">
           <PageSearch
@@ -367,24 +408,6 @@ function AppShellContent({
         >
           <div className="shell-actions-fixed">
             {launchers}
-            <WindowControls />
-          </div>
-        </div>
-      </header>
-
-      <div className="shell-workspace">
-        <nav className="shell-side-dock" aria-label="Apps dock">
-          <div className="shell-dock-pages">
-            <PageNavigation
-              pages={dockPages}
-              selected={owner}
-              currentPage={selected}
-              onSelect={onSelect}
-              placement="dock"
-              previews
-            />
-          </div>
-          <div className="shell-community-switcher">
             <CommunityPicker
               communities={communities}
               unreads={communityUnreads}
@@ -404,14 +427,75 @@ function AppShellContent({
               communities={communities}
               accountActions={accountActions}
               settingsSelected={selected === "settings"}
+              settingsOpen={settingsOpen}
               appearance={appearance}
               pluginRecommendations={pluginRecommendations}
               onSettings={(section) =>
                 onSelect("settings", section ? { section } : undefined)
               }
             />
+            <WindowControls />
           </div>
-        </nav>
+        </div>
+      </header>
+    ),
+    [
+      hasNavigation,
+      collapsibleSidebar,
+      narrow,
+      toggleLabel,
+      visibleSidebar,
+      navigationService,
+      navigationToolbar,
+      toolbarRoom,
+      pages,
+      onSelect,
+      searchServices,
+      launchers,
+      communities,
+      communityUnreads,
+      invite,
+      joinVisit,
+      onJoin,
+      joinReports,
+      onInviteClose,
+      settingsCards,
+      federatedIdentity,
+      onCommunitySelect,
+      onOpenTarget,
+      switcherOpen,
+      accountActions,
+      selected,
+      settingsOpen,
+      appearance,
+      pluginRecommendations,
+    ],
+  );
+  const creation = useMemo(
+    () => creationAction?.(creationOpen, setCreationOpen, creationContainer),
+    [creationAction, creationOpen, creationContainer],
+  );
+  return (
+    <div
+      data-shell-tone={tone}
+      className="shell-background flex h-dvh min-h-0 flex-col overflow-hidden text-ink"
+    >
+      {backdrop}
+      {/* biome-ignore lint/a11y/useValidAnchor: A skip link navigates to a real fragment; enhance focus without replacing the app route hash. */}
+      <a
+        href="#main-content"
+        onClick={(event) => {
+          // Focus intent is not a navigation visit and must not replace the route hash.
+          event.preventDefault();
+          document.getElementById("main-content")?.focus();
+        }}
+        className="sr-only focus:not-sr-only focus:absolute focus:z-50 focus:rounded-lg focus:bg-surface focus:p-3"
+      >
+        Skip to content
+      </a>
+      {chrome}
+
+      <div className="shell-workspace">
         <div
           ref={workspaceRef}
           className="shell-dialog-frame"
@@ -421,81 +505,67 @@ function AppShellContent({
           className={`shell-body ${selected === "settings" ? "shell-body-settings" : ""}`}
         >
           <div className="relative flex min-h-0 min-w-0 flex-1">
-            <Panel as="div" joined>
-              <div className="shell-content">
-                <div
-                  id="shell-navigation"
-                  hidden={!hasNavigation}
-                  className="shell-navigation"
-                  data-sidebar-collapsible={
-                    (collapsibleSidebar && !narrow) || undefined
+            <div className="shell-content">
+              <div
+                id="shell-navigation"
+                hidden={!hasNavigation}
+                className="shell-navigation"
+                data-sidebar-collapsible={
+                  (collapsibleSidebar && !narrow) || undefined
+                }
+                data-sidebar-open={visibleSidebar || undefined}
+                aria-hidden={(collapsibleSidebar || narrow) && !visibleSidebar}
+                inert={(collapsibleSidebar || narrow) && !visibleSidebar}
+                data-expanded={navigationOpen}
+                onKeyDown={(event) => {
+                  if (
+                    event.key === "Escape" &&
+                    !event.shiftKey &&
+                    navigationOpen &&
+                    !event.defaultPrevented
+                  ) {
+                    // Closing the drawer consumes Escape, so it marks nothing read.
+                    event.preventDefault();
+                    setNavigationOpen(false);
+                    navigationToggle.current?.focus();
                   }
-                  data-sidebar-open={visibleSidebar || undefined}
-                  aria-hidden={
-                    (collapsibleSidebar || narrow) && !visibleSidebar
-                  }
-                  inert={(collapsibleSidebar || narrow) && !visibleSidebar}
-                  data-expanded={navigationOpen}
-                  onKeyDown={(event) => {
-                    if (
-                      event.key === "Escape" &&
-                      !event.shiftKey &&
-                      navigationOpen &&
-                      !event.defaultPrevented
-                    ) {
-                      // Closing the drawer consumes Escape, so it marks nothing read.
-                      event.preventDefault();
-                      setNavigationOpen(false);
-                      navigationToggle.current?.focus();
-                    }
-                  }}
-                >
-                  <div className="shell-navigation-content">{navigation}</div>
-                </div>
-                <main
-                  id="main-content"
-                  tabIndex={-1}
-                  className="min-h-0 min-w-0 flex-1"
-                >
-                  <Panel as="div" joined>
-                    <PanelFrame scope={connection.scope} companion={companion}>
-                      <div
-                        id={`shell-page-${owner}`}
-                        {...(selectedDockPage
-                          ? {
-                              role: "tabpanel",
-                              "data-focus-inset": "",
-                              "aria-labelledby": `shell-page-${owner}-tab`,
-                              tabIndex: 0,
-                            }
-                          : {})}
-                        className={
-                          fillsWorkspace
-                            ? "buzz-tabs-panel h-full min-h-0"
-                            : "buzz-tabs-panel h-full min-h-0 overflow-y-auto px-2 pt-10 pb-8 sm:px-4 sm:pt-14 sm:pb-10"
-                        }
-                      >
-                        <div
-                          className={
-                            fillsWorkspace
-                              ? "h-full min-h-0"
-                              : "mx-auto w-full max-w-4xl"
-                          }
-                        >
-                          <OpenCommunitySwitcher value={openSwitcher}>
-                            {children}
-                          </OpenCommunitySwitcher>
-                        </div>
-                      </div>
-                    </PanelFrame>
-                  </Panel>
-                </main>
+                }}
+              >
+                <div className="shell-navigation-content">{navigation}</div>
               </div>
-            </Panel>
+              <main
+                id="main-content"
+                tabIndex={-1}
+                className="min-h-0 min-w-0 flex-1"
+              >
+                <PanelFrame scope={connection.scope} companion={companion}>
+                  <div
+                    id={`shell-page-${owner}`}
+                    className={
+                      fillsWorkspace
+                        ? "buzz-tabs-panel h-full min-h-0"
+                        : "buzz-tabs-panel h-full min-h-0 overflow-y-auto px-2 pt-10 pb-8 sm:px-4 sm:pt-14 sm:pb-10"
+                    }
+                  >
+                    <div
+                      className={
+                        fillsWorkspace
+                          ? "h-full min-h-0"
+                          : "mx-auto w-full max-w-4xl"
+                      }
+                    >
+                      <OpenCommunitySwitcher value={openSwitcher}>
+                        {children}
+                      </OpenCommunitySwitcher>
+                    </div>
+                  </div>
+                </PanelFrame>
+              </main>
+            </div>
           </div>
         </div>
       </div>
-      {creationAction?.(creationOpen, setCreationOpen, creationContainer)}
+      {creation}
       {searchServices && (
         <>
           <MarkAllReadShortcut

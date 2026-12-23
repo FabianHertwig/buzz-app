@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkedWrite,
+  objectAt,
   interestIds,
   show,
   watchSummaries,
@@ -22,7 +23,13 @@ const channel = "0b8e2a3c-1d4f-4a5b-8c6d-7e8f9a0b1c2d";
 const NOW = 10_000;
 
 /** An agent's attention over one in-memory record, as the service builds it. */
-function agent(options: { classifier?: boolean; enabled?: boolean } = {}) {
+function agent(
+  options: {
+    classifier?: boolean;
+    enabled?: boolean;
+    spend?: AgentAttention["spend"];
+  } = {},
+) {
   let record: AgentRecord = {
     pubkey: "a".repeat(64),
     attention: {},
@@ -36,10 +43,16 @@ function agent(options: { classifier?: boolean; enabled?: boolean } = {}) {
     show: (slug, interest) => show(record, slug, now(), interest),
     interests: (search) => interestIds(record, search),
     watches: (filter = {}) => watchSummaries(record, filter, now()),
-    write: async (slug, value, write) => {
-      record = await checkedWrite(record, slug, value, write, now());
-      return show(record, slug, now());
+    wakes: () => ({ wakes: [] }),
+    cancelWake: (id) => {
+      throw new Error(`not-found: no wake ${id}`);
     },
+    write: async (slug, value, write) => {
+      const existed = objectAt(record, slug, now()) !== null;
+      record = await checkedWrite(record, slug, value, write, now());
+      return { ...(await show(record, slug, now())), existed };
+    },
+    ...(options.spend && { spend: options.spend }),
   };
   let id = 0;
   // The attention tools need nothing else of the client.
@@ -191,14 +204,14 @@ describe("the tool list", () => {
     );
     // Cleared ones say none apply now.
     expect(turnNote(client, "c")).toMatch(
-      /<owner-instructions source="acme.tasks">\nYour owner has no standing instructions for you in this conversation now\./,
+      /<owner-instructions source="acme.tasks">\nNo owner instructions now\./,
     );
     // A conversation without any, or a turn with none, says nothing of them.
     expect(turnNote(client, "d")).not.toContain("<owner-instructions");
     expect(turnNote(client)).not.toContain("<owner-instructions");
   });
 
-  it("has Janet's verbs, and always has the classifier fields", () => {
+  it("has Janet's verbs, then this device's wake verbs, and always has the classifier fields", () => {
     expect(ATTENTION_TOOLS.map((tool) => tool.name)).toEqual([
       "interest_set",
       "interest_show",
@@ -212,12 +225,31 @@ describe("the tool list", () => {
       "watch_rearm",
       "watch_show",
       "watch_list",
+      "wake_list",
+      "wake_cancel",
     ]);
     for (const name of ["watch_add", "watch_update"])
       expect(
         ATTENTION_TOOLS.find((tool) => tool.name === name)?.inputSchema
           .properties,
       ).toHaveProperty("classifier");
+  });
+
+  it("passes wake calls to the host, scoped, and reports its refusals", async () => {
+    const { api, call } = agent();
+    const cancel = vi.spyOn(api, "cancelWake");
+    const wakes = vi.spyOn(api, "wakes");
+    expect(
+      await call("wake_list", { interest: "triage", watch: "asks" }),
+    ).toEqual({
+      classifier: "unavailable",
+      wakes: [],
+    });
+    expect(wakes).toHaveBeenCalledWith({ interest: "triage", watch: "asks" });
+    await expect(
+      call("wake_cancel", { wake: "wake-1", interest: "triage" }),
+    ).rejects.toThrow(/not-found: no wake wake-1/);
+    expect(cancel).toHaveBeenCalledWith("wake-1", "triage");
   });
 
   it("refuses an attention call for a client whose host keeps no attention", async () => {
@@ -322,6 +354,50 @@ describe("the attention tools", () => {
       expected_state: interest.expected_state,
     });
     expect((await call("interest_list")).interests).toEqual([]);
+  });
+
+  it("says a remove succeeded, and a retried remove succeeds too", async () => {
+    const { call } = agent();
+    await call("interest_set", {
+      id: "triage",
+      instructions: "T.",
+      expected_state: ABSENT,
+    });
+    await call("watch_add", { ...asks, expected_state: ABSENT });
+    const watch = await call("watch_show", { id: "asks" });
+    const interest = await call("interest_show", { id: "triage" });
+    for (const result of ["removed", "absent"]) {
+      expect(
+        await call("watch_remove", {
+          id: "asks",
+          expected_state: watch.expected_state,
+        }),
+      ).toEqual({ classifier: "unavailable", result, expected_state: ABSENT });
+      expect(
+        await call("interest_remove", {
+          id: "triage",
+          expected_state: interest.expected_state,
+        }),
+      ).toEqual({ classifier: "unavailable", result, expected_state: ABSENT });
+    }
+    expect((await call("interest_list")).interests).toEqual([]);
+    // An id that never existed is absent, not removed.
+    expect(
+      (
+        await call("watch_remove", {
+          id: "asks2",
+          expected_state: watch.expected_state,
+        })
+      ).result,
+    ).toBe("absent");
+    // Only removing is forgiven: a stale token still cannot create.
+    await expect(
+      call("interest_set", {
+        id: "triage",
+        instructions: "T.",
+        expected_state: interest.expected_state,
+      }),
+    ).rejects.toThrow(/^conflict:/);
   });
 
   it("scopes watch writes to the Interest the agent works for", async () => {
@@ -480,6 +556,60 @@ describe("the attention tools", () => {
       used: 1,
       next_due: NOW + 121,
     });
+    const schedule = { time: "09:00", time_zone: "Australia/Hobart" };
+    for (const name of ["watch_update", "watch_rearm"])
+      await expect(
+        call(name, {
+          id: "nudge",
+          interval_secs: 120,
+          schedule,
+          expected_state: rearmed.expected_state,
+        }),
+      ).rejects.toThrow(/interval_secs or schedule, not both/);
+    // An agent's tools take IANA names only; an offset or a miscased name,
+    // which a local record may still hold, is refused.
+    for (const time_zone of ["+05:30", "australia/hobart", "us/eastern"])
+      await expect(
+        call("watch_update", {
+          id: "nudge",
+          schedule: { ...schedule, time_zone },
+          expected_state: rearmed.expected_state,
+        }),
+      ).rejects.toThrow(/IANA time zone name/);
+    const unchanged = await call("watch_show", { id: "nudge" });
+    expect(unchanged.expected_state).toBe(rearmed.expected_state);
+    expect(unchanged.object).toEqual(rearmed.object);
+    const daily = await call("watch_update", {
+      id: "nudge",
+      schedule,
+      expected_state: rearmed.expected_state,
+    });
+    expect(daily.object).toMatchObject({ schedule });
+    expect(daily.object).not.toHaveProperty("interval_secs");
+    expect(daily.object.used).toBe(1);
+    // At 13:47 in Hobart, a 09:00 schedule runs tomorrow; an edit to 17:00
+    // moves the pending run to today.
+    const evening = await call("watch_update", {
+      id: "nudge",
+      schedule: { ...schedule, time: "17:00" },
+      expected_state: daily.expected_state,
+    });
+    expect(daily.object.next_due - evening.object.next_due).toBe(16 * 3_600);
+    expect(evening.object.used).toBe(1);
+    // Armed for later, a schedule edit still waits for armed_at.
+    const later = NOW + 3 * 86_400;
+    const armed = await call("watch_rearm", {
+      id: "nudge",
+      at: later,
+      expected_state: evening.expected_state,
+    });
+    const edited = await call("watch_update", {
+      id: "nudge",
+      schedule,
+      expected_state: armed.expected_state,
+    });
+    expect(edited.object.next_due).toBeGreaterThan(later);
+    expect(edited.object.used).toBe(1);
   });
 
   it("accepts a timer budget and an event start sent as digits", async () => {
@@ -532,6 +662,63 @@ describe("the attention tools", () => {
     expect(await ids({ status: "disabled" })).toEqual(["quiet"]);
     expect(await ids({ type: "timer" })).toEqual([]);
     expect(await ids({ search: "Ask" })).toEqual(["asks"]);
+  });
+
+  it("reports each watch's last week, and an Interest's watches together", async () => {
+    const { call } = agent({
+      spend: async () => ({
+        since: 1,
+        wakes_since: 5,
+        watches: {
+          "watch/asks": { wakes: 40, cost_usd: 1.504, cost_turns: 3 },
+          "watch/daily": { wakes: 2, cost_usd: 0.254, cost_turns: 2 },
+          "watch/elsewhere": { wakes: 7 },
+        },
+        note: "Some cost is unknown.",
+      }),
+    });
+    for (const id of ["triage", "other"])
+      await call("interest_set", {
+        id,
+        instructions: "T.",
+        expected_state: ABSENT,
+      });
+    await call("watch_add", { ...asks, expected_state: ABSENT });
+    await call("watch_add", { ...asks, id: "quiet", expected_state: ABSENT });
+    await call("watch_add", {
+      id: "daily",
+      interest: "triage",
+      type: "timer",
+      prompt: "Check.",
+      interval_secs: 3600,
+      expected_state: ABSENT,
+    });
+    await call("watch_add", {
+      ...asks,
+      id: "elsewhere",
+      interest: "other",
+      expected_state: ABSENT,
+    });
+    expect(await call("watch_show", { id: "asks" })).toMatchObject({
+      last_7_days: { wakes: 40, cost_usd: 1.5, cost_turns: 3 },
+      last_7_days_wakes_since: 5,
+      last_7_days_note: "Some cost is unknown.",
+    });
+    const list = await call("watch_list", { interest: "triage" });
+    expect(
+      list.watches.map((w: { id: string; last_7_days: unknown }) => [
+        w.id,
+        w.last_7_days,
+      ]),
+    ).toEqual([
+      ["asks", { wakes: 40, cost_usd: 1.5, cost_turns: 3 }],
+      ["daily", { wakes: 2, cost_usd: 0.25, cost_turns: 2 }],
+      ["quiet", { wakes: 0 }],
+    ]);
+    // Summed before rounding: $1.758, not $1.50 + $0.25.
+    expect(await call("interest_show", { id: "triage" })).toMatchObject({
+      last_7_days: { wakes: 42, cost_usd: 1.76, cost_turns: 5 },
+    });
   });
 
   it("refuses every call once the owner turns attention off", async () => {

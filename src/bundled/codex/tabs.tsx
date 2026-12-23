@@ -87,16 +87,15 @@ import {
   type Config,
   type Model,
 } from "./config";
-import {
-  AppServer,
-  listModels,
-  voiceCatalog,
-  needsSignIn,
-  type Spawn,
-} from "./rpc";
+import { AppServer, listModels, voiceCatalog, type Spawn } from "./rpc";
 import type { CodexRuntime, SavedConversation, SessionView } from "./runtime";
-import type { CodexSetup } from "./setup";
-import { type CodexTranscript, readTranscript, TURN_LIMIT } from "./transcript";
+import { type CodexSetup, needsCodexSignIn } from "./setup";
+import {
+  type CodexTranscript,
+  type RolloutFiles,
+  readTranscript,
+  TURN_LIMIT,
+} from "./transcript";
 import { VoicePreview } from "./VoicePreview";
 import {
   discoverPreviews,
@@ -213,11 +212,18 @@ async function catalog(spawn: Spawn, signal: AbortSignal, host?: PreviewHost) {
     await rpc.close();
   };
   let detached = false;
+  // A provider with its own key isn't fixed by signing in to Codex.
+  let ownKey = false;
   try {
     signal.throwIfAborted();
     await rpc.open(spawn, defaults.workspace);
     signal.throwIfAborted();
-    if (await needsSignIn(rpc)) throw new Error(SIGN_IN_ERROR);
+    const { account, requiresOpenaiAuth } = await rpc.request<{
+      account: unknown;
+      requiresOpenaiAuth?: boolean;
+    }>("account/read");
+    ownKey = requiresOpenaiAuth === false;
+    if (!account && !ownKey) throw new Error(SIGN_IN_ERROR);
     const models = await listModels(rpc);
     // Optional voice RPCs must not hold text-model readiness.
     const voices = Promise.all([
@@ -250,6 +256,8 @@ async function catalog(spawn: Spawn, signal: AbortSignal, host?: PreviewHost) {
       .catch(() => undefined);
     detached = true;
     return { models, voices, previews };
+  } catch (error) {
+    throw !ownKey && needsCodexSignIn(error) ? new Error(SIGN_IN_ERROR) : error;
   } finally {
     if (!detached) await close();
   }
@@ -666,7 +674,7 @@ function CodexSignIn({
   disabled: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const { running, output } = useSyncExternalStore(
+  const { running, output, notice } = useSyncExternalStore(
     login.subscribe,
     login.snapshot,
   );
@@ -698,6 +706,11 @@ function CodexSignIn({
         }}
       >
         <section className="grid gap-2">
+          {step === "login" && notice && (
+            <p role="status" className="m-0">
+              {notice}
+            </p>
+          )}
           {step === "install" && (
             <p role="status" className="m-0">
               {checking && !running ? "Checking Codex…" : NOT_INSTALLED}
@@ -762,6 +775,7 @@ export function createTabs(
   provider: CodexProvider,
   runtime: CodexRuntime,
   spawn: Spawn,
+  files: RolloutFiles,
   setup: CodexSetup,
   binding: (
     agent: AgentKey,
@@ -918,7 +932,8 @@ export function createTabs(
     const handoff = useRef(false);
     // Setup's dialog and button leave once Codex is ready; focus they held
     // moves to the model field, not to the page. The field takes it once
-    // the models load, as it is disabled until then.
+    // the models load, as it is disabled until then. Its trigger can still be
+    // disabled when `checking` clears, and focus() skips a disabled control.
     useEffect(() => {
       const unfocused = () =>
         !document.activeElement || document.activeElement === document.body;
@@ -926,9 +941,21 @@ export function createTabs(
       else if (hadStep.current) handoff.current = unfocused();
       hadStep.current = Boolean(step);
       if (!handoff.current || checking) return;
-      handoff.current = false;
-      if (unfocused())
-        field.current?.querySelector<HTMLElement>('[role="combobox"]')?.focus();
+      const combobox =
+        field.current?.querySelector<HTMLButtonElement>('[role="combobox"]');
+      if (!combobox) return;
+      const take = () => {
+        if (combobox.disabled) return false;
+        handoff.current = false;
+        if (unfocused()) combobox.focus();
+        return true;
+      };
+      if (take()) return;
+      const enabled = new MutationObserver(() => {
+        if (take()) enabled.disconnect();
+      });
+      enabled.observe(combobox, { attributeFilter: ["disabled"] });
+      return () => enabled.disconnect();
     }, [step, checking]);
     if (bound)
       return (
@@ -1318,6 +1345,7 @@ export function createTabs(
             );
           const transcript = await readTranscript(
             spawn,
+            files,
             { agent: { key: agent.key, name: agent.name }, ...conversation },
             signal,
             (pubkey) => runtime.name(agent.key, pubkey),
@@ -1435,7 +1463,8 @@ export function createTabs(
           { key: agent.key, name: agent.name },
           place,
           signal,
-          readConfig(agent.config).scope === "community",
+          readConfig(agent.config).scope === "community" &&
+            !conversation?.invocation,
         ),
       (channelId) => runtime.channelLabel(agent.key, channelId),
       readConfig(agent.config).scope,
@@ -1582,7 +1611,6 @@ export function createTabs(
     save,
     settingsHost,
     settingsSection,
-    settingsContent,
   }: AgentViewProps<Config>) {
     const form = useId();
     const saved = readConfig(agent.config);
@@ -1954,7 +1982,6 @@ export function createTabs(
             />
           )}
         <AgentSaveButton form={form} saving={saving} disabled={!changed} />
-        {settingsSection !== "identity" && settingsContent}
       </form>
     );
   }

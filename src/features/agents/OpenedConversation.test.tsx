@@ -8,6 +8,64 @@ const conversation = { channelId: "channel", rootId: "root" };
 const recent: Row = { key: "recent", channelId: "other" };
 const found: Row = { key: "found", channelId: "channel", root: "root" };
 
+it("opens a saved invocation while parent, channel and community sessions exist", () => {
+  const invocation = {
+    ...conversation,
+    rootId: "invocation",
+    invocation: true,
+  } as const;
+  const desired = { key: "task", channelId: "channel", root: "invocation" };
+  const saved = [
+    { key: "community", channelId: "channel", community: true } as const,
+    { key: "channel", channelId: "channel" },
+    found,
+    desired,
+  ];
+  const { result } = renderHook(() => {
+    const { session, searching } = useOpenedSession(
+      saved,
+      invocation,
+      async () => undefined,
+      undefined,
+      "community",
+    );
+    return useOpenTranscript(invocation, (row: Row) => row.key, {
+      initial: session,
+      searching,
+      opening: 1,
+      done() {},
+    });
+  });
+  expect(result.current.open).toEqual(desired);
+});
+
+it("looks for an exact invocation in history without falling back to a shared session", async () => {
+  const invocation = {
+    ...conversation,
+    rootId: "invocation",
+    invocation: true,
+  } as const;
+  const lookup = vi.fn(async () => undefined);
+  const { result } = renderHook(() =>
+    useOpenedSession(
+      [
+        found,
+        { key: "community", channelId: "channel", community: true } as const,
+      ],
+      invocation,
+      lookup,
+      undefined,
+      "community",
+    ),
+  );
+  await act(async () => {});
+  expect(result.current).toEqual({});
+  expect(lookup).toHaveBeenCalledExactlyOnceWith(
+    { channelId: "channel", root: "invocation" },
+    expect.any(AbortSignal),
+  );
+});
+
 it("keeps the reader's choice when the opened conversation's lookup finishes later", async () => {
   let resolve: (row: Row) => void = () => {};
   const lookup = new Promise<Row>((done) => {

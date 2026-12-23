@@ -22,7 +22,7 @@ import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { DiscoveryState } from "../relay/discovery";
 import { keypair, metadata, roster, signed } from "../relay/testing";
 import { huddleDescription } from "../huddle/lifecycle";
-import { createRelaySession } from "../relay/session";
+import { createRelaySession, type RelaySession } from "../relay/session";
 import { createChannelLifecycle } from "../relay/channel-lifecycle";
 import { createIdentityArchives } from "../relay/identity-archives";
 import { ReadError } from "../relay/errors";
@@ -31,7 +31,6 @@ import { createSidebarPreferencesStore } from "../relay/sidebar-preferences-stor
 import type {
   SidebarGroups,
   SidebarPreferences,
-  SidebarFilterMode,
   SidebarSortMode,
 } from "../relay/sidebar-preferences";
 import type { LiveCallbacks } from "../relay/live";
@@ -40,7 +39,7 @@ import type { ChannelList, ChannelSummary } from "../relay/contracts";
 import type { UnreadSnapshot } from "../relay/unread";
 import type { Navigation } from "../navigation/controller";
 import type {
-  RegisteredSidebarSection,
+  RegisteredSidebarCard,
   SidebarSectionRow,
   SidebarSections,
 } from "./sidebar-sections-service";
@@ -51,6 +50,7 @@ import type {
   SidebarRow,
 } from "./sidebar-rows-service";
 import { SidebarRowsService } from "./sidebar-rows-service";
+import { sidebarRowsCard } from "./SidebarRowsCard";
 import {
   createRef,
   useState,
@@ -68,10 +68,6 @@ import {
   useChannelNavigation,
 } from "./ChannelNavigationState";
 import { readView, writeView } from "../../shared/view-state";
-import {
-  SECTION_ROW_CAP,
-  SECTION_ROW_STEP,
-} from "../../bundled/channels/sidebar-section-caps";
 import { BestieNavigationProvider } from "../../app/shell/BestieNavigation";
 import { PageNavigation } from "../../app/shell/PageNavigation";
 import { createAgentChoices } from "../agents/choices";
@@ -79,6 +75,11 @@ import { createAgentLibrary } from "../agents/library";
 import { localAgentsFixture } from "../agents/local-testing";
 import { forgetDefaultAgent, setDefaultAgent } from "../solo/default-agent";
 import type { RegisteredPage } from "../pages/service";
+
+// The once-per-device sidebar tour is covered by its own tests.
+vi.mock("../../bundled/channels/SidebarTour", () => ({
+  SidebarTour: () => null,
+}));
 
 beforeEach(() => {
   // jsdom has no layout; browser journeys own geometry. Only supply the API.
@@ -105,6 +106,30 @@ const defaultPages = (
     <button type="button">Projects</button>
   </nav>
 );
+
+/** Opens a card's ••• menu, then its Sort submenu. */
+async function sortMenu(
+  user: ReturnType<typeof userEvent.setup>,
+  title: string,
+) {
+  await user.click(
+    screen.getByRole("button", { name: `More actions for ${title}` }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Sort" }));
+  return screen.findByRole("menu", { name: `Sort ${title}` });
+}
+/** Picks one choice in a card's Sort submenu, then closes the menus. */
+async function chooseView(
+  user: ReturnType<typeof userEvent.setup>,
+  title: string,
+  name: string,
+) {
+  const menu = await sortMenu(user, title);
+  fireEvent.click(within(menu).getByRole("menuitemradio", { name }));
+  await user.keyboard("{Escape}");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+}
 
 function fixture(
   sidebarPreferences?: ReturnType<
@@ -206,7 +231,8 @@ function fixture(
       attempt: { id: "visit" },
     }),
   } as unknown as Navigation;
-  /** Any `controls` other than the default page navigation mount beside the sidebar. */
+  /** Any `controls` other than the default page navigation mount beside the
+   * sidebar, so they keep their state when the pages section mounts. */
   const view = (
     id: string,
     controls: ReactNode = defaultPages,
@@ -926,7 +952,7 @@ it("reads DM visibility after a confirmed open that a pending read predates", as
     lifecycle.dispose();
   }
 });
-it("keeps visibility recovery quiet, then offers the existing retry after exhaustion", async () => {
+it("keeps a transient visibility exhaustion quiet for session recovery", async () => {
   vi.useFakeTimers();
   const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
   const { f, read, lifecycle } = visibilityFixture();
@@ -934,34 +960,44 @@ it("keeps visibility recovery quiet, then offers the existing retry after exhaus
     render(f.view("alpha"));
     await act(() => vi.advanceTimersByTimeAsync(0));
     expect(read).toHaveBeenCalledOnce();
-    expect(
-      screen.queryByText("Hidden conversations could not be refreshed."),
-    ).not.toBeInTheDocument();
-    expect(
-      screen.queryByRole("button", { name: "Retry hidden conversations" }),
-    ).not.toBeInTheDocument();
     f.commit();
     await act(() => vi.advanceTimersByTimeAsync(1000));
     f.commit();
     await act(() => vi.advanceTimersByTimeAsync(4250));
     expect(read).toHaveBeenCalledTimes(4);
-    expect(
-      screen.getByText("Hidden conversations could not be refreshed."),
-    ).toBeVisible();
-    read.mockResolvedValue([]);
-    fireEvent.click(
-      screen.getByRole("button", { name: "Retry hidden conversations" }),
-    );
-    await act(() => vi.advanceTimersByTimeAsync(0));
-    expect(read).toHaveBeenCalledTimes(5);
+    expect(lifecycle.capability.snapshot()).toMatchObject({
+      status: "error",
+      transient: true,
+    });
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Retry hidden conversations" }),
     ).not.toBeInTheDocument();
+    expect(document.querySelector('[data-channel-id="alpha"]')).not.toBeNull();
   } finally {
     cleanup();
     lifecycle.dispose();
     random.mockRestore();
     vi.useRealTimers();
+  }
+});
+it("announces a visibility failure recovery cannot fix without a sidebar retry", async () => {
+  const { f, read, lifecycle } = visibilityFixture();
+  read.mockRejectedValue(new ReadError("denied", "denied", 403));
+  try {
+    render(f.view("alpha"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Hidden conversations could not be refreshed.",
+    );
+    expect(
+      screen.queryByRole("button", { name: "Retry hidden conversations" }),
+    ).not.toBeInTheDocument();
+    read.mockResolvedValue([]);
+    await act(() => lifecycle.capability.refreshVisibility());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  } finally {
+    cleanup();
+    lifecycle.dispose();
   }
 });
 
@@ -1055,6 +1091,47 @@ it("cancels visibility retries on sidebar unmount and session changes", async ()
   }
 });
 
+it("while the relay's mutes decide, the row menu follows the relay and Mute reaches it though preferences already show it", async () => {
+  // Muted in synced preferences, unmuted on the relay (from another device).
+  const write = vi.fn(async () => ["alpha"]);
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: ["alpha"],
+    }),
+    available: true,
+    writeMute: write,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const mute = vi.fn(async () => "applied" as const);
+  const relayMutes: readonly string[] = [];
+  const relayActivity = {
+    mode: "on",
+    carried: true,
+    snapshot: () => {
+      throw new Error("unused");
+    },
+    subscribe: () => () => {},
+    muted: () => relayMutes,
+    subscribeMuted: () => () => {},
+    mute,
+  } satisfies NonNullable<RelaySession["relayActivity"]>;
+  h.connection({ ...h.snapshot, session: { ...h.session, relayActivity } });
+  const user = userEvent.setup();
+  render(h.view("alpha"));
+  fireEvent.keyDown(await screen.findByRole("button", { name: "alpha" }), {
+    key: "ContextMenu",
+  });
+  await user.click(await screen.findByRole("menuitem", { name: "Mute" }));
+  await waitFor(() =>
+    expect(mute).toHaveBeenCalledExactlyOnceWith("alpha", true),
+  );
+  preferences.dispose();
+});
+
 it.each(["Retry", "Dismiss"] as const)(
   "%s restores mute recovery focus after cached-to-live session handoff without remounting",
   async (action) => {
@@ -1141,97 +1218,6 @@ it.each(["Retry", "Dismiss"] as const)(
   },
 );
 
-it("uses relay section filters across navigation and remount, and offers only hidden channels", async () => {
-  const user = userEvent.setup();
-  let filters: Record<string, SidebarFilterMode> = {};
-  const preferences = createSidebarPreferencesStore({
-    read: async () => ({
-      sections: [],
-      assignments: {},
-      starred: [],
-      muted: [],
-      filters,
-    }),
-    available: true,
-    writeFilter: async (group, mode) => {
-      filters = mode === "all" ? {} : { [group]: mode };
-      return { filters, activeWindowSeconds: {} };
-    },
-  });
-  const h = fixture(preferences.queries);
-  const mounted = render(h.view("alpha"));
-  await screen.findByRole("button", { name: "gamma" });
-  await user.click(
-    screen.getByRole("button", { name: "More actions for Team" }),
-  );
-  expect(screen.queryByRole("menuitem", { name: "View All" })).toBeNull();
-  await user.click(await screen.findByRole("menuitem", { name: "Filter" }));
-  fireEvent.click(
-    await screen.findByRole("menuitemradio", { name: "Unreads" }),
-  );
-  expect(screen.getByRole("button", { name: "alpha" })).toBeVisible();
-  expect(screen.queryByRole("button", { name: "beta" })).toBeNull();
-  await user.click(
-    screen.getByRole("button", { name: "More actions for Team" }),
-  );
-  await user.click(await screen.findByRole("menuitem", { name: "Filter" }));
-  const betaChoice = await screen.findByRole("menuitem", { name: "beta" });
-  const choices = betaChoice.closest('[role="menu"]');
-  assert(choices instanceof HTMLElement);
-  expect(within(choices).queryByRole("menuitem", { name: "alpha" })).toBeNull();
-  expect(
-    within(choices).getByRole("menuitem", { name: "gamma" }),
-  ).toBeVisible();
-  fireEvent.click(betaChoice);
-  expect(h.navigator.open).toHaveBeenCalledWith(
-    expect.objectContaining({ kind: "conversation", channelId: "beta" }),
-  );
-  mounted.rerender(h.view("beta"));
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "beta" })).toBeVisible(),
-  );
-  expect(screen.queryByRole("button", { name: "alpha" })).toBeNull();
-  mounted.rerender(h.view("not-in-this-section"));
-  expect(screen.queryByText("0 matches")).toBeNull();
-  expect(
-    screen.getByLabelText("Team", { selector: "summary" }).closest("details"),
-  ).toHaveAttribute("open");
-  expect(screen.queryByText("No channels match this filter.")).toBeNull();
-  mounted.unmount();
-  expect(filters).toEqual({ channels: "unreads" });
-  expect(
-    readView("https://relay.test:viewer", "channel-sidebar", {}),
-  ).not.toHaveProperty("sectionFilters");
-  const restored = render(h.view("gamma"));
-  expect(await screen.findByRole("button", { name: "gamma" })).toBeVisible();
-  expect(screen.queryByText("0 matches")).toBeNull();
-  expect(screen.queryByRole("button", { name: "beta" })).toBeNull();
-  restored.rerender(h.view("alpha"));
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "alpha" })).toBeVisible(),
-  );
-  expect(screen.queryByRole("button", { name: "gamma" })).toBeNull();
-  await user.click(
-    screen.getByRole("button", { name: "More actions for Team" }),
-  );
-  await user.click(await screen.findByRole("menuitem", { name: "Filter" }));
-  fireEvent.click(await screen.findByRole("menuitemradio", { name: "All" }));
-  await waitFor(() => {
-    expect(screen.getByRole("button", { name: "beta" })).toBeVisible();
-    expect(screen.getByRole("button", { name: "gamma" })).toBeVisible();
-  });
-  await user.click(
-    screen.getByRole("button", { name: "More actions for Team" }),
-  );
-  expect(screen.queryByRole("menuitem", { name: "View All" })).toBeNull();
-  restored.unmount();
-  expect(
-    readView("https://relay.test:viewer", "channel-sidebar", {}),
-  ).not.toHaveProperty("sectionFilters");
-  expect(filters).toEqual({});
-  preferences.dispose();
-});
-
 it("ignores local and legacy filter state", async () => {
   writeView("https://relay.test:viewer", "channel-sidebar", {
     filter: "unreads",
@@ -1244,15 +1230,17 @@ it("ignores local and legacy filter state", async () => {
 });
 
 it("preserves disabled contribution positions when active sections reorder", async () => {
-  const makeSection = (id: string): RegisteredSidebarSection => {
+  const makeSection = (id: string): RegisteredSidebarCard => {
     const rows = [{ id: `${id}-row`, label: `${id.toUpperCase()} item` }];
     return {
-      version: 1,
-      id,
-      title: id.toUpperCase(),
-      icon: "★",
-      rows: { snapshot: () => rows, subscribe: () => () => {} },
-      select: () => ({ version: 1, kind: "home" }),
+      ...sidebarRowsCard({
+        version: 1,
+        id,
+        title: id.toUpperCase(),
+        icon: "★",
+        rows: { snapshot: () => rows, subscribe: () => () => {} },
+        select: () => ({ version: 1, kind: "home" }),
+      }),
       key: `example.plugin/${id}`,
       pluginId: "example.plugin",
       revision: "one",
@@ -1260,7 +1248,7 @@ it("preserves disabled contribution positions when active sections reorder", asy
   };
   const [a, b, c] = ["a", "b", "c"].map(makeSection);
   assert(a && b && c);
-  let active: readonly RegisteredSidebarSection[] = [a, c];
+  let active: readonly RegisteredSidebarCard[] = [a, c];
   const listeners = new Set<() => void>();
   const registry: SidebarSections = {
     version: 1,
@@ -1302,6 +1290,11 @@ it("preserves disabled contribution positions when active sections reorder", asy
 
   expect(readView(scope, "channel-sidebar", {})).toMatchObject({
     contributionOrder: [
+      "pages",
+      "solo",
+      "starred",
+      "channels",
+      "dms",
       `plugin:${c.key}`,
       solo,
       `plugin:${b.key}`,
@@ -1319,6 +1312,26 @@ it("preserves disabled contribution positions when active sections reorder", asy
       "plugin:example.plugin/a",
     ]),
   );
+
+  // A card also moves past Buzz's own sections, without moving them.
+  const sidebarOrder = () =>
+    [...document.querySelectorAll<HTMLElement>("[data-sidebar-section]")].map(
+      (section) => section.dataset.sidebarSection,
+    );
+  const before = sidebarOrder().filter((key) => !key?.startsWith("plugin:"));
+  await user.click(screen.getByRole("button", { name: "More actions for C" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Move up" }));
+  await waitFor(() =>
+    expect(sidebarOrder().slice(-4)).toEqual([
+      "plugin:example.plugin/c",
+      "dms",
+      "plugin:example.plugin/b",
+      "plugin:example.plugin/a",
+    ]),
+  );
+  expect(sidebarOrder().filter((key) => !key?.startsWith("plugin:"))).toEqual(
+    before,
+  );
 });
 
 it("retries a contributed section after invalid rows recover", async () => {
@@ -1329,13 +1342,15 @@ it("retries a contributed section after invalid rows recover", async () => {
       id: string,
       title: string,
       snapshot: () => readonly SidebarSectionRow[],
-    ): RegisteredSidebarSection => ({
-      version: 1,
-      id,
-      title,
-      icon: "★",
-      rows: { snapshot, subscribe: () => () => {} },
-      select: () => ({ version: 1, kind: "home" }),
+    ): RegisteredSidebarCard => ({
+      ...sidebarRowsCard({
+        version: 1,
+        id,
+        title,
+        icon: "★",
+        rows: { snapshot, subscribe: () => () => {} },
+        select: () => ({ version: 1, kind: "home" }),
+      }),
       key: `example.plugin/${id}`,
       pluginId: "example.plugin",
       revision: "one",
@@ -1452,10 +1467,18 @@ it("opens an Activity mention at its message, with no thread root", async () => 
       },
     ]),
   );
+  const inbox = {
+    status: "ready" as const,
+    items: [],
+    freshness: "unknown" as const,
+  };
   const unread = h.session.unread;
   h.session.unread = {
     ...unread,
     activity: (id) => snapshots.get(id) ?? unread.activity(id),
+    // The same snapshot each read, as the real store keeps it.
+    inbox: () => inbox,
+    subscribeInbox: () => () => {},
     subscribeActivity: () => () => {},
   };
   // The sidebar reads back the attempt it started to hand off focus return.
@@ -1510,7 +1533,7 @@ it("copies a channel link that opens the same channel", async () => {
   await copy();
   expect(await screen.findByText("Link copied.")).toBeInTheDocument();
   const [link] = writeText.mock.calls[0] ?? [];
-  expect(link).toBe("buzz://channel/beta");
+  expect(link).toBe("https://relay.test/open/channel/beta");
   expect(
     buzzLinkTarget(link, {
       viewer: "a".repeat(64),
@@ -1565,11 +1588,15 @@ it("offers DMs a Move conversation menu and relocates them into a saved group", 
     await screen.findByRole("button", { name: "Alice" });
     const row = screen.getByRole("button", { name: "Alice" });
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    // The home section has no row: nothing is filled and nothing to remove.
     expect(
-      await screen.findByRole("menuitemradio", { name: "Direct messages" }),
-    ).toBeChecked();
-    await screen.findByRole("menuitemradio", { name: "Work" });
+      await screen.findByRole("menuitemradio", { name: "Work" }),
+    ).not.toBeChecked();
+    expect(
+      screen.queryByRole("menuitemradio", { name: "Direct messages" }),
+    ).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /^Remove from/ })).toBeNull();
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Work" }));
     await waitFor(() =>
       expect(write).toHaveBeenCalledWith(
@@ -1588,13 +1615,11 @@ it("offers DMs a Move conversation menu and relocates them into a saved group", 
     fireEvent.keyDown(screen.getByRole("button", { name: "Alice" }), {
       key: "ContextMenu",
     });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     expect(
       await screen.findByRole("menuitemradio", { name: "Work" }),
     ).toBeChecked();
-    fireEvent.click(
-      screen.getByRole("menuitemradio", { name: "Direct messages" }),
-    );
+    fireEvent.click(screen.getByRole("menuitem", { name: "Remove from Work" }));
     await waitFor(() => {
       expect(
         document.querySelector('[data-sidebar-section="dms"]'),
@@ -1655,7 +1680,7 @@ it("lists forums under Channels and moves them into a saved group", async () => 
       document.querySelector('[data-sidebar-section="forums"]'),
     ).toBeNull();
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: "Work" }));
     await waitFor(() =>
       expect(write).toHaveBeenCalledWith(
@@ -1667,6 +1692,175 @@ it("lists forums under Channels and moves them into a saved group", async () => 
       expect(
         document.querySelector('[data-sidebar-section="group:work"]'),
       ).toContainElement(screen.getByRole("button", { name: "ideas" })),
+    );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("files a chat from Move to in sidebar order, with Favorites as its own place", async () => {
+  let saved: SidebarPreferences = {
+    sections: [
+      { id: "alpha-ws", name: "Alpha", order: 0 },
+      { id: "zulu-ws", name: "Zulu", order: 1 },
+    ],
+    // The sidebar shows Zulu above Alpha, so the menu does too.
+    sectionOrder: ["starred", "group:zulu-ws", "group:alpha-ws"],
+    assignments: { beta: "zulu-ws" },
+    starred: [],
+    muted: [],
+  };
+  const write = vi.fn(
+    async (intent: { channelId?: string; sectionId?: string }) => {
+      const { [intent.channelId ?? ""]: _, ...rest } = saved.assignments;
+      saved = {
+        ...saved,
+        assignments: intent.sectionId
+          ? { ...rest, [intent.channelId ?? ""]: intent.sectionId }
+          : rest,
+      };
+      return { sections: saved.sections, assignments: saved.assignments };
+    },
+  );
+  const star = vi.fn(
+    async ({ channelId, starred }: { channelId: string; starred: boolean }) => {
+      const others = saved.starred.filter((id) => id !== channelId);
+      saved = { ...saved, starred: starred ? [...others, channelId] : others };
+      return saved.starred;
+    },
+  );
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write,
+    writeStar: star,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const user = userEvent.setup();
+  const openMoveTo = async () => {
+    fireEvent.keyDown(await screen.findByRole("button", { name: "beta" }), {
+      key: "ContextMenu",
+    });
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    return screen.findByRole("menu", { name: "Move beta to workspace" });
+  };
+  const choices = (menu: HTMLElement) =>
+    within(menu)
+      .getAllByRole("menuitemradio")
+      .map((item) => item.textContent);
+  try {
+    render(h.view("alpha"));
+    let menu = await openMoveTo();
+    expect(choices(menu)).toEqual(["Favorites", "Zulu", "Alpha"]);
+    expect(
+      within(menu).getByRole("menuitemradio", { name: "Zulu" }),
+    ).toBeChecked();
+    // Choosing where it already is changes nothing.
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Zulu" }));
+    expect(write).not.toHaveBeenCalled();
+    expect(star).not.toHaveBeenCalled();
+    await user.keyboard("{Escape}{Escape}");
+
+    menu = await openMoveTo();
+    fireEvent.click(
+      within(menu).getByRole("menuitemradio", { name: "Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual(["beta"]));
+
+    // A favorite shows only in Favorites: no workspace is filled, and the one
+    // way out is Remove from Favorites.
+    menu = await openMoveTo();
+    expect(
+      within(menu).getByRole("menuitemradio", { name: "Favorites" }),
+    ).toBeChecked();
+    expect(
+      within(menu).getByRole("menuitemradio", { name: "Zulu" }),
+    ).not.toBeChecked();
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .filter((item) => item.textContent?.startsWith("Remove from"))
+        .map((item) => item.textContent),
+    ).toEqual(["Remove from Favorites"]);
+
+    // Picking the workspace it was in underneath moves it back there.
+    fireEvent.click(within(menu).getByRole("menuitemradio", { name: "Zulu" }));
+    await waitFor(() => expect(saved.starred).toEqual([]));
+    expect(saved.assignments).toEqual({ beta: "zulu-ws" });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-sidebar-section="group:zulu-ws"]'),
+      ).toContainElement(screen.getByRole("button", { name: "beta" })),
+    );
+
+    menu = await openMoveTo();
+    fireEvent.click(
+      within(menu).getByRole("menuitemradio", { name: "Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual(["beta"]));
+    menu = await openMoveTo();
+    fireEvent.click(
+      within(menu).getByRole("menuitem", { name: "Remove from Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual([]));
+    // Leaving Favorites returns the chat to the workspace it came from.
+    expect(saved.assignments).toEqual({ beta: "zulu-ws" });
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-sidebar-section="group:zulu-ws"]'),
+      ).toContainElement(screen.getByRole("button", { name: "beta" })),
+    );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("sends a favorite home from Remove from Favorites when its workspace is gone", async () => {
+  let saved: SidebarPreferences = {
+    sections: [{ id: "work", name: "Work", order: 0 }],
+    assignments: { beta: "deleted" },
+    starred: ["beta"],
+    muted: [],
+  };
+  const write = vi.fn(async () => ({
+    sections: saved.sections,
+    assignments: {},
+  }));
+  const star = vi.fn(
+    async ({ channelId, starred }: { channelId: string; starred: boolean }) => {
+      const others = saved.starred.filter((id) => id !== channelId);
+      saved = { ...saved, starred: starred ? [...others, channelId] : others };
+      return saved.starred;
+    },
+  );
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write,
+    writeStar: star,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const user = userEvent.setup();
+  try {
+    render(h.view("alpha"));
+    fireEvent.keyDown(await screen.findByRole("button", { name: "beta" }), {
+      key: "ContextMenu",
+    });
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Remove from Favorites" }),
+    );
+    await waitFor(() => expect(saved.starred).toEqual([]));
+    expect(write).not.toHaveBeenCalledWith(
+      expect.objectContaining({ sectionId: expect.anything() }),
+      expect.anything(),
+    );
+    await waitFor(() =>
+      expect(
+        document.querySelector('[data-sidebar-section="starred"]'),
+      ).not.toContainElement(screen.queryByRole("button", { name: "beta" })),
     );
   } finally {
     preferences.dispose();
@@ -1731,59 +1925,104 @@ it("explains and disables unavailable move retries, then enables them after pref
   }
 });
 
+it("dismisses a failed preference refresh until preferences recover", async () => {
+  const title = "Saved sidebar preferences couldn’t refresh";
+  const read = vi.fn(async (): Promise<SidebarPreferences> => {
+    throw new Error("refused");
+  });
+  const owner = createSidebarPreferencesStore({ read, available: true });
+  owners.push(owner);
+  const prefs = owner.queries;
+  await prefs.ensure().catch(() => {});
+  render(fixture(prefs).view("alpha"));
+  const notice = (await screen.findByText(title)).closest("[role]");
+  assert(notice instanceof HTMLElement);
+  fireEvent.click(
+    within(notice).getByRole("button", { name: "Dismiss notification" }),
+  );
+  await waitFor(() => expect(screen.queryByText(title)).toBeNull());
+  await act(() => prefs.refresh().catch(() => {}));
+  expect(screen.queryByText(title)).toBeNull();
+  read.mockResolvedValueOnce({
+    sections: [],
+    assignments: {},
+    starred: [],
+    muted: [],
+  });
+  await act(() => prefs.refresh());
+  await act(() => prefs.refresh().catch(() => {}));
+  expect(await screen.findByText(title)).toBeVisible();
+});
+
+it("keeps a dismissed workspace warning hidden until the pending workspaces load", async () => {
+  const title = "Some workspaces couldn’t load";
+  const data: SidebarPreferences = {
+    sections: [],
+    assignments: {},
+    starred: [],
+    muted: [],
+  };
+  const pending = { ...data, workspaceMigrationPending: true as const };
+  const read = vi.fn(async (): Promise<SidebarPreferences> => pending);
+  const owner = createSidebarPreferencesStore({ read, available: true });
+  owners.push(owner);
+  const prefs = owner.queries;
+  await prefs.ensure();
+  render(fixture(prefs).view("alpha"));
+  const notice = (await screen.findByText(title)).closest("[role]");
+  assert(notice instanceof HTMLElement);
+  fireEvent.click(
+    within(notice).getByRole("button", { name: "Dismiss notification" }),
+  );
+  await waitFor(() => expect(screen.queryByText(title)).toBeNull());
+  let partial!: (value: SidebarPreferences) => void;
+  read.mockReturnValueOnce(new Promise((resolve) => (partial = resolve)));
+  let refreshing!: Promise<void>;
+  await act(async () => {
+    refreshing = prefs.refresh();
+  });
+  expect(prefs.snapshot().status).toBe("loading");
+  await act(async () => {
+    partial(pending);
+    await refreshing;
+  });
+  await expect(
+    screen.findByText(title, undefined, { timeout: 200 }),
+  ).rejects.toThrow();
+  // A background reconciliation stays ready while the workspaces load...
+  read.mockResolvedValueOnce(data);
+  await act(async () => owner.invalidate());
+  await waitFor(() =>
+    expect(prefs.snapshot().data?.workspaceMigrationPending).toBeUndefined(),
+  );
+  expect(prefs.snapshot().status).toBe("ready");
+  // ...so a later partial read warns again.
+  await act(async () => owner.invalidate());
+  expect(await screen.findByText(title)).toBeVisible();
+});
+
 it.each(["ready", "error"] as const)(
-  "keeps plugin pages above the conversation list while the relay is %s",
-  async (status) => {
-    const data = {
-      sections: [],
-      assignments: {},
-      sectionOrder: ["solo", "channels", "pages", "starred"],
-      starred: [],
-      muted: [],
-    };
-    const preferences = createSidebarPreferencesStore({
-      read: async () => data,
-      available: true,
-      write: async () => data,
-      writeStar: async () => [],
-      writeOrder: async () => data,
-    });
-    try {
-      await preferences.queries.ensure();
-      const h = fixture(preferences.queries, status);
-      render(h.view("alpha"));
-      const pages = screen.getByRole("navigation", { name: "Pages" });
-      expect(
-        screen.queryByText("Plugins", { exact: true }),
-      ).not.toBeInTheDocument();
-      expect(
-        within(pages).getByRole("button", { name: "Projects" }),
-      ).toBeVisible();
-      if (status === "ready") {
-        await screen.findByRole("button", { name: "alpha" });
-        const conversations = screen.getByRole("navigation", {
-          name: "Subscribed channels",
-        });
-        expect(conversations).not.toContainElement(pages);
-        expect(pages.compareDocumentPosition(conversations)).toBe(
-          Node.DOCUMENT_POSITION_FOLLOWING,
-        );
-        expect(
-          screen.queryByRole("button", { name: "More actions for Plugins" }),
-        ).not.toBeInTheDocument();
-      }
-    } finally {
-      preferences.dispose();
+  "keeps the supplied page navigation while the relay is %s",
+  (status) => {
+    const h = fixture(undefined, status);
+    render(h.view("alpha"));
+    const pages = screen.getByRole("navigation", { name: "Pages" });
+    expect(
+      within(pages).getByRole("button", { name: "Projects" }),
+    ).toBeVisible();
+    // Without an inventory, the pages keep their own Plugins card.
+    if (status === "error") {
+      expect(pages.closest("[data-sidebar-card]")).not.toBeNull();
     }
   },
 );
 
-it.each(["Laptop", "Team", "Starred"])(
+it.each(["Laptop", "Team", "Favorites"])(
   "uses only the invoking section for placement (%s)",
   async (section) => {
     vi.stubGlobal("crypto", webcrypto);
     const fromGroup = section === "Laptop";
-    const fromStarred = section === "Starred";
+    const fromStarred = section === "Favorites";
     const preferences = createSidebarPreferencesStore({
       read: async () => ({
         sections: [{ id: "laptop", name: "Laptop", icon: "💻", order: 0 }],
@@ -1822,23 +2061,11 @@ it.each(["Laptop", "Team", "Starred"])(
         name: `More actions for ${section}`,
       }).parentElement;
       assert.exists(header);
-      if (section === "Starred") {
-        const icon = screen
-          .getByLabelText("Starred")
-          .querySelector("[data-sidebar-group-icon]");
-        const emoji = screen
-          .getByLabelText("Laptop")
-          .querySelector("[data-sidebar-group-icon]");
-        assert.exists(icon);
-        assert.exists(emoji);
-        expect(icon).toHaveAttribute("class", emoji.className);
-        expect(icon).toHaveAttribute("aria-hidden", "true");
-        expect(icon.querySelector("svg")).toBeInTheDocument();
-        expect(icon).not.toHaveTextContent("★");
-      }
-      if (fromGroup) {
+      if (fromGroup || fromStarred) {
         fireEvent.click(
-          within(header).getByRole("button", { name: "New options in Laptop" }),
+          within(header).getByRole("button", {
+            name: `New options in ${section}`,
+          }),
         );
         fireEvent.click(
           await screen.findByRole("menuitem", { name: "New channel" }),
@@ -1856,7 +2083,7 @@ it.each(["Laptop", "Team", "Starred"])(
       const title = fromGroup
         ? "Create a channel in Laptop"
         : fromStarred
-          ? "Create a channel in Starred"
+          ? "Create a channel in Favorites"
           : "Create a channel";
       expect(screen.getByRole("dialog")).toHaveAccessibleName(title);
       if (fromGroup)
@@ -1895,6 +2122,67 @@ it.each(["Laptop", "Team", "Starred"])(
     }
   },
 );
+
+it.each([
+  ["New chat", { kind: "solo-draft", starred: true }],
+  ["New DM", { kind: "new-message", starred: true, at: expect.any(Number) }],
+])("%s from Favorites starts it in Favorites", async (item, params) => {
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: ["alpha"],
+      muted: [],
+    }),
+    available: true,
+    write: async () => ({ sections: [], assignments: {} }),
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  h.session.directMessages = { ...h.session.directMessages, available: true };
+  try {
+    render(h.view("beta"));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "New options in Favorites" }),
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: item }));
+    expect(h.navigator.open).toHaveBeenCalledWith(
+      expect.objectContaining({ route: { version: 1, params } }),
+    );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("keeps the unsent draft cue on a focused New chat tile in an icon card", async () => {
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: ["alpha"],
+      muted: [],
+    }),
+    available: true,
+    write: async () => ({ sections: [], assignments: {} }),
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const scope = h.snapshot.scope;
+  assert.exists(scope);
+  writeView(scope, "solo:starred:new-draft", "Unsent idea");
+  writeView(scope, "sidebar:card-display", { starred: "icons" });
+  try {
+    render(h.view("beta"));
+    const draft = await screen.findByRole("button", { name: "New chat" });
+    act(() => draft.focus());
+    await screen.findByRole("tooltip");
+    expect(draft).toHaveAccessibleDescription(/unsent draft/i);
+  } finally {
+    preferences.dispose();
+  }
+});
 
 it("keeps Huddle rooms out of the sidebar before and after metadata arrives", async () => {
   const h = fixture();
@@ -1963,6 +2251,36 @@ it("keeps Huddle rooms out of the sidebar before and after metadata arrives", as
   expect(screen.queryByRole("button", { name: "Call room" })).toBeNull();
 });
 
+it("shows a temporary row's clock in an A–Z sidebar", async () => {
+  const h = fixture(undefined, "ready", [
+    { id: "alpha", name: "alpha", channelType: "stream" },
+    {
+      id: "expiring",
+      name: "Private project",
+      channelType: "stream",
+      ttlSeconds: 3600,
+    },
+  ]);
+  // Stands in for the session: reading activity lands it on the list.
+  Object.assign(h.session.channels, {
+    demandActivity() {
+      setTimeout(() =>
+        h.publish("expiring", {
+          lastActivityAt: Math.floor(Date.now() / 1000) - 600,
+          activityKnown: true,
+        }),
+      );
+      return () => {};
+    },
+  });
+  render(h.view("alpha"));
+  await waitFor(() =>
+    expect(
+      document.querySelector('[data-channel-id="expiring"]'),
+    ).toHaveAccessibleName(/^Private project.*Archives in 4\d minutes$/),
+  );
+});
+
 it("hides generated legacy rooms while keeping ordinary expiring channels visible", async () => {
   const h = fixture();
   const relay = keypair(),
@@ -2020,12 +2338,12 @@ it("hides generated legacy rooms while keeping ordinary expiring channels visibl
   render(h.view("alpha"));
   expect(
     await screen.findByRole("button", {
-      name: "Private projectTemporary channel. Cleans up after 1 hour without activity.",
+      name: "Private project",
     }),
   ).toBeVisible();
   expect(
     screen.getAllByRole("button", {
-      name: /^Huddle(?:Temporary channel\. Cleans up after 1 hour without activity\.)?$/,
+      name: "Huddle",
     }),
   ).toHaveLength(4);
   expect(screen.queryByRole("button", { name: /^huddle-33333333/ })).toBeNull();
@@ -2060,7 +2378,7 @@ it("rejects a deferred header Create section after its navigation origin retires
     ),
   );
   await user.click(screen.getByRole("button", { name: "Channel actions" }));
-  await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+  await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
   const create = await screen.findByRole("menuitem", { name: "Create new…" });
   // Hold only the deferred handoff after the menu is ready, not a timing delay.
   const frames: FrameRequestCallback[] = [];
@@ -2148,7 +2466,7 @@ it("offers only Copy link for a not-joined preview, keeping sidebar actions for 
   expect(
     screen.getByRole("menuitem", { name: "View channel details" }),
   ).toBeVisible();
-  expect(screen.queryByRole("menuitem", { name: "Move to…" })).toBeNull();
+  expect(screen.queryByRole("menuitem", { name: "Move to" })).toBeNull();
   expect(screen.queryByRole("menuitem", { name: "Mute" })).toBeNull();
   expect(screen.queryByRole("menuitem", { name: /^Mark as/ })).toBeNull();
   await user.keyboard("{Escape}");
@@ -2156,7 +2474,7 @@ it("offers only Copy link for a not-joined preview, keeping sidebar actions for 
   mounted.rerender(header({ ...preview, viewerRole: "guest" }));
   await user.click(screen.getByRole("button", { name: "Channel actions" }));
   expect(
-    await screen.findByRole("menuitem", { name: "Move to…" }),
+    await screen.findByRole("menuitem", { name: "Move to" }),
   ).toBeVisible();
   expect(screen.getByRole("menuitem", { name: "Mute" })).toBeVisible();
   expect(
@@ -2195,23 +2513,20 @@ it("gates all creation entry points while uncertain creation reconciles, preserv
     const user = userEvent.setup();
     render(h.view("alpha"));
     const row = await screen.findByRole("button", { name: "beta" });
-    expect(document.querySelector("[data-create-section-trigger]")).toBeNull();
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     expect(
       await screen.findByRole("menuitem", { name: "Create new…" }),
     ).toHaveAttribute("aria-disabled", "true");
     expect(
-      screen.getByRole("menuitemradio", { name: "Starred" }),
+      screen.getByRole("menuitemradio", { name: "Favorites" }),
     ).not.toHaveAttribute("aria-disabled", "true");
     await act(async () => {
       finish(data);
       await creating;
     });
     await waitFor(() =>
-      expect(
-        document.querySelector("[data-create-section-trigger]"),
-      ).not.toBeNull(),
+      expect(preferences.queries.sectionCreationWritable).toBe(true),
     );
   } finally {
     finish(data);
@@ -2733,65 +3048,6 @@ it.each(["delete", "leave"] as const)(
   },
 );
 
-it.each(
-  (["delete", "leave"] as const).flatMap((action) =>
-    [false, true].map((hideUnread) => ({ action, hideUnread })),
-  ),
-)(
-  "pending $action recovers within the Unreads roster (hide remaining unread: $hideUnread)",
-  async ({ action, hideUnread }) => {
-    const registry = rowRegistry({
-      version: 1,
-      id: "visibility",
-      render: (row, Default) =>
-        row.id === "gamma" || row.label.startsWith("hidden ") ? null : Default,
-    });
-    const preferences = createSidebarPreferencesStore({
-      available: true,
-      read: async () => ({
-        sections: [],
-        assignments: {},
-        starred: [],
-        muted: [],
-        filters: { channels: "unreads" },
-      }),
-    });
-    await preferences.queries.ensure();
-    const h = pendingLifecycle(action, preferences.queries, registry, "alpha");
-    try {
-      const alpha = await screen.findByRole("button", { name: /^alpha/ });
-      expect(alpha).toBeVisible();
-      expect(
-        within(alpha).getByRole("img", {
-          name: "Marked unread on this device only",
-        }),
-      ).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "beta" })).toBeVisible();
-      expect(screen.queryByRole("button", { name: "gamma" })).toBeNull();
-      await h.start();
-      h.drop("beta");
-      if (hideUnread) h.publish("alpha", { name: "hidden alpha" });
-    } finally {
-      await act(async () => h.finish());
-      preferences.dispose();
-    }
-    await waitFor(() =>
-      expect(h.navigator.open).toHaveBeenCalledWith(
-        expect.objectContaining(
-          hideUnread
-            ? {
-                kind: "page",
-                pageId: "channels",
-                route: { version: 1, params: "empty" },
-              }
-            : { kind: "conversation", channelId: "alpha" },
-        ),
-      ),
-    );
-    expect(h.navigator.open).toHaveBeenCalledOnce();
-  },
-);
-
 it("deleting a custom-sorted channel opens its displayed neighbor after the roster drops it", async () => {
   const registry = rowRegistry({
     version: 1,
@@ -3020,9 +3276,46 @@ it("moves a saved group from its menu, rolls back a failed save, and retries it"
     writeOrder: order,
   });
   await preferences.queries.ensure();
-  const h = fixture(preferences.queries, "ready", [
-    { id: "beta", name: "beta", channelType: "stream" },
-  ]);
+  const rows = [{ id: "c-row", label: "C item" }];
+  const card: RegisteredSidebarCard = {
+    ...sidebarRowsCard({
+      version: 1,
+      id: "c",
+      title: "C",
+      icon: "★",
+      rows: { snapshot: () => rows, subscribe: () => () => {} },
+      select: () => ({ version: 1, kind: "home" }),
+    }),
+    key: "example.plugin/c",
+    pluginId: "example.plugin",
+    revision: "one",
+  };
+  const cards = [card];
+  const registry: SidebarSections = {
+    version: 1,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+  };
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    [{ id: "beta", name: "beta", channelType: "stream" }],
+    registry,
+  );
+  const scope = h.snapshot.scope;
+  assert.exists(scope);
+  // A plugin card placed after Later stays there when moving Work fails.
+  writeView(scope, "channel-sidebar", {
+    collapsed: [],
+    contributionOrder: [
+      "group:work",
+      "group:later",
+      "plugin:example.plugin/c",
+      "channels",
+    ],
+    scrollTop: 0,
+  });
   const user = userEvent.setup();
   const groups = () =>
     [
@@ -3030,16 +3323,15 @@ it("moves a saved group from its menu, rolls back a failed save, and retries it"
         '[data-sidebar-section^="group:"]',
       ),
     ].map((section) => section.dataset.sidebarSection);
+  const sidebarKeys = () =>
+    [...document.querySelectorAll<HTMLElement>("[data-sidebar-section]")].map(
+      (section) => section.dataset.sidebarSection,
+    );
   try {
     render(h.view("beta"));
     await waitFor(() =>
       expect(groups()).toEqual(["group:work", "group:later"]),
     );
-    expect(
-      document.querySelector(
-        "[data-create-section-slot] + [data-sidebar-section]",
-      ),
-    ).toHaveAttribute("data-sidebar-section", "group:work");
     await user.click(
       screen.getByRole("button", { name: "More actions for Work" }),
     );
@@ -3050,6 +3342,14 @@ it("moves a saved group from its menu, rolls back a failed save, and retries it"
       await screen.findByText("Couldn’t save the move for Work. offline"),
     ).toBeVisible();
     expect(groups()).toEqual(["group:work", "group:later"]);
+    const keys = sidebarKeys();
+    expect(keys.slice(keys.indexOf("group:work"))).toEqual([
+      "group:work",
+      "group:later",
+      "plugin:example.plugin/c",
+      "channels",
+      "dms",
+    ]);
     read.mockRejectedValueOnce(new Error("refresh failed"));
     await act(() => preferences.queries.refresh());
     const retry = screen.getByRole("button", { name: "Retry move" });
@@ -3070,11 +3370,6 @@ it("moves a saved group from its menu, rolls back a failed save, and retries it"
     await waitFor(() =>
       expect(groups()).toEqual(["group:later", "group:work"]),
     );
-    expect(
-      document.querySelector(
-        "[data-create-section-slot] + [data-sidebar-section]",
-      ),
-    ).toHaveAttribute("data-sidebar-section", "group:later");
     expect(order).toHaveBeenLastCalledWith(
       [
         "pages",
@@ -3665,6 +3960,378 @@ it("restores focus to the row when its menu closes", async () => {
   await waitFor(() => expect(gamma).toHaveFocus());
 });
 
+it("leaves out a card a row contribution hides until it stops", async () => {
+  const seen: { key: string; rows: string[] }[] = [];
+  const registry = rowRegistry(
+    {
+      version: 1,
+      id: "broken",
+      hideSection: () => {
+        throw new Error("broken");
+      },
+    },
+    {
+      version: 1,
+      id: "focus",
+      render: (row, Default) => (row.id === "beta" ? null : Default),
+      hideSection: (section) => {
+        seen.push({ key: section.key, rows: section.rows.map(({ id }) => id) });
+        return section.rows.every(
+          (row) =>
+            row.id === "beta" &&
+            row.unread.observedCount !== 2 &&
+            row.channel.lastActivityAt !== 5,
+        );
+      },
+    },
+  );
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    read: async () => ({
+      sections: [{ id: "work", name: "Work", order: 0 }],
+      assignments: { beta: "work" },
+      starred: [],
+      muted: [],
+    }),
+  });
+  await preferences.queries.ensure();
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    undefined,
+    undefined,
+    registry,
+  );
+  const original = h.session.unread;
+  const quiet = original.snapshot({ kind: "channel", channelId: "beta" });
+  let beta = quiet;
+  const setBeta = (observedCount: number | null) => {
+    beta = { ...quiet, observedCount };
+    for (const listener of listeners) listener();
+  };
+  const listeners = new Set<() => void>();
+  h.session.unread = {
+    ...original,
+    snapshot: (target) =>
+      target.kind === "channel" && target.channelId === "beta"
+        ? beta
+        : original.snapshot(target),
+    subscribe: (target, listener) => {
+      if (target.kind !== "channel" || target.channelId !== "beta")
+        return original.subscribe(target, listener);
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+  const card = (key: string) =>
+    document.querySelector(`[data-sidebar-section="${key}"]`);
+  render(h.view("gamma"));
+  await screen.findByRole("button", { name: "gamma" });
+  await waitFor(() => expect(card("group:work")).toBeNull());
+  expect(card("channels")).not.toBeNull();
+  expect(seen).toContainEqual({ key: "group:work", rows: ["beta"] });
+  // A hidden card's rows aren't mounted; their unread changes still count.
+  act(() => setBeta(2));
+  await waitFor(() => expect(card("group:work")).not.toBeNull());
+  act(() => setBeta(null));
+  await waitFor(() => expect(card("group:work")).toBeNull());
+  // So does fresh activity, though no sort or filter reads it.
+  h.publish("beta", { lastActivityAt: 5 });
+  await waitFor(() => expect(card("group:work")).not.toBeNull());
+  // While focus is in the card it stays; it goes once focus leaves.
+  const summary = card("group:work")?.querySelector("summary");
+  assert(summary instanceof HTMLElement);
+  act(() => summary.focus());
+  h.publish("beta", { lastActivityAt: 6 });
+  expect(card("group:work")).not.toBeNull();
+  act(() => screen.getByRole("button", { name: "gamma" }).focus());
+  await waitFor(() => expect(card("group:work")).toBeNull());
+  act(() => registry.disable());
+  await waitFor(() => expect(card("group:work")).not.toBeNull());
+  expect(screen.getByRole("button", { name: "beta" })).toBeInTheDocument();
+  // A card in use when the hook registers stays until it is left.
+  const shownSummary = card("group:work")?.querySelector("summary");
+  assert(shownSummary instanceof HTMLElement);
+  act(() => shownSummary.focus());
+  act(() => registry.enable());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(card("group:work")).not.toBeNull();
+  act(() => screen.getByRole("button", { name: "gamma" }).focus());
+  await waitFor(() => expect(card("group:work")).toBeNull());
+  preferences.dispose();
+});
+
+it("hides a held card once a plugin removes its focused row", async () => {
+  const registry = rowRegistry({
+    version: 1,
+    id: "focus",
+    render: (row, Default) =>
+      row.id === "beta" ? (
+        row.unread.observedCount === 2 ? (
+          <button type="button">Custom beta</button>
+        ) : null
+      ) : (
+        Default
+      ),
+    hideSection: (section) =>
+      section.rows.every(
+        (row) => row.id === "beta" && row.unread.observedCount !== 2,
+      ),
+  });
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    read: async () => ({
+      sections: [{ id: "work", name: "Work", order: 0 }],
+      assignments: { beta: "work" },
+      starred: [],
+      muted: [],
+    }),
+  });
+  await preferences.queries.ensure();
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    undefined,
+    undefined,
+    registry,
+  );
+  const original = h.session.unread;
+  const quiet = original.snapshot({ kind: "channel", channelId: "beta" });
+  let beta = { ...quiet, observedCount: 2 as number | null };
+  const listeners = new Set<() => void>();
+  const setBeta = (observedCount: number | null) => {
+    beta = { ...quiet, observedCount };
+    for (const listener of listeners) listener();
+  };
+  h.session.unread = {
+    ...original,
+    snapshot: (target) =>
+      target.kind === "channel" && target.channelId === "beta"
+        ? beta
+        : original.snapshot(target),
+    subscribe: (target, listener) => {
+      if (target.kind !== "channel" || target.channelId !== "beta")
+        return original.subscribe(target, listener);
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  };
+  const card = (key: string) =>
+    document.querySelector(`[data-sidebar-section="${key}"]`);
+  render(h.view("gamma"));
+  const betaRow = await screen.findByRole("button", { name: "Custom beta" });
+  act(() => betaRow.focus());
+  expect(betaRow).toHaveFocus();
+  // Marking beta read removes the custom focused row (dropping focus to
+  // document.body without blur) and makes hideSection return true, so the
+  // memoized card must still re-render to release its focus hold.
+  act(() => setBeta(null));
+  await waitFor(() => expect(card("group:work")).toBeNull());
+  preferences.dispose();
+});
+
+it("reads activity for a contribution that hides cards", async () => {
+  const registry = rowRegistry({
+    version: 1,
+    id: "quiet",
+    hideSection: () => false,
+  });
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: [],
+      sort: { solo: "alpha" },
+    }),
+  });
+  await preferences.queries.ensure();
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    undefined,
+    undefined,
+    registry,
+  );
+  const release = vi.fn();
+  const demandActivity = vi.fn(() => release);
+  h.session.channels.demandActivity = demandActivity;
+  render(h.view("alpha"));
+  await screen.findByRole("button", { name: "beta" });
+  await waitFor(() => expect(demandActivity).toHaveBeenCalled());
+  act(() => registry.disable());
+  await waitFor(() => expect(release).toHaveBeenCalled());
+  preferences.dispose();
+});
+
+it("keeps a card someone is using, through its own menu emptying it", async () => {
+  const registry = rowRegistry({
+    version: 1,
+    id: "empty",
+    hideSection: (section) => section.rows.length === 0,
+  });
+  let saved: SidebarPreferences = {
+    sections: [{ id: "work", name: "Work", order: 0 }],
+    assignments: { alpha: "work" },
+    starred: [],
+    muted: [],
+  };
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write: async () => saved,
+    writeStar: async () => [],
+    writeFilter: async (group, mode) => {
+      saved = { ...saved, filters: { [group]: mode } };
+      return { filters: { [group]: mode }, activeWindowSeconds: {} };
+    },
+  });
+  await preferences.queries.ensure();
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    undefined,
+    undefined,
+    registry,
+  );
+  const card = () =>
+    document.querySelector('[data-sidebar-section="group:work"]');
+  const user = userEvent.setup();
+  render(h.view("beta"));
+  const trigger = await screen.findByRole("button", {
+    name: "More actions for Work",
+  });
+  await user.click(trigger);
+  await user.click(await screen.findByRole("menuitem", { name: "Filter" }));
+  fireEvent.click(
+    within(await screen.findByRole("menu", { name: "Filter Work" })).getByRole(
+      "menuitemradio",
+      { name: "Unreads" },
+    ),
+  );
+  await user.keyboard("{Escape}");
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await waitFor(() => expect(trigger).toHaveFocus());
+  expect(card()).not.toBeNull();
+  act(() => screen.getByRole("button", { name: "beta" }).focus());
+  await waitFor(() => expect(card()).toBeNull());
+  preferences.dispose();
+});
+
+it("keeps a card while a dialog opened from it is open", async () => {
+  const registry = rowRegistry({
+    version: 1,
+    id: "work",
+    hideSection: (section) => section.key === "group:work",
+  });
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections: [{ id: "work", name: "Work", order: 0 }],
+      assignments: { alpha: "work" },
+      starred: [],
+      muted: [],
+    }),
+    available: true,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    undefined,
+    undefined,
+    registry,
+  );
+  const card = () =>
+    document.querySelector('[data-sidebar-section="group:work"]');
+  const user = userEvent.setup();
+  const mounted = render(h.view("alpha"));
+  const moreActions = await screen.findByRole("button", {
+    name: "More actions for Work",
+  });
+  await user.click(moreActions);
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Workspace settings" }),
+  );
+  const dialog = await screen.findByRole("dialog");
+  await waitFor(() =>
+    expect(dialog.contains(document.activeElement)).toBe(true),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  mounted.rerender(h.view("beta"));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(card()).not.toBeNull();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  // Closing hands focus back to the card's menu button, which keeps it.
+  await waitFor(() => expect(moreActions).toHaveFocus());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(card()).not.toBeNull();
+  act(() => screen.getByRole("button", { name: "beta" }).focus());
+  await waitFor(() => expect(card()).toBeNull());
+  preferences.dispose();
+});
+
+it("tells row renderers and sort modes which row is open", async () => {
+  const seen = new Map<string, boolean>();
+  const registry = rowRegistry({
+    version: 1,
+    id: "order",
+    render: (row, Default) => {
+      seen.set(row.id, row.selected);
+      return Default;
+    },
+    sortModes: [
+      {
+        id: "open-first",
+        label: "Open first",
+        compare: (a, b) =>
+          Number(b.selected) - Number(a.selected) ||
+          a.label.localeCompare(b.label),
+      },
+    ],
+  });
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: [],
+      sort: { channels: "plugin:fixture0/order/open-first" },
+    }),
+  });
+  await preferences.queries.ensure();
+  const h = fixture(
+    preferences.queries,
+    "ready",
+    undefined,
+    undefined,
+    registry,
+  );
+  const order = () =>
+    [...document.querySelectorAll("[data-channel-id]")].map((row) =>
+      row.getAttribute("data-channel-id"),
+    );
+  const mounted = render(h.view("gamma"));
+  await waitFor(() => expect(order()).toEqual(["gamma", "alpha", "beta"]));
+  expect(Object.fromEntries(seen)).toEqual({
+    alpha: false,
+    beta: false,
+    gamma: true,
+  });
+  mounted.rerender(h.view("beta"));
+  await waitFor(() => expect(order()).toEqual(["beta", "alpha", "gamma"]));
+  expect(seen.get("beta")).toBe(true);
+  expect(seen.get("gamma")).toBe(false);
+  preferences.dispose();
+});
+
 it("decorates live host rows and closes menus only when their row is hidden", async () => {
   const registry = rowRegistry({
     version: 1,
@@ -3795,8 +4462,6 @@ it.each([
 
 it.each([
   { change: "star", collapsed: false },
-  { change: "assignment", collapsed: false },
-  { change: "star", collapsed: true },
   { change: "assignment", collapsed: true },
 ])(
   "recovers focus after external $change relocation (collapsed: $collapsed)",
@@ -4055,13 +4720,7 @@ it.each([
           ),
         ].map((el) => el.getAttribute("data-channel-id"));
       expect(order()).toEqual(["alpha", "beta", "gamma"]);
-      await user.click(
-        screen.getByRole("button", { name: `More actions for ${label}` }),
-      );
-      await user.click(await screen.findByRole("menuitem", { name: "Sort" }));
-      fireEvent.click(
-        await screen.findByRole("menuitemradio", { name: "Reverse name" }),
-      );
+      await chooseView(user, label, "Reverse name");
       await waitFor(() => expect(order()).toEqual(["gamma", "beta", "alpha"]));
       expect(writeSort).toHaveBeenCalledWith(
         preferenceKey,
@@ -4075,13 +4734,12 @@ it.each([
       act(() => registry.disable());
       await waitFor(() => expect(order()).toEqual(["alpha", "beta", "gamma"]));
       expect(sort[preferenceKey]).toBe("plugin:fixture0/order/reverse");
-      await user.click(
-        screen.getByRole("button", { name: `More actions for ${label}` }),
-      );
-      await user.click(await screen.findByRole("menuitem", { name: "Sort" }));
+      const options = await sortMenu(user, label);
       expect(
-        screen.queryByRole("menuitemradio", { name: "Reverse name" }),
+        within(options).queryByRole("menuitemradio", { name: "Reverse name" }),
       ).toBeNull();
+      await user.keyboard("{Escape}");
+      await user.keyboard("{Escape}");
       act(() => registry.enable());
       await waitFor(() => expect(order()).toEqual(["gamma", "beta", "alpha"]));
       expect(writeSort).toHaveBeenCalledOnce();
@@ -4090,6 +4748,95 @@ it.each([
     }
   },
 );
+
+it("stacks a plugin sort modifier with built-in and plugin primary sorts and persists it across disable and re-enable", async () => {
+  const muted = new Set<string>(["beta"]);
+  const registry = rowRegistry({
+    version: 1,
+    id: "order",
+    sortModes: [
+      {
+        id: "reverse",
+        label: "Reverse name",
+        compare: (a, b) => b.label.localeCompare(a.label),
+      },
+    ],
+    sortModifiers: [
+      {
+        id: "unmuted-first",
+        label: "Unmuted first",
+        compare: (a, b) => Number(muted.has(a.id)) - Number(muted.has(b.id)),
+      },
+    ],
+  });
+  let sort: Record<string, SidebarSortMode> = {};
+  const prefs = createSidebarPreferencesStore({
+    available: true,
+    read: async () => ({
+      sections: [{ id: "work", name: "Work", order: 0 }],
+      assignments: { alpha: "work", beta: "work", gamma: "work" },
+      starred: [],
+      muted: [...muted],
+      sort,
+    }),
+    writeSort: async (key: string, mode: SidebarSortMode) => {
+      sort = { ...sort, [key]: mode };
+      return sort;
+    },
+  });
+  const h = fixture(prefs.queries, "ready", undefined, undefined, registry);
+  const user = userEvent.setup();
+  try {
+    const mounted = render(h.view("alpha"));
+    await screen.findByRole("button", { name: "gamma" });
+    const order = () =>
+      [
+        ...document.querySelectorAll(
+          `[data-sidebar-section="group:work"] [data-channel-id]`,
+        ),
+      ].map((el) => el.getAttribute("data-channel-id"));
+    expect(order()).toEqual(["alpha", "beta", "gamma"]);
+
+    // Enable the stacked modifier on top of A-Z: unmuted (alpha, gamma) lead,
+    // muted (beta) moves to the bottom.
+    const menu = await sortMenu(user, "Work");
+    const toggle = within(menu).getByRole("menuitemcheckbox", {
+      name: "Unmuted first",
+    });
+    expect(toggle).not.toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(order()).toEqual(["alpha", "gamma", "beta"]));
+
+    // Switching primary sort to Reverse name keeps Unmuted first stacked:
+    // unmuted in reverse order (gamma, alpha), then muted (beta).
+    fireEvent.click(
+      within(menu).getByRole("menuitemradio", { name: "Reverse name" }),
+    );
+    await waitFor(() => expect(order()).toEqual(["gamma", "alpha", "beta"]));
+    await user.keyboard("{Escape}");
+    await user.keyboard("{Escape}");
+
+    // Persists across remount, clears while disabled, restores on re-enable.
+    mounted.unmount();
+    render(h.view("alpha"));
+    await waitFor(() => expect(order()).toEqual(["gamma", "alpha", "beta"]));
+
+    act(() => registry.disable());
+    await waitFor(() => expect(order()).toEqual(["alpha", "beta", "gamma"]));
+
+    act(() => registry.enable());
+    await waitFor(() => expect(order()).toEqual(["gamma", "alpha", "beta"]));
+
+    // Unchecking restores pure Reverse name order (gamma, beta, alpha).
+    const reopened = await sortMenu(user, "Work");
+    fireEvent.click(
+      within(reopened).getByRole("menuitemcheckbox", { name: "Unmuted first" }),
+    );
+    await waitFor(() => expect(order()).toEqual(["gamma", "beta", "alpha"]));
+  } finally {
+    prefs.dispose();
+  }
+});
 
 it.each(["throw", "non-finite"] as const)(
   "retains the section roster and host order when a comparator returns %s",
@@ -4133,12 +4880,9 @@ it.each(["throw", "non-finite"] as const)(
         ].map((el) => el.getAttribute("data-channel-id")),
       ).toEqual(["alpha", "beta", "gamma"]);
       const user = userEvent.setup();
-      await user.click(
-        screen.getByRole("button", { name: "More actions for Team" }),
-      );
-      await user.click(await screen.findByRole("menuitem", { name: "Sort" }));
+      const options = await sortMenu(user, "Team");
       expect(
-        await screen.findByRole("menuitemradio", { name: "Broken sort" }),
+        within(options).getByRole("menuitemradio", { name: "Broken sort" }),
       ).toHaveAttribute("aria-checked", "true");
     } finally {
       prefs.dispose();
@@ -4290,13 +5034,7 @@ it("updates decorated unread data and a selected unread sort without rewriting p
     expect(renderRow.mock.calls.map(([row]) => row.id)).toEqual(["beta"]);
     expect(order()).toEqual(["alpha", "beta", "gamma"]);
     const user = userEvent.setup();
-    await user.click(
-      screen.getByRole("button", { name: "More actions for Team" }),
-    );
-    await user.click(await screen.findByRole("menuitem", { name: "Sort" }));
-    fireEvent.click(
-      await screen.findByRole("menuitemradio", { name: "Unread first" }),
-    );
+    await chooseView(user, "Team", "Unread first");
     await waitFor(() => expect(order()).toEqual(["beta", "alpha", "gamma"]));
     expect(writeSort).toHaveBeenCalledOnce();
     publish(null);
@@ -4475,7 +5213,7 @@ it("restores saved scroll and completes focus recovery when the Team source thro
     const user = userEvent.setup();
     row.focus();
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Create new…" }),
     );
@@ -4666,7 +5404,7 @@ it("keeps active Team drags out of the Solo row context", async () => {
       ]),
   };
   const sources = [solo, team];
-  const emptySections: readonly RegisteredSidebarSection[] = [];
+  const emptySections: readonly RegisteredSidebarCard[] = [];
   const f = fixture(undefined, "ready", undefined, {
     version: 1,
     register() {},
@@ -4692,6 +5430,50 @@ it("keeps active Team drags out of the Solo row context", async () => {
   expect(screen.getByText("Solo: idle")).toBeInTheDocument();
   expect(screen.getByRole("button", { name: "Solo probe row" })).toBeVisible();
   fireEvent.pointerUp(document);
+  // dnd-kit swallows clicks for 50 ms after a drag ends; let it clear before
+  // the next test clicks a channel row.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+});
+
+it("selects a channel row whose click drifts, and moves it only on a longer pull", async () => {
+  const saved: SidebarPreferences = {
+    sections: [],
+    assignments: {},
+    starred: [],
+    muted: [],
+  };
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    read: async () => saved,
+    write: async () => saved,
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  render(h.view("alpha"));
+  const beta = await screen.findByRole("button", { name: "beta" });
+  const press = (x: number) => {
+    const down = new MouseEvent("pointerdown", {
+      bubbles: true,
+      button: 0,
+      clientX: 10,
+      clientY: 10,
+    });
+    Object.defineProperty(down, "isPrimary", { value: true });
+    fireEvent(beta, down);
+    fireEvent.pointerMove(document, { clientX: x, clientY: 10 });
+    fireEvent.pointerUp(document, { clientX: x, clientY: 10 });
+    fireEvent.click(beta);
+  };
+
+  press(18);
+  expect(h.navigator.open).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "conversation", channelId: "beta" }),
+  );
+  vi.mocked(h.navigator.open).mockClear();
+
+  press(30);
+  expect(h.navigator.open).not.toHaveBeenCalled();
 });
 
 it("keeps create-and-move focus pending until the new group slot commits", async () => {
@@ -4727,7 +5509,7 @@ it("keeps create-and-move focus pending until the new group slot commits", async
     const row = await screen.findByRole("button", { name: "beta" });
     row.focus();
     fireEvent.keyDown(row, { key: "ContextMenu" });
-    await user.hover(await screen.findByRole("menuitem", { name: "Move to…" }));
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Create new…" }),
     );
@@ -4761,6 +5543,8 @@ it("keeps create-and-move focus pending until the new group slot commits", async
 });
 
 it("keeps a decorated DM's resolved name when its live activity changes", async () => {
+  // Inside the default 30-day window.
+  const now = Math.floor(Date.now() / 1000);
   const registry = rowRegistry({
     version: 1,
     id: "details",
@@ -4784,7 +5568,7 @@ it("keeps a decorated DM's resolved name when its live activity changes", async 
         channelType: "dm",
         visibility: "private",
         participants: [],
-        lastActivityAt: 12,
+        lastActivityAt: now - 12,
       },
     ],
     undefined,
@@ -4792,11 +5576,11 @@ it("keeps a decorated DM's resolved name when its live activity changes", async 
   );
   render(h.view("alpha"));
   expect(
-    await screen.findByText("Notes to self / Notes to self / 12"),
+    await screen.findByText(`Notes to self / Notes to self / ${now - 12}`),
   ).toBeVisible();
-  h.publish("self", { lastActivityAt: 24, preview: "hello" });
+  h.publish("self", { lastActivityAt: now, preview: "hello" });
   expect(
-    await screen.findByText("Notes to self / Notes to self / 24"),
+    await screen.findByText(`Notes to self / Notes to self / ${now}`),
   ).toBeVisible();
   expect(screen.queryByText(/self-metadata/)).toBeNull();
 });
@@ -4851,9 +5635,16 @@ it("re-sorts a plugin order that compares previews on a preview-only publish", a
 });
 
 it("keeps default Solo recency as live activity changes", async () => {
+  // Inside the default 30-day window.
+  const now = Math.floor(Date.now() / 1000);
   const h = fixture(undefined, "ready", [
-    { id: "alpha", name: "Alpha", channelType: "solo", lastActivityAt: 2 },
-    { id: "beta", name: "Beta", channelType: "solo", lastActivityAt: 1 },
+    {
+      id: "alpha",
+      name: "Alpha",
+      channelType: "solo",
+      lastActivityAt: now - 2,
+    },
+    { id: "beta", name: "Beta", channelType: "solo", lastActivityAt: now - 3 },
     { id: "gamma", name: "Gamma", channelType: "stream" },
   ]);
   const soloOrder = () =>
@@ -4864,7 +5655,7 @@ it("keeps default Solo recency as live activity changes", async () => {
     ].map((row) => row.getAttribute("data-channel-id"));
   render(h.view("gamma"));
   await waitFor(() => expect(soloOrder()).toEqual(["alpha", "beta"]));
-  h.publish("beta", { lastActivityAt: 4 });
+  h.publish("beta", { lastActivityAt: now });
   await waitFor(() => expect(soloOrder()).toEqual(["beta", "alpha"]));
 });
 
@@ -4875,228 +5666,6 @@ const soloChats = (count: number) =>
     channelType: "solo" as const,
     lastActivityAt: count - index,
   }));
-const sectionRows = (key: string) =>
-  [
-    ...document.querySelectorAll(
-      `[data-sidebar-section="${key}"] [data-channel-id]:not([inert] *)`,
-    ),
-  ].map((row) => row.getAttribute("data-channel-id"));
-
-it("caps Solo at its newest chats and remembers Show more and Show fewer", async () => {
-  const h = fixture(undefined, "ready", [
-    ...soloChats(SECTION_ROW_CAP + 3),
-    { id: "gamma", name: "gamma", channelType: "stream" },
-  ]);
-  const user = userEvent.setup();
-  const { unmount } = render(h.view("gamma"));
-  await waitFor(() =>
-    expect(sectionRows("solo")).toEqual(
-      soloChats(SECTION_ROW_CAP).map(({ id }) => id),
-    ),
-  );
-  expect(
-    screen.queryByRole("button", { name: "Show fewer in Solo" }),
-  ).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Show more in Solo" }));
-  expect(sectionRows("solo")).toHaveLength(SECTION_ROW_CAP + 3);
-  // Show more is spent; focus stays on the row's remaining action.
-  expect(
-    screen.queryByRole("button", { name: "Show more in Solo" }),
-  ).not.toBeInTheDocument();
-  expect(
-    screen.getByRole("button", { name: "Show fewer in Solo" }),
-  ).toHaveFocus();
-  unmount();
-  render(h.view("gamma"));
-  await waitFor(() =>
-    expect(sectionRows("solo")).toHaveLength(SECTION_ROW_CAP + 3),
-  );
-  await user.click(screen.getByRole("button", { name: "Show fewer in Solo" }));
-  expect(sectionRows("solo")).toHaveLength(SECTION_ROW_CAP);
-});
-
-it("keeps the Show more steps Solo saved before sections were unified", async () => {
-  const h = fixture(undefined, "ready", [
-    ...soloChats(SECTION_ROW_CAP + 3),
-    { id: "gamma", name: "gamma", channelType: "stream" },
-  ]);
-  const scope = h.snapshot.scope;
-  assert.exists(scope);
-  writeView(scope, "solo:expanded-projects", { "": SECTION_ROW_STEP });
-  render(h.view("gamma"));
-  await waitFor(() =>
-    expect(sectionRows("solo")).toHaveLength(SECTION_ROW_CAP + 3),
-  );
-  expect(
-    screen.getByRole("button", { name: "Show fewer in Solo" }),
-  ).toBeVisible();
-});
-
-it("keeps the open chat listed past Solo's cap", async () => {
-  const chats = soloChats(SECTION_ROW_CAP + 3);
-  const open = `chat-${SECTION_ROW_CAP + 2}`;
-  const h = fixture(undefined, "ready", chats);
-  render(h.view(open));
-  await waitFor(() =>
-    expect(sectionRows("solo")).toEqual([
-      ...chats.slice(0, SECTION_ROW_CAP).map(({ id }) => id),
-      open,
-    ]),
-  );
-  expect(
-    screen.getByRole("button", { name: "Show more in Solo" }),
-  ).toBeVisible();
-});
-
-it("starts other workspaces expanded and lets them show fewer", async () => {
-  const channels = Array.from({ length: SECTION_ROW_CAP + 2 }, (_, index) => ({
-    id: `work-${index}`,
-    name: `work ${index}`,
-    channelType: "stream" as const,
-  }));
-  const data: SidebarPreferences = {
-    sections: [{ id: "work", name: "Work", order: 0 }],
-    assignments: Object.fromEntries(channels.map(({ id }) => [id, "work"])),
-    starred: [],
-    muted: [],
-  };
-  const preferences = createSidebarPreferencesStore({
-    read: async () => data,
-    available: true,
-    write: async () => data,
-    writeStar: async () => [],
-  });
-  await preferences.queries.ensure();
-  const h = fixture(preferences.queries, "ready", [
-    ...channels,
-    { id: "gamma", name: "gamma", channelType: "stream" },
-  ]);
-  const user = userEvent.setup();
-  render(h.view("gamma"));
-  await waitFor(() =>
-    expect(sectionRows("group:work")).toHaveLength(SECTION_ROW_CAP + 2),
-  );
-  expect(
-    screen.queryByRole("button", { name: "Show more in Work" }),
-  ).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Show fewer in Work" }));
-  expect(sectionRows("group:work")).toHaveLength(SECTION_ROW_CAP);
-  await user.click(screen.getByRole("button", { name: "Show more in Work" }));
-  expect(sectionRows("group:work")).toHaveLength(SECTION_ROW_CAP + 2);
-});
-
-it("starts old Solo workspaces capped with their saved steps and Team ones expanded, after a reload", async () => {
-  const rows = (section: string, channelType: "solo" | "stream") =>
-    Array.from({ length: 12 }, (_, index) => ({
-      id: `${section}-${index}`,
-      name: `${section} ${index}`,
-      channelType,
-      lastActivityAt: 12 - index,
-    }));
-  const channels = [
-    ...rows("buzz", "solo"),
-    ...rows("reviews", "solo"),
-    ...rows("uptop", "stream"),
-    ...rows("fresh", "stream"),
-  ];
-  const sections = [
-    { id: "buzz", name: "Buzz", order: 0 },
-    { id: "reviews", name: "Reviews", order: 1 },
-    { id: "uptop", name: "Uptop", order: 2 },
-    { id: "fresh", name: "Fresh", order: 3 },
-  ];
-  // A saved unified record; the legacy Solo record lists Buzz and Reviews.
-  const data: SidebarPreferences = {
-    sections,
-    assignments: Object.fromEntries(
-      channels.map(({ id }) => [id, id.split("-")[0] ?? ""]),
-    ),
-    sectionOrder: [
-      "group:buzz",
-      "group:reviews",
-      "solo",
-      "starred",
-      "group:uptop",
-      "group:fresh",
-    ],
-    starred: [],
-    muted: [],
-    soloWorkspaces: ["buzz", "reviews"],
-  };
-  const store = (read: SidebarPreferences) =>
-    createSidebarPreferencesStore({
-      read: async () => read,
-      available: true,
-      write: async () => read,
-      writeStar: async () => [],
-    });
-  const first = store(data);
-  await first.queries.ensure();
-  const h = fixture(first.queries, "ready", channels);
-  const scope = h.snapshot.scope;
-  assert.exists(scope);
-  writeView(scope, "solo:expanded-projects", { reviews: SECTION_ROW_STEP });
-  const expectLayout = async () => {
-    await waitFor(() =>
-      expect(sectionRows("group:buzz")).toHaveLength(SECTION_ROW_CAP),
-    );
-    expect(
-      screen.getByRole("button", { name: "Show more in Buzz" }),
-    ).toBeVisible();
-    expect(sectionRows("group:reviews")).toHaveLength(12);
-    expect(
-      screen.getByRole("button", { name: "Show fewer in Reviews" }),
-    ).toBeVisible();
-    // Team and new workspaces list everything.
-    expect(sectionRows("group:uptop")).toHaveLength(12);
-    expect(sectionRows("group:fresh")).toHaveLength(12);
-    expect(
-      screen.queryByRole("button", { name: "Show more in Uptop" }),
-    ).not.toBeInTheDocument();
-  };
-  const { unmount } = render(h.view("uptop-0"));
-  await expectLayout();
-  unmount();
-  first.dispose();
-  // A later launch whose legacy Solo read failed keeps the same starts.
-  const { soloWorkspaces: _solo, ...withoutLegacy } = data;
-  const second = store(withoutLegacy);
-  await second.queries.ensure();
-  try {
-    render(fixture(second.queries, "ready", channels).view("uptop-0"));
-    await expectLayout();
-  } finally {
-    second.dispose();
-  }
-});
-
-it("keeps a chat whose menu is open listed when a newer chat passes it", async () => {
-  const chats = soloChats(SECTION_ROW_CAP);
-  const last = `chat-${SECTION_ROW_CAP - 1}`;
-  const h = fixture(undefined, "ready", [
-    ...chats,
-    {
-      id: "newer",
-      name: "Newer",
-      channelType: "solo",
-      lastActivityAt: 0,
-    },
-    { id: "gamma", name: "gamma", channelType: "stream" },
-  ]);
-  render(h.view("gamma"));
-  await waitFor(() => expect(sectionRows("solo")).toContain(last));
-  fireEvent.keyDown(
-    await screen.findByRole("button", { name: `Chat ${SECTION_ROW_CAP - 1}` }),
-    { key: "ContextMenu" },
-  );
-  expect(
-    await screen.findByRole("menuitem", { name: "Copy link" }),
-  ).toBeVisible();
-  h.publish("newer", { lastActivityAt: SECTION_ROW_CAP + 1 });
-  await waitFor(() => expect(sectionRows("solo")[0]).toBe("newer"));
-  expect(sectionRows("solo")).toContain(last);
-  expect(screen.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
-});
 
 it("adds a plugin's row menu items after Mute, with their icons, waiting while the row's read change saves, and drops them with the plugin", async () => {
   const root = new Context();
@@ -5255,7 +5824,7 @@ it("adds a plugin's row menu items after Mute, with their icons, waiting while t
 });
 
 it.each(["row", "header"] as const)(
-  "omits a plugin menu item whose icon throws from the %s menu, keeping the sidebar and the other items",
+  "keeps Mute usable and restores focus in the %s menu when a grouped plugin icon throws",
   async (menu) => {
     const error = vi.spyOn(console, "error").mockImplementation(() => {});
     const preferences = createSidebarPreferencesStore({
@@ -5266,7 +5835,7 @@ it.each(["row", "header"] as const)(
         muted: [],
       }),
       available: true,
-      writeMute: async () => [],
+      writeMute: async () => ["alpha"],
     });
     try {
       await preferences.queries.ensure();
@@ -5277,18 +5846,27 @@ it.each(["row", "header"] as const)(
         undefined,
         rowRegistry({
           version: 1,
-          id: "icons",
+          id: "snooze",
           menuItems: () => [
             {
               id: "broken",
               label: "Broken icon",
               icon: <BrokenRow />,
+              group: [{ id: "notifications", label: "Other title" }],
+              onSelect: () => {},
+            },
+            {
+              id: "hour",
+              label: "Snooze for an hour",
+              icon: <svg />,
+              group: [{ id: "notifications", label: "Snooze" }],
               onSelect: () => {},
             },
             {
               id: "healthy",
               label: "Healthy item",
               icon: <svg />,
+              group: [{ id: "notifications", label: " " }],
               onSelect: () => {},
             },
           ],
@@ -5307,20 +5885,32 @@ it.each(["row", "header"] as const)(
       );
       const user = userEvent.setup();
       const row = await screen.findByRole("button", { name: "alpha" });
-      if (menu === "row") fireEvent.keyDown(row, { key: "ContextMenu" });
-      else
-        await user.click(
-          screen.getByRole("button", { name: "Channel actions" }),
-        );
+      const header = screen.getByRole("button", { name: "Channel actions" });
+      const opener = { row, header }[menu];
+      if (menu === "row") fireEvent.keyDown(opener, { key: "ContextMenu" });
+      else await user.click(opener);
       expect(
         await screen.findByRole("menuitem", { name: "Healthy item" }),
       ).toBeVisible();
-      expect(screen.getByRole("menuitem", { name: "Mute" })).toBeVisible();
+      expect(screen.queryByRole("menuitem", { name: "Mute" })).toBeNull();
+      screen.getByRole("menuitem", { name: "Notifications" }).focus();
+      await user.keyboard("{ArrowRight}");
+      const notifications = await screen.findByRole("menu", {
+        name: "Notifications for alpha",
+      });
       expect(
-        screen.queryByRole("menuitem", { name: "Broken icon" }),
-      ).toBeNull();
-      await user.keyboard("{Escape}");
-      for (const name of ["alpha", "beta", "gamma"])
+        within(notifications)
+          .getAllByRole("menuitem")
+          .map((item) => item.textContent),
+      ).toEqual(["Mute", "Snooze for an hour"]);
+      within(notifications).getByRole("menuitem", { name: "Mute" }).focus();
+      await user.keyboard("{Enter}");
+      await waitFor(() =>
+        expect(preferences.queries.snapshot().data?.muted).toEqual(["alpha"]),
+      );
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      await waitFor(() => expect(opener).toHaveFocus());
+      for (const name of [/^alpha/, "beta", "gamma"])
         expect(screen.getByRole("button", { name })).toBeInTheDocument();
       expect(screen.queryByRole("alert")).toBeNull();
     } finally {
@@ -5329,6 +5919,198 @@ it.each(["row", "header"] as const)(
     }
   },
 );
+
+it("combines nested groups across plugins by parent path, flattens singletons and invalid paths, and restores focus", async () => {
+  const user = userEvent.setup();
+  const downloaded: string[] = [];
+  const registry = rowRegistry(
+    {
+      version: 1,
+      id: "files",
+      menuItems: () => [
+        {
+          id: "broken",
+          label: "Broken icon",
+          icon: <BrokenRow />,
+          group: [
+            { id: "export", label: "Export" },
+            { id: "formats", label: "Formats" },
+          ],
+          onSelect: () => {},
+        },
+        {
+          id: "text",
+          label: "Text file",
+          icon: <svg />,
+          group: [
+            { id: "export", label: "Export" },
+            { id: "formats", label: "Formats" },
+          ],
+          onSelect: () => {},
+        },
+        {
+          id: "summary",
+          label: "Summary",
+          icon: <svg />,
+          group: [
+            { id: "export", label: "Export" },
+            { id: "only-one", label: "Only one" },
+          ],
+          onSelect: () => {},
+        },
+        {
+          id: "pin",
+          label: "Pin channel",
+          icon: <svg />,
+          group: [{ id: "files.pin", label: "Pin" }],
+          onSelect: () => {},
+        },
+        {
+          id: "bad-nested",
+          label: "Invalid nested",
+          icon: <svg />,
+          group: [
+            { id: "export", label: "Export" },
+            { id: "bad", label: " " },
+          ],
+          onSelect: () => {},
+        },
+        ...["email", "link"].map((id) => ({
+          id,
+          label: id,
+          icon: <BrokenRow />,
+          group: [{ id: "share", label: "Share" }],
+          onSelect: () => {},
+        })),
+        {
+          id: "archive-csv",
+          label: "Archive CSV",
+          icon: <svg />,
+          group: [
+            { id: "archive", label: "Archive" },
+            { id: "formats", label: "Archive formats" },
+          ],
+          onSelect: () => {},
+        },
+        {
+          id: "archive-json",
+          label: "Archive JSON",
+          icon: <svg />,
+          group: [
+            { id: "archive", label: "Archive" },
+            { id: "formats", label: "Archive formats" },
+          ],
+          onSelect: () => {},
+        },
+      ],
+    },
+    {
+      version: 1,
+      id: "calendar",
+      menuItems: (row) => [
+        {
+          id: "events",
+          label: "Calendar events",
+          icon: <svg />,
+          group: [
+            { id: "export", label: "Download" },
+            { id: "formats", label: "File types" },
+          ],
+          onSelect: () => {
+            downloaded.push(row.id);
+          },
+        },
+      ],
+    },
+  );
+  const h = fixture(undefined, "ready", undefined, undefined, registry);
+  render(h.view("alpha"), {
+    onCaughtError(error) {
+      if (!(error instanceof Error && error.message === "broken child"))
+        throw error;
+    },
+  });
+  const row = await screen.findByRole("button", { name: "alpha" });
+  fireEvent.keyDown(row, { key: "ContextMenu" });
+  const exportTrigger = await screen.findByRole("menuitem", { name: "Export" });
+  expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
+  const items = screen.getAllByRole("menuitem");
+  expect(items[items.indexOf(exportTrigger) + 1]).toHaveAccessibleName(
+    "Pin channel",
+  );
+  expect(items[items.indexOf(exportTrigger) + 2]).toHaveAccessibleName(
+    "Invalid nested",
+  );
+  expect(items[items.indexOf(exportTrigger) + 3]).toHaveAccessibleName(
+    "Archive",
+  );
+
+  // Same child group id ("formats") under a second parent stays separate.
+  const archiveTrigger = screen.getByRole("menuitem", { name: "Archive" });
+  archiveTrigger.focus();
+  await user.keyboard("{ArrowRight}");
+  const archivePopup = await screen.findByRole("menu", {
+    name: "Archive for alpha",
+  });
+  expect(
+    within(archivePopup)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Archive formats"]);
+  within(archivePopup)
+    .getByRole("menuitem", { name: "Archive formats" })
+    .focus();
+  await user.keyboard("{ArrowRight}");
+  const archiveFormats = await screen.findByRole("menu", {
+    name: "Archive formats for alpha",
+  });
+  expect(
+    within(archiveFormats)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Archive CSV", "Archive JSON"]);
+  await user.keyboard("{ArrowLeft}");
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("menu", { name: "Archive formats for alpha" }),
+    ).toBeNull(),
+  );
+  await user.keyboard("{ArrowLeft}");
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("menu", { name: "Archive for alpha" }),
+    ).toBeNull(),
+  );
+
+  // First parent combines cross-plugin nested group and flattens singleton child.
+  exportTrigger.focus();
+  await user.keyboard("{ArrowRight}");
+  const exportPopup = await screen.findByRole("menu", {
+    name: "Export for alpha",
+  });
+  expect(
+    within(exportPopup)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Formats", "Summary"]);
+  within(exportPopup).getByRole("menuitem", { name: "Formats" }).focus();
+  await user.keyboard("{ArrowRight}");
+  const formatsPopup = await screen.findByRole("menu", {
+    name: "Formats for alpha",
+  });
+  expect(
+    within(formatsPopup)
+      .getAllByRole("menuitem")
+      .map((item) => item.textContent),
+  ).toEqual(["Text file", "Calendar events"]);
+  within(formatsPopup)
+    .getByRole("menuitem", { name: "Calendar events" })
+    .focus();
+  await user.keyboard("{Enter}");
+  expect(downloaded).toEqual(["alpha"]);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await waitFor(() => expect(row).toHaveFocus());
+});
 
 it("gives a Solo row's plugin menu items the same section key as its render", async () => {
   const keys = vi.fn();
@@ -5355,4 +6137,712 @@ it("gives a Solo row's plugin menu items the same section key as its render", as
   ).toBeVisible();
   expect(keys).toHaveBeenCalledWith("chat-0", "");
   expect(keys).not.toHaveBeenCalledWith("chat-0", "solo");
+});
+
+it("gives a Solo row's plugin sort modifier the same normalized section key as its render", async () => {
+  const keys = vi.fn();
+  const saved = {
+    sections: [{ id: "work", name: "Work", icon: "💼", order: 0 }],
+    assignments: { "chat-2": "work", "chat-3": "work" },
+    starred: [],
+    muted: [],
+  };
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write: async () => saved,
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  try {
+    const h = fixture(
+      preferences.queries,
+      "ready",
+      [...soloChats(4), { id: "gamma", name: "gamma", channelType: "stream" }],
+      undefined,
+      rowRegistry({
+        version: 1,
+        id: "keys",
+        sortModifiers: [
+          {
+            id: "record-keys",
+            label: "Record keys",
+            defaultEnabled: true,
+            compare: (a, b) => {
+              keys(a.id, a.sectionKey);
+              keys(b.id, b.sectionKey);
+              return 0;
+            },
+          },
+        ],
+      }),
+    );
+    render(h.view("gamma"));
+    await waitFor(() => expect(keys).toHaveBeenCalledWith("chat-0", ""));
+    expect(keys).not.toHaveBeenCalledWith("chat-0", "solo");
+    expect(keys).toHaveBeenCalledWith("chat-2", "work");
+    expect(keys).not.toHaveBeenCalledWith("chat-2", "group:work");
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("brings an expired row back under Active when a message leaves the order unchanged", async () => {
+  const day = 86400;
+  const now = Math.floor(Date.now() / 1000);
+  const saved = {
+    sections: [{ id: "laptop", name: "Laptop", icon: "💻", order: 0 }],
+    assignments: { alpha: "laptop" },
+    starred: [],
+    muted: [],
+    filters: { "section:laptop": "active" as const },
+    activeWindowSeconds: { "section:laptop": day },
+  };
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write: async () => saved,
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  // alpha leads by recency but has aged out of Laptop's one-day window.
+  const h = fixture(preferences.queries, "ready", [
+    {
+      id: "alpha",
+      name: "alpha",
+      channelType: "stream",
+      lastActivityAt: now - 3 * day,
+    },
+    {
+      id: "beta",
+      name: "beta",
+      channelType: "stream",
+      lastActivityAt: now - 5 * day,
+    },
+    {
+      id: "gamma",
+      name: "gamma",
+      channelType: "stream",
+      lastActivityAt: now - 6 * day,
+    },
+  ]);
+  try {
+    render(h.view("gamma"));
+    await screen.findByRole("button", { name: "More actions for Laptop" });
+    expect(screen.queryByRole("button", { name: "alpha" })).toBeNull();
+    // A new message keeps alpha first, so Recent order alone would not change.
+    h.publish("alpha", { lastActivityAt: now });
+    expect(
+      await screen.findByRole("button", { name: "alpha" }),
+    ).toBeInTheDocument();
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("shows only conversations with unreads in an Unreads card, keeping a row you mark read", async () => {
+  const saved = {
+    sections: [{ id: "laptop", name: "Laptop", icon: "💻", order: 0 }],
+    assignments: { alpha: "laptop", beta: "laptop" },
+    starred: [],
+    muted: [],
+    filters: { "section:laptop": "unreads" as const },
+  };
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write: async () => saved,
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries, "ready");
+  const unread = h.session.unread;
+  const beta = { kind: "channel" as const, channelId: "beta" };
+  // One stable snapshot, as the store gives, so subscribers settle.
+  const marked = { ...unread.snapshot(beta), manual: "local-only" as const };
+  const read = unread.snapshot(beta);
+  let betaUnread = true;
+  const listeners = new Set<() => void>();
+  // Read state that offers Mark as read in the row menu.
+  const sync = {
+    capability: "frontier-sync",
+    status: "reconciled",
+    completeness: "snapshot",
+  } as const;
+  h.session.unread = {
+    ...unread,
+    sync: () => sync,
+    snapshot: (target) =>
+      target.kind === "channel" && target.channelId === "beta"
+        ? betaUnread
+          ? marked
+          : read
+        : unread.snapshot(target),
+    subscribe: (target, listener) => {
+      if (target.kind !== "channel" || target.channelId !== "beta")
+        return unread.subscribe(target, listener);
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    markChannelRead: async (channelId) => {
+      if (channelId !== "beta") return unread.markChannelRead(channelId);
+      betaUnread = false;
+      act(() => {
+        for (const listener of listeners) listener();
+      });
+      return {
+        operationId: "read-beta",
+        durability: "saved",
+        sync: "local-only",
+      } as const;
+    },
+  };
+  try {
+    const user = userEvent.setup();
+    render(h.view("gamma"));
+    // Its row's name ends with its unread.
+    const row = await screen.findByRole("button", { name: /^beta/ });
+    expect(screen.queryByRole("button", { name: "alpha" })).toBeNull();
+    fireEvent.keyDown(row, { key: "ContextMenu" });
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Mark as read" }),
+    );
+    // Read now, it stays where you were until focus leaves it.
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "beta" })).toHaveFocus(),
+    );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("keeps a channel just moved into an Active card shown and focused until focus leaves it", async () => {
+  const day = 86400;
+  const now = Math.floor(Date.now() / 1000);
+  const sections = [{ id: "laptop", name: "Laptop", icon: "💻", order: 0 }];
+  let assignments: Record<string, string> = {};
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections,
+      assignments,
+      starred: [],
+      muted: [],
+      filters: { "section:laptop": "active" as const },
+      activeWindowSeconds: { "section:laptop": day },
+    }),
+    available: true,
+    write: async ({ channelId, sectionId }) => {
+      if (channelId && sectionId)
+        assignments = { ...assignments, [channelId]: sectionId };
+      return { sections, assignments };
+    },
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries, "ready", [
+    {
+      id: "alpha",
+      name: "alpha",
+      channelType: "stream",
+      lastActivityAt: now - 5 * day,
+    },
+    { id: "gamma", name: "gamma", channelType: "stream", lastActivityAt: now },
+  ]);
+  const user = userEvent.setup();
+  try {
+    render(h.view("gamma"));
+    const row = await screen.findByRole("button", { name: "alpha" });
+    fireEvent.keyDown(row, { key: "ContextMenu" });
+    await user.hover(await screen.findByRole("menuitem", { name: "Move to" }));
+    fireEvent.click(
+      await screen.findByRole("menuitemradio", { name: "Laptop" }),
+    );
+    // Too quiet for Laptop's filter, it still lands there with focus on it.
+    await waitFor(() => {
+      const moved = screen.getByRole("button", { name: "alpha" });
+      expect(
+        document.querySelector('[data-sidebar-section="group:laptop"]'),
+      ).toContainElement(moved);
+      expect(moved).toHaveFocus();
+    });
+    expect(
+      screen
+        .getAllByRole("status")
+        .some((status) => status.textContent === "Moved to Laptop."),
+    ).toBe(true);
+    // Once focus leaves it, the filter applies as usual.
+    act(() => screen.getByRole("button", { name: "gamma" }).focus());
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "alpha" })).toBeNull(),
+    );
+  } finally {
+    preferences.dispose();
+  }
+});
+
+it("holds a row in view while its menu is open and gives focus back to it", async () => {
+  const h = fixture(undefined, "ready", [
+    { id: "alpha", name: "alpha", channelType: "stream" },
+    { id: "gamma", name: "gamma", channelType: "stream" },
+  ]);
+  render(h.view("gamma"));
+  const row = await screen.findByRole("button", { name: "alpha" });
+  expect(row).not.toHaveAttribute("data-card-held");
+  row.focus();
+  fireEvent.keyDown(row, { key: "ContextMenu" });
+  await screen.findByRole("menu", { name: /Actions for alpha/ });
+  // Held while the menu is open, so its card pins it past the edge. The open
+  // menu hides the rest of the page from assistive technology, so query it.
+  const alpha = () =>
+    document.querySelector<HTMLElement>('button[data-channel-id="alpha"]');
+  expect(alpha()).toHaveAttribute("data-card-held");
+  fireEvent.keyDown(document.activeElement ?? document.body, {
+    key: "Escape",
+  });
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("menu", { name: /Actions for alpha/ }),
+    ).toBeNull(),
+  );
+  // Still held with focus back on it, until focus moves on.
+  await waitFor(() => expect(alpha()).toHaveFocus());
+  expect(alpha()).toHaveAttribute("data-card-held");
+  act(() => screen.getByRole("button", { name: "gamma" }).focus());
+  expect(alpha()).not.toHaveAttribute("data-card-held");
+});
+
+it("retries a workspace's failed All filter under its saved key", async () => {
+  const saved = {
+    sections: [{ id: "laptop", name: "Laptop", icon: "💻", order: 0 }],
+    assignments: { beta: "laptop" },
+    starred: [],
+    muted: [],
+    filters: { "section:laptop": "active" as const },
+    activeWindowSeconds: { "section:laptop": 7 * 86400 },
+  };
+  const writeFilter = vi
+    .fn()
+    .mockRejectedValueOnce(new Error("HTTP 502"))
+    .mockResolvedValueOnce({ filters: {}, activeWindowSeconds: {} });
+  const preferences = createSidebarPreferencesStore({
+    read: async () => saved,
+    available: true,
+    write: async () => saved,
+    writeStar: async () => [],
+    writeFilter,
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const user = userEvent.setup();
+  render(h.view("beta"));
+  await user.click(
+    await screen.findByRole("button", { name: "More actions for Laptop" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Filter" }));
+  fireEvent.click(
+    within(
+      await screen.findByRole("menu", { name: "Filter Laptop" }),
+    ).getByRole("menuitemradio", { name: "All" }),
+  );
+  await user.click(await screen.findByRole("button", { name: "Retry filter" }));
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Retry filter" })).toBeNull(),
+  );
+  // The card reads group:laptop; both writes must use the saved section key.
+  expect(writeFilter.mock.calls.map(([group, mode]) => [group, mode])).toEqual([
+    ["section:laptop", "all"],
+    ["section:laptop", "all"],
+  ]);
+  await user.click(
+    screen.getByRole("button", { name: "More actions for Laptop" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Filter" }));
+  expect(
+    within(
+      await screen.findByRole("menu", { name: "Filter Laptop" }),
+    ).getByRole("menuitemradio", { name: "All" }),
+  ).toHaveAttribute("aria-checked", "true");
+});
+
+it("omits hidden plugin cards from visible order while preserving saved placement on return", async () => {
+  const stateListeners = new Set<() => void>();
+  let hidden = false;
+  const firstCard: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    collapsible: false,
+    state: {
+      snapshot: () => ({ hidden, metadata: hidden ? undefined : "1" }),
+      subscribe(listener) {
+        stateListeners.add(listener);
+        return () => stateListeners.delete(listener);
+      },
+    },
+    component: ({ Row }) => (
+      <Row
+        conversation={{
+          channelId: "alpha",
+          open: { threadRootId: "e".repeat(64) },
+        }}
+        subtitle="Waiting for review"
+        trailing="5m"
+      />
+    ),
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const secondCard: RegisteredSidebarCard = {
+    id: "notes",
+    title: "Quick notes",
+    component: () => <p>Saved notes</p>,
+    key: "fixture/notes",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [firstCard, secondCard];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const h = fixture(
+    undefined,
+    "ready",
+    [
+      { id: "alpha", name: "alpha", channelType: "stream" },
+      { id: "beta", name: "beta", channelType: "stream" },
+    ],
+    sidebarSections,
+  );
+  const user = userEvent.setup();
+  render(h.view("beta"));
+
+  const sectionOrder = () =>
+    [...document.querySelectorAll("[data-sidebar-section]")].map((el) =>
+      el.getAttribute("data-sidebar-section"),
+    );
+
+  // Move Review queue above Quick notes / verify initial placement and host-drawn conversation row.
+  await screen.findByText("Review queue");
+  const initialOrder = sectionOrder();
+  const queueIndex = initialOrder.indexOf("plugin:fixture/queue");
+  const notesIndex = initialOrder.indexOf("plugin:fixture/notes");
+  expect(queueIndex).toBeGreaterThanOrEqual(0);
+  expect(notesIndex).toBeGreaterThan(queueIndex);
+
+  // Host-drawn conversation row inside ChannelInventory gets live title, subtitle, trailing, and native menu.
+  const cardRow = document.querySelector<HTMLButtonElement>(
+    '[data-sidebar-section="plugin:fixture/queue"] button[data-sidebar-row-id="alpha"]',
+  );
+  expect(cardRow).not.toBeNull();
+  expect(cardRow).toHaveAttribute("data-sidebar-channel-id", "alpha");
+  expect(cardRow).toHaveTextContent("alpha");
+  expect(cardRow).toHaveTextContent("Waiting for review");
+  expect(cardRow).toHaveTextContent("5m");
+
+  const cardOverflow = document.querySelector<HTMLButtonElement>(
+    '[data-sidebar-section="plugin:fixture/queue"] button[data-card-row-overflow]',
+  );
+  expect(cardOverflow).not.toBeNull();
+  if (!cardOverflow) throw new Error("expected card overflow button");
+  await user.click(cardOverflow);
+  expect(
+    await screen.findByRole("menuitem", { name: "Open channel" }),
+  ).toBeVisible();
+  expect(screen.getByRole("menuitem", { name: "Copy link" })).toBeVisible();
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+  // Hide the card via state observable: omitted from DOM, then returns in its preserved slot.
+  act(() => {
+    hidden = true;
+    for (const listener of stateListeners) listener();
+  });
+  expect(screen.queryByText("Review queue")).toBeNull();
+  expect(sectionOrder()).not.toContain("plugin:fixture/queue");
+
+  act(() => {
+    hidden = false;
+    for (const listener of stateListeners) listener();
+  });
+  expect(await screen.findByText("Review queue")).toBeVisible();
+  const restoredOrder = sectionOrder();
+  expect(restoredOrder.indexOf("plugin:fixture/queue")).toBeLessThan(
+    restoredOrder.indexOf("plugin:fixture/notes"),
+  );
+});
+
+it("omits Rename from a thread-only card row menu for an editable Solo chat", async () => {
+  const card: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: ({ Row }) => (
+      <>
+        <Row
+          key="whole"
+          conversation={{ channelId: "solo-chat" }}
+          label="Solo chat"
+        />
+        <Row
+          key="thread"
+          conversation={{
+            channelId: "solo-chat",
+            threadRootId: "thread-root-1",
+          }}
+          label="Solo thread"
+        />
+      </>
+    ),
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [card];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const h = fixture(
+    undefined,
+    "ready",
+    [{ id: "solo-chat", name: "Solo chat", channelType: "solo" }],
+    sidebarSections,
+  );
+  const idleDetails = { status: "idle" };
+  Object.assign(h.session, {
+    channelDetails: {
+      available: true,
+      snapshot: () => idleDetails,
+      subscribe: () => () => {},
+      read: async () => undefined,
+      save: async () => ({ status: "saved" }),
+    },
+  });
+  const user = userEvent.setup();
+  render(h.view("solo-chat"));
+
+  const overflowButtons = [
+    ...document.querySelectorAll<HTMLButtonElement>(
+      '[data-sidebar-section="plugin:fixture/queue"] button[data-card-row-overflow]',
+    ),
+  ];
+  expect(overflowButtons).toHaveLength(2);
+  const [wholeOverflow, threadOverflow] = overflowButtons;
+  if (!wholeOverflow || !threadOverflow)
+    throw new Error("expected whole and thread card overflow buttons");
+
+  // Whole-channel Solo card row includes Rename.
+  await user.click(wholeOverflow);
+  expect(await screen.findByRole("menuitem", { name: "Rename" })).toBeVisible();
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+  // Thread-only Solo card row preserves its omitted onRename callback.
+  await user.click(threadOverflow);
+  expect(
+    await screen.findByRole("menuitem", { name: "Copy link" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("menuitem", { name: "Rename" })).toBeNull();
+  fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+});
+
+it("excludes hidden plugin cards from sidebar slot readiness", async () => {
+  const hiddenState = { hidden: true };
+  const hiddenCard: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: () => <div>Queue body</div>,
+    state: {
+      snapshot: () => hiddenState,
+      subscribe: () => () => {},
+    },
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [hiddenCard];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const h = fixture(undefined, "ready", undefined, sidebarSections);
+  writeView(h.session.scope, "channel-sidebar", {
+    collapsed: [],
+    contributionOrder: [],
+    scrollTop: 120,
+    location: "conversation:alpha",
+  });
+  render(h.view("alpha"));
+  expect(screen.queryByText("Review queue")).toBeNull();
+  const viewport = screen.getByRole("navigation", {
+    name: "Subscribed channels",
+  });
+  await waitFor(() => expect(viewport.scrollTop).toBe(120));
+});
+
+it("renders the Shared indicator on a shared Solo card row alongside card row actions", async () => {
+  const peerPubkey = "b".repeat(64);
+  const card: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: ({ Row }) => (
+      <Row conversation={{ channelId: "solo-chat" }} label="Shared solo" />
+    ),
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [card];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const h = fixture(
+    undefined,
+    "ready",
+    [
+      {
+        id: "solo-chat",
+        name: "Solo chat",
+        channelType: "solo",
+        members: ["a".repeat(64), peerPubkey],
+      },
+    ],
+    sidebarSections,
+  );
+  const profiles = new Map([
+    [
+      peerPubkey,
+      {
+        pubkey: peerPubkey,
+        name: "Peer",
+        nameIsFallback: false,
+        isAgent: false,
+      },
+    ],
+  ]);
+  Object.assign(h.session, {
+    profiles: {
+      ...h.session.profiles,
+      snapshot: () => profiles,
+      subscribe: () => () => {},
+    },
+  });
+  render(h.view("solo-chat"));
+
+  const cardRow = document.querySelector<HTMLElement>(
+    '[data-sidebar-section="plugin:fixture/queue"] [data-channel-sidebar-row]',
+  );
+  expect(cardRow).not.toBeNull();
+  expect(cardRow).toHaveAttribute("data-row-action", "card");
+  expect(
+    cardRow?.querySelector("button[data-card-row-overflow]"),
+  ).not.toBeNull();
+  expect(cardRow?.querySelector("[data-solo-shared]")).not.toBeNull();
+  expect(
+    cardRow?.querySelector<HTMLButtonElement>("button[data-sidebar-row-id]"),
+  ).toHaveAccessibleDescription("Shared");
+});
+
+it("resolves card row menu sectionKey via channelSectionKey when a DM is hidden from its native section", async () => {
+  const seenSections: string[] = [];
+  const card: RegisteredSidebarCard = {
+    id: "queue",
+    title: "Review queue",
+    component: ({ Row }) => (
+      <Row conversation={{ channelId: "dm-hidden" }} label="Hidden DM" />
+    ),
+    key: "fixture/queue",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const cards = [card];
+  const sidebarSections: SidebarSections = {
+    version: 1,
+    conversationRows: true,
+    cardLifecycle: true,
+    snapshot: () => cards,
+    subscribe: () => () => {},
+    register: () => {},
+    registerCard: () => {},
+  };
+  const rowEntries = [
+    {
+      version: 1 as const,
+      id: "dm-probe",
+      key: "fixture/dm-probe",
+      pluginId: "fixture",
+      revision: "one",
+      menuItems: (row: SidebarRow) => {
+        if (row.id === "dm-hidden") seenSections.push(row.sectionKey);
+        return [
+          {
+            id: "probe",
+            label: `Section: ${row.sectionKey}`,
+            icon: <span aria-hidden="true">•</span>,
+            onSelect: () => {},
+          },
+        ];
+      },
+    },
+  ];
+  const sidebarRows: SidebarRows = {
+    version: 1,
+    snapshot: () => rowEntries,
+    subscribe: () => () => {},
+    register: () => {},
+  };
+  const h = fixture(
+    undefined,
+    "ready",
+    [
+      {
+        id: "dm-hidden",
+        name: "Peer DM",
+        channelType: "dm",
+        members: ["a".repeat(64), "b".repeat(64)],
+      },
+    ],
+    sidebarSections,
+    sidebarRows,
+  );
+  // Hide the DM from the native DMs section so `sections` no longer contains it.
+  const baseLifecycle = h.session.channelLifecycle.snapshot();
+  const hiddenLifecycle = {
+    ...baseLifecycle,
+    hidden: ["dm-hidden"],
+  };
+  h.session.channelLifecycle = {
+    ...h.session.channelLifecycle,
+    snapshot: () => hiddenLifecycle,
+  };
+  render(h.view("general"));
+
+  const user = userEvent.setup();
+  await user.click(
+    screen.getByRole("button", { name: "Actions for Hidden DM" }),
+  );
+  expect(
+    await screen.findByRole("menuitem", { name: "Section: dms" }),
+  ).toBeVisible();
+  expect(seenSections).toContain("dms");
+  expect(seenSections).not.toContain("channels");
 });

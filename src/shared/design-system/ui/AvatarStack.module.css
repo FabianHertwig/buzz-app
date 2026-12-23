@@ -6,6 +6,12 @@
   isolation: isolate;
   padding-inline-end: var(--space-1);
 }
+.root[data-fit] {
+  flex-shrink: 1;
+  min-inline-size: 0;
+  justify-content: flex-end;
+  overflow: clip;
+}
 .item {
   position: relative;
   display: inline-flex;
@@ -111,4 +117,43 @@
 
 .root[data-size="hero-large"] .item:last-child {
   margin-inline-end: 0;
+}
+
+/* Up to three identities in one conversation-row artwork slot. */
+.root[data-size="cluster"] {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+}
+.root[data-size="cluster"] .item {
+  position: absolute;
+  inset-inline-start: 0;
+  width: var(--space-6);
+  height: var(--space-6);
+  margin: 0;
+  padding: 1px;
+}
+.root[data-size="cluster"] .item:only-child {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+}
+.root[data-size="cluster"] .item:first-child {
+  inset-block-start: 0;
+}
+.root[data-size="cluster"] .item:nth-child(2) {
+  inset-inline-start: auto;
+  inset-inline-end: 0;
+  inset-block-end: 0;
+}
+.root[data-size="cluster"]:has(.item:nth-child(3)) .item {
+  width: var(--space-5);
+  height: var(--space-5);
+  inset-block-end: 0;
+}
+.root[data-size="cluster"]:has(.item:nth-child(3)) .item:first-child {
+  inset-block-start: 0;
+  inset-block-end: auto;
+  inset-inline-start: calc(50% - var(--space-5) / 2);
 }

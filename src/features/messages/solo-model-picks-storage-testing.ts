@@ -7,6 +7,7 @@ import {
 } from "../../shared/view-state";
 import type { ModelPicksTransaction } from "./solo-model-picks-storage";
 
+const writing = "\u0000writing";
 const versions = new Map<
   string,
   { revision: string | null; version: string }
@@ -23,6 +24,7 @@ export async function transactModelPicks<T>(
     if (revision === undefined)
       throw new Error("Saved choices are unreadable.");
     let saved = versions.get(id);
+    if (saved?.revision === writing) return saved.version;
     if (!saved || saved.revision !== revision) {
       saved = { revision, version: crypto.randomUUID() };
       versions.set(id, saved);
@@ -38,10 +40,18 @@ export async function transactModelPicks<T>(
     },
     version,
     write(key, value) {
-      if (!writeView(scope, key, value))
-        throw new Error("Choices were not saved.");
+      // As in IDB, the version is part of the written record: a reader that
+      // the write's synchronous view notification starts must see it.
+      const id = JSON.stringify([scope, key]);
+      const before = versions.get(id);
       const receipt = crypto.randomUUID();
-      versions.set(JSON.stringify([scope, key]), {
+      versions.set(id, { revision: writing, version: receipt });
+      if (!writeView(scope, key, value)) {
+        if (before) versions.set(id, before);
+        else versions.delete(id);
+        throw new Error("Choices were not saved.");
+      }
+      versions.set(id, {
         revision: viewRevision(scope, key) ?? null,
         version: receipt,
       });

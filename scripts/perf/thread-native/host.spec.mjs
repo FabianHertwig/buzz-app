@@ -17,6 +17,7 @@ import {
   populateThread,
   THREAD_CHANNEL,
   THREAD_REPLIES,
+  threadHistory,
 } from "../../../tests/browser/perf/thread-corpus.mjs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
@@ -150,9 +151,7 @@ const types = {
 test("thread native host", async ({ page, app }) => {
   test.setTimeout(0);
   const rootEvent = populateThread(app);
-  const topLevel = app.inboxWindow.replies.filter(
-    (event) => !event.tags.some(([, , , marker]) => marker === "root"),
-  ).length;
+  const { replies } = app.inboxWindow;
   // Copy the fixture's seeded storage for the native window, which never runs
   // Playwright init scripts. An empty same-origin page runs the init scripts
   // without starting a second app client.
@@ -164,6 +163,8 @@ test("thread native host", async ({ page, app }) => {
   expect(Object.keys(seed).length, "fixture storage seed").toBeGreaterThan(0);
   const seedId = randomUUID();
   let arm = arms[0][0];
+  // How many queries the relay had been asked when the current run began.
+  let armedAt = 0;
   const commands = [];
   const waiting = [];
   const results = new Map();
@@ -223,13 +224,19 @@ test("thread native host", async ({ page, app }) => {
         channelId: THREAD_CHANNEL,
         rootId: rootEvent.id,
         replies: THREAD_REPLIES,
-        topLevel,
+        oldestReplyId: replies[0].id,
+        latestReplyId: replies.at(-1).id,
         threadPages: pages(),
+        // Loaded history as the relay saw it: this run asked for the page
+        // that reaches the oldest reply.
+        threadComplete: threadHistory(app, rootEvent, replies, armedAt)
+          .complete,
       });
     if (url.pathname === "/__perf/arm" && req.method === "POST") {
       const name = url.searchParams.get("name");
       if (!arms.some(([known]) => known === name)) return send(res, 400, "arm");
       arm = name;
+      armedAt = app.report.queries.length;
       return send(res, 200, { arm });
     }
     // Commands from run.mjs; the agent long-polls for them.

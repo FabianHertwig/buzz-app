@@ -58,6 +58,7 @@ function generation(
     }),
     revoked: revocation,
     isRevoked: () => revoked,
+    refused: () => undefined,
     associate: async (session) => void calls.push(`associate ${session}`),
     registerChild: vi.fn(async (call: string, child: string) => {
       calls.push(`register ${call} ${child}`);
@@ -129,6 +130,28 @@ afterEach(() => {
 });
 
 describe("a forwarded goose turn", () => {
+  it("starts its goose with a signal that aborts once the turn is interrupted", async () => {
+    let starting: AbortSignal | undefined;
+    const { controller, run } = setup(
+      {},
+      {
+        start: (_env, _onProcess, signal) => {
+          starting = signal;
+          // Still waiting for room until the turn ends.
+          return new Promise<never>((_, reject) =>
+            signal.addEventListener("abort", () => reject(signal.reason)),
+          );
+        },
+      },
+    );
+    const done = run();
+    await vi.waitFor(() => expect(starting).toBeDefined());
+    expect(starting?.aborted).toBe(false);
+    controller.abort();
+    expect(starting?.aborted).toBe(true);
+    await done;
+  });
+
   it("runs one prompt in a new session of its own goose on the generation, then retires both in order", async () => {
     const started = vi.fn();
     const { fake, native, order, retirements, run } = setup({}, { started });
@@ -396,10 +419,35 @@ describe("a forwarded goose turn", () => {
   });
 
   it("stops its prompt on interrupt, then retires", async () => {
-    const { fake, controller, native, run } = setup({ hold: true });
+    let signal: AbortSignal | undefined;
+    const { fake, controller, native, run } = setup(
+      { hold: true },
+      {
+        tools: async (
+          _conversation,
+          message,
+          workSignal,
+          _context,
+          _pinned,
+          reason,
+        ) => {
+          expect(reason).toBe("The ACP turn completed normally");
+          signal = workSignal;
+          return { jsonrpc: "2.0", id: message.id, result: {} };
+        },
+      },
+    );
     const turn = run();
     while (!fake.geese[0]?.turns.length) await flush();
+    await fake.geese[0]?.mcp("session-1", "tools/call", {
+      name: "fixture_signal",
+    });
+    expect(signal?.aborted).toBe(false);
     controller.abort();
+    expect(signal?.aborted).toBe(true);
+    expect(signal?.reason.message).toBe("The turn has ended");
+    fake.geese[0]?.turns[0]?.finish();
+    expect(signal?.reason.message).toBe("The turn has ended");
     await expect(turn).resolves.toEqual({ ok: true, stopped: true });
     const [goose] = fake.geese;
     expect(goose?.cancelled).toContain("session-1");
@@ -410,10 +458,36 @@ describe("a forwarded goose turn", () => {
 
   it("fails with the route change when the generation is revoked mid-prompt, whatever the prompt then says", async () => {
     const native = generation();
-    const { fake, controller, run } = setup({ hold: true }, {}, native);
+    let signal: AbortSignal | undefined;
+    const { fake, controller, run } = setup(
+      { hold: true },
+      {
+        tools: async (
+          _conversation,
+          message,
+          workSignal,
+          _context,
+          _pinned,
+          reason,
+        ) => {
+          expect(reason).toBe("The ACP turn completed normally");
+          signal = workSignal;
+          return { jsonrpc: "2.0", id: message.id, result: {} };
+        },
+      },
+      native,
+    );
     const turn = run();
     while (!fake.geese[0]?.turns.length) await flush();
+    await fake.geese[0]?.mcp("session-1", "tools/call", {
+      name: "fixture_signal",
+    });
+    expect(signal?.aborted).toBe(false);
     native.revoke();
+    await Promise.resolve();
+    expect(signal?.aborted).toBe(true);
+    expect(signal?.reason.message).toBe("The turn has ended");
+    fake.geese[0]?.turns[0]?.finish();
     await flush();
     // The interrupt its route change causes counts as no cancel.
     controller.abort();
@@ -530,5 +604,84 @@ describe("a forwarded goose turn", () => {
     await expect(retirements[0]).rejects.toBe(refused);
     await expect(exits[0]).resolves.toBeUndefined();
     expect(warned).toHaveBeenCalled();
+  });
+
+  it("waits for a final send's turn to become idle before retiring", async () => {
+    const { fake, native, run } = setup({ hold: true });
+    const turn = run();
+    while (!fake.geese[0]?.turns.length) await flush();
+    const [goose] = fake.geese;
+    await goose?.mcp("session-1", "tools/call", {
+      name: "send",
+      arguments: { content: "hi", final: true },
+      _meta: { "agent-tool-call-request-id": "t1" },
+    });
+    await flush();
+    // Must not cancel or tear down before goose reports the tool result.
+    expect(goose?.cancelled).toEqual([]);
+    expect(goose?.closed).toEqual([]);
+    expect(goose?.killed).toBe(false);
+    expect(native.value.close).not.toHaveBeenCalled();
+
+    goose?.update("session-1", {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "t1",
+      status: "completed",
+    });
+    await expect(turn).resolves.toEqual({ ok: true, answered: true });
+    expect(goose?.cancelled).toContain("session-1");
+    expect(goose?.closed).toEqual(["session-1"]);
+    expect(goose?.killed).toBe(true);
+    expect(native.value.close).toHaveBeenCalledOnce();
+  });
+
+  it("bounds waiting for idle after a final send, retiring on timeout without failing the turn", async () => {
+    vi.useFakeTimers();
+    try {
+      const { fake, native, run } = setup({ hold: true });
+      const turn = run();
+      while (!fake.geese[0]?.turns.length) {
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      const [goose] = fake.geese;
+      await goose?.mcp("session-1", "tools/call", {
+        name: "send",
+        arguments: { content: "hi", final: true },
+        _meta: { "agent-tool-call-request-id": "t1" },
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(goose?.cancelled).toEqual([]);
+      expect(goose?.killed).toBe(false);
+
+      await vi.advanceTimersByTimeAsync(10_000);
+      await expect(turn).resolves.toEqual({ ok: true, answered: true });
+      expect(goose?.cancelled).toContain("session-1");
+      expect(goose?.closed).toEqual(["session-1"]);
+      expect(goose?.killed).toBe(true);
+      expect(native.value.close).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops waiting for idle after a final send when interrupted", async () => {
+    const { fake, controller, native, run } = setup({ hold: true });
+    const turn = run();
+    while (!fake.geese[0]?.turns.length) await flush();
+    const [goose] = fake.geese;
+    await goose?.mcp("session-1", "tools/call", {
+      name: "send",
+      arguments: { content: "hi", final: true },
+      _meta: { "agent-tool-call-request-id": "t1" },
+    });
+    await flush();
+    expect(goose?.cancelled).toEqual([]);
+
+    controller.abort();
+    await expect(turn).resolves.toEqual({ ok: true, stopped: true });
+    expect(goose?.cancelled).toContain("session-1");
+    expect(goose?.closed).toEqual(["session-1"]);
+    expect(goose?.killed).toBe(true);
+    expect(native.value.close).toHaveBeenCalledOnce();
   });
 });

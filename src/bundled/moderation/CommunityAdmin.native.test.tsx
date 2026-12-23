@@ -421,7 +421,7 @@ it("still mints invite links natively", async () => {
       community: "https://primary.example",
       path: "/api/invites",
       method: "POST",
-      body: JSON.stringify({ ttl_secs: 3 * 24 * 60 * 60, max_uses: null }),
+      body: JSON.stringify({ ttl_secs: 30 * 24 * 60 * 60, max_uses: null }),
     });
     return {
       status: 200,
@@ -626,59 +626,6 @@ it("draws theme-aware invite QR codes and rejects stale renderer answers", async
   // Neither the code nor its placeholder (both size-60) holds the space.
   expect(dialog.querySelector(".size-60")).toBeNull();
   expect(fetch).not.toHaveBeenCalled();
-});
-
-it("draws the invite code in the color mode's variant and redraws it when the mode changes", async () => {
-  const user = userEvent.setup();
-  vi.stubGlobal("matchMedia", () => ({
-    matches: false,
-    addEventListener() {},
-    removeEventListener() {},
-  }));
-  document.documentElement.dataset.colorMode = "dark";
-  vi.mocked(invoke).mockImplementation(async (command, args) => {
-    if (command === "qr_code") {
-      const { variant } = args as { variant: string };
-      return `<svg>${variant}</svg>`;
-    }
-    return {
-      status: 200,
-      headers: {},
-      body: JSON.stringify({
-        code: "open",
-        url: "https://primary.example/invite/open",
-      }),
-    };
-  });
-  try {
-    render(<CommunityAdmin relay={relay(admin).relay} active={() => true} />);
-    await user.click(await screen.findByRole("tab", { name: "Invite" }));
-    const dialog = await screen.findByRole("region", {
-      name: "Membership",
-    });
-    const name = { name: "Scan this QR code to open the invite link" };
-    const src = (variant: string) =>
-      `data:image/svg+xml,${encodeURIComponent(`<svg>${variant}</svg>`)}`;
-    expect(await within(dialog).findByRole("img", name)).toHaveAttribute(
-      "src",
-      src("dark"),
-    );
-    act(() => {
-      document.documentElement.dataset.colorMode = "light";
-    });
-    await waitFor(() =>
-      expect(within(dialog).getByRole("img", name)).toHaveAttribute(
-        "src",
-        src("light"),
-      ),
-    );
-    expect(invoke).toHaveBeenLastCalledWith("qr_code", {
-      value: "https://primary.example/invite/open",
-      variant: "light",
-    });
-  } finally {
-    delete document.documentElement.dataset.colorMode;
-  }
 });
 
 it("shares the current invite on macOS and recovers when the native menu fails", async () => {

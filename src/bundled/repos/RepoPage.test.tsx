@@ -672,6 +672,12 @@ for (const type of ["repo", "issue"] as const) {
       text: `${"> ".repeat(MAX_MARKDOWN_DEPTH - 1)}bounded\n<img src=x>`,
       plain: true,
     },
+    {
+      boundary: "over the table cell limit",
+      // GFM pads the 60 one-cell rows to the header's 200 columns.
+      text: `|${"h|".repeat(200)}\n|${"-|".repeat(200)}\n${"|x|\n".repeat(60)}`,
+      plain: true,
+    },
   ])(
     `renders ${type} content $boundary with the shared bounds`,
     async ({ text, plain }) => {
@@ -819,4 +825,16 @@ it("admits each README's Buzz links in its own scope, and follows a changed scop
     </>,
   );
   expect(hrefs()).toEqual(["", href]);
+});
+
+it("copies an HTTPS /open/ link for the current repository route", async () => {
+  const user = userEvent.setup();
+  const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  const t = setup({ type: "repo", owner, dtag: "repo", tab: "issues" });
+  t.mount();
+  await expect(t.promise).resolves.toEqual({ status: "opened" });
+  await user.click(screen.getByRole("button", { name: "Copy link" }));
+  expect(write).toHaveBeenCalledWith(
+    `${scope.communityOrigin}/open/repo?owner=${owner}&d=repo&tab=issues`,
+  );
 });

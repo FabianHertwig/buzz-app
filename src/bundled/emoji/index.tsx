@@ -66,6 +66,8 @@ export const apply: PluginModule["apply"] = (ctx) => {
     id: "typeahead",
     title: "Emoji",
     order: 0,
+    endKeys: [":"],
+    style: "emoji",
     match: (observation) => emojiQuery(observation.text, observation.start),
     component: EmojiCompletion,
   });

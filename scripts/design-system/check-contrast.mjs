@@ -160,7 +160,19 @@ const PAIRS = [
     role,
     "--surface-inset-subtle",
   ]),
+  ["--text-metadata", "--surface-preview-paper"],
   ["--text-control-selected", "--surface-control-selected"],
+  ...[
+    "--surface-panel",
+    "--surface-sheet-card",
+    "--affordance-subtle-hover",
+    "--affordance-subtle-pressed",
+  ].flatMap((fill) => [
+    ["--text-navigation", fill],
+    ["--text-control-selected", fill],
+  ]),
+  ["--text-subtle", "--surface-sheet-card"],
+  ["--text-standard", "--surface-sheet-card"],
   ...[
     "affordance-call-join",
     "affordance-call-join-hover",
@@ -199,6 +211,7 @@ const PAIRS = [
   // Small status/count badges on a selected row keep their own readable pair.
   ["--text-row-selected-detail", "--surface-row-selected-detail"],
   ["--text-dock-count", "--surface-dock-count"],
+  ["--text-corner-count", "--surface-corner-count"],
   ["--text-subtle", "--affordance-popover-selected"],
   ...["control", "control-hover", "control-pressed", "selected"].map(
     (state) => ["--text-standard", `--affordance-floating-${state}`],
@@ -372,6 +385,7 @@ function declarationsByMode(
 const SITS_ON = new Map([
   ["--affordance-mention", "--surface-message"],
   ["--affordance-mention-hover", "--surface-message"],
+  ["--affordance-mention-pressed", "--surface-message"],
   ["--affordance-mention-own", "--surface-message-own"],
   ["--affordance-mention-own-hover", "--surface-message-own"],
   ["--affordance-message-own-hover", "--surface-message-own"],
@@ -402,6 +416,24 @@ function resolve(map, name, depth = 0, role = name) {
   const single = /^var\(\s*(--[\w-]+)\s*\)$/.exec(value);
   if (single) return resolve(map, single[1], depth + 1, role);
   if (/^#[0-9a-fA-F]{3}(?:[0-9a-fA-F]{3})?$/.test(value)) return value;
+  const mix =
+    /^color-mix\(\s*in\s+srgb,\s*var\(\s*(--[\w-]+)\s*\)\s+([\d.]+)%,\s*var\(\s*(--[\w-]+)\s*\)\s*\)$/.exec(
+      value,
+    );
+  if (mix) {
+    const first = resolve(map, mix[1], depth + 1, mix[1]);
+    const second = resolve(map, mix[3], depth + 1, mix[3]);
+    if (!first || !second) return null;
+    const weight = Number(mix[2]) / 100;
+    const secondChannels = channels(second);
+    return `#${channels(first)
+      .map((channel, i) =>
+        Math.round(channel * weight + secondChannels[i] * (1 - weight))
+          .toString(16)
+          .padStart(2, "0"),
+      )
+      .join("")}`;
+  }
   const overlay = /^rgb\(\s*(\d+)\s+(\d+)\s+(\d+)\s*\/\s*([\d.]+)%\s*\)$/.exec(
     value,
   );
@@ -487,6 +519,21 @@ function audit(mode, map, baseline) {
       `${mode}: --border-floating-control on --surface-popover — ${floatingBoundary === null ? "unresolved color" : `${floatingBoundary.toFixed(3)}:1`}, needs 3:1`,
     );
   }
+  for (const surface of [
+    "--surface-panel",
+    "--surface-sheet-card",
+    "--affordance-panel-hover",
+  ]) {
+    const borderColor = resolve(map, "--border-prominent");
+    const surfaceColor = resolve(map, surface);
+    const ratio =
+      borderColor && surfaceColor ? wcagRatio(borderColor, surfaceColor) : null;
+    if (ratio === null || ratio < 3) {
+      boundaryFailures.push(
+        `${mode}: --border-prominent on ${surface} — ${ratio === null ? "unresolved color" : `${ratio.toFixed(3)}:1`}, needs 3:1`,
+      );
+    }
+  }
   for (const role of BOUNDARY_ROLES) {
     const surfaces =
       role.startsWith("--status-avatar-") || role === "--status-away"
@@ -554,11 +601,17 @@ const accentFamilies = [
 ];
 const ACCENT_PAIRS = [
   ["--text-dock-count", "--surface-dock-count"],
+  ["--text-corner-count", "--surface-corner-count"],
   ["--text-on-selection", "--surface-text-selection"],
   ["--text-on-selection-own", "--surface-text-selection-own"],
   ["--text-sidebar-selected", "--surface-sidebar-selected"],
+  ["--text-standard", "--surface-sidebar-row-active"],
+  ["--text-standard", "--affordance-sidebar-row-active-hover"],
+  ["--text-navigation-unread", "--surface-sidebar-row-active"],
+  ["--text-navigation-unread", "--affordance-sidebar-row-active-hover"],
   ["--text-sidebar-hover", "--affordance-sidebar-hover"],
   ["--text-message-link", "--surface-message"],
+  ["--text-unread-divider", "--surface-panel"],
   ["--text-standard", "--surface-message"],
   ["--text-navigation-selected", "--surface-navigation-selected"],
   ["--text-navigation-selected", "--bg-chrome-selected"],
@@ -644,6 +697,27 @@ for (const family of accentFamilies) {
             `${family}/${level}/${mode}: --border-accent on ${surfaceRole} — ${ratio === null ? "unresolved color" : `${ratio.toFixed(3)}:1`}, needs 3:1`,
           );
       }
+      {
+        const border = resolve(map, "--border-prominent");
+        const surface = resolve(map, "--affordance-sidebar-hover");
+        const ratio = border && surface ? wcagRatio(border, surface) : null;
+        if (ratio === null || ratio < 3)
+          boundaryFailures.push(
+            `${family}/${level}/${mode}: --border-prominent on --affordance-sidebar-hover — ${ratio === null ? "unresolved color" : `${ratio.toFixed(3)}:1`}, needs 3:1`,
+          );
+      }
+      for (const surfaceRole of [
+        "--surface-sidebar-row-active",
+        "--affordance-sidebar-row-active-hover",
+      ]) {
+        const border = resolve(map, "--border-row-control-active");
+        const surface = resolve(map, surfaceRole);
+        const ratio = border && surface ? wcagRatio(border, surface) : null;
+        if (ratio === null || ratio < 3)
+          boundaryFailures.push(
+            `${family}/${level}/${mode}: --border-row-control-active on ${surfaceRole} — ${ratio === null ? "unresolved color" : `${ratio.toFixed(3)}:1`}, needs 3:1`,
+          );
+      }
       for (const baseRole of MESSAGE_ICON_ROLES) {
         for (const [role, surfaceRole] of [
           [baseRole, "--surface-message"],
@@ -690,6 +764,14 @@ const on = (foregrounds, grounds) =>
   grounds.flatMap((ground) => foregrounds.map((fg) => [fg, ground]));
 const GROUNDED = [
   ["--text-sidebar-selected", "--surface-sidebar-selected"],
+  ...on(
+    [
+      "--text-standard",
+      "--text-navigation-unread",
+      "--border-row-control-active",
+    ],
+    ["--surface-sidebar-row-active", "--affordance-sidebar-row-active-hover"],
+  ),
   ["--text-sidebar-hover", "--affordance-sidebar-hover"],
   ["--text-navigation-selected", "--surface-navigation-selected"],
   ["--text-navigation-selected", "--bg-chrome-selected"],
@@ -764,6 +846,7 @@ const GROUNDED = [
     [
       "--surface-base",
       "--surface-panel",
+      "--surface-sheet-card",
       "--surface-popover",
       "--surface-inset",
       "--surface-message",

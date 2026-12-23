@@ -89,6 +89,7 @@ export async function readProjectGit({ input, relay, key, signal }) {
       }
       return {
         head: null,
+        branch: null,
         commits: [],
         files: [],
         readme: null,
@@ -111,14 +112,15 @@ export async function readProjectGit({ input, relay, key, signal }) {
       url,
       read.commit ?? "HEAD",
     );
-    return await readGitSnapshot(run, read);
+    const branch = /^ref: refs\/heads\/(.+)\tHEAD$/m.exec(refs)?.[1] ?? null;
+    return await readGitSnapshot(run, read, branch);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 }
 
 /** Git plumbing uses NUL record boundaries; filenames never become shell arguments. */
-export async function readGitSnapshot(run, read) {
+export async function readGitSnapshot(run, read, branch = null) {
   const head = (await run("rev-parse", "--verify", "FETCH_HEAD^{commit}"))
     .toString()
     .trim();
@@ -171,6 +173,7 @@ export async function readGitSnapshot(run, read) {
   );
   const snapshot = {
     head,
+    branch,
     commits,
     files,
     readme: await content(readme),

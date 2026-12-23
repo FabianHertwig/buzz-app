@@ -27,7 +27,10 @@ async function pull(page, from, to) {
   const end = await header(page, to).boundingBox();
   await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2);
   await page.mouse.down();
-  await page.mouse.move(end.x + end.width / 2, end.y + end.height / 2, {
+  // The target header's middle is the tie between its two sides: aim at the
+  // half facing the way the card moves.
+  const toward = end.y < start.y ? 0.25 : 0.75;
+  await page.mouse.move(end.x + end.width / 2, end.y + end.height * toward, {
     steps: 8,
   });
 }
@@ -60,7 +63,9 @@ test("dragging a group header moves the whole group, keeps its state, and persis
   // A cancelled drag shows its landing edge, then leaves everything unchanged.
   await pull(page, "laptop", "work");
   await expect(laptop).toHaveAttribute("data-section-dragging");
-  await expect(page.locator('[class*="channelDragOverlay"]')).toHaveCSS(
+  // Cards keep their state while one moves.
+  await expect(work.locator("details")).toHaveAttribute("open");
+  await expect(page.locator('[class*="cardDragOverlay"]')).toHaveCSS(
     "translate",
     "none",
   );
@@ -79,7 +84,10 @@ test("dragging a group header moves the whole group, keeps its state, and persis
   const y = own.y + own.height / 2;
   await page.mouse.move(x, y);
   await page.mouse.down();
-  await page.mouse.move(x, y - 40, { steps: 4 });
+  // The pointer's half of the neighbour's header decides the side, so aim at
+  // the upper half of the header above: its insertion edge is "before" it.
+  const above = await header(page, "missing").boundingBox();
+  await page.mouse.move(x, above.y + above.height / 4, { steps: 4 });
   await expect(laptop).toHaveAttribute("data-section-dragging");
   await expect(
     page.locator('[data-sidebar-section="group:missing"]'),
@@ -337,7 +345,9 @@ test("group landing edge follows list order when text size changes during a drag
   // At enlarged text sizes, grab the header's leading edge, clear of its actions.
   await page.mouse.move(initial.x + 12, initial.y + initial.height / 2);
   await page.mouse.down();
-  await page.mouse.move(enlarged.x + 12, enlarged.y + enlarged.height / 2, {
+  // An empty card's header center is its center, where either side is a
+  // sub-pixel tie; the lower part of the header is unambiguously after.
+  await page.mouse.move(enlarged.x + 12, enlarged.y + enlarged.height * 0.75, {
     steps: 8,
   });
   await expect(missing).toHaveAttribute("data-drop-edge", "after");
@@ -362,7 +372,7 @@ test("group landing edge follows list order when text size changes during a drag
   expect(initial.y).toBeGreaterThan(target.y);
   await page.mouse.move(
     target.x + target.width / 2,
-    target.y + target.height / 2,
+    target.y + target.height * 0.75,
   );
   await expect(missing).toHaveAttribute("data-drop-edge", "after");
   await page.mouse.up();
@@ -370,4 +380,99 @@ test("group landing edge follows list order when text size changes during a drag
     .poll(() => groups(page))
     .toEqual(["group:missing", "group:work", "group:laptop"]);
   await expect.poll(() => app.report.sidebarPublications?.length ?? 0).toBe(1);
+});
+
+test.describe("a list taller than the window", () => {
+  const tall = Array.from({ length: 10 }, (_, i) => ({
+    id: `g${i}`,
+    name: `Group ${i}`,
+    order: i + 1,
+  }));
+  test.use({
+    largeSidebar: true,
+    sidebarIcons: false,
+    // A bare array of groups would be read as a [value, options] pair.
+    savedSidebar: [tall, { scope: "test" }],
+    savedSidebarAssignments: Object.fromEntries(
+      Array.from({ length: 60 }, (_, i) => [
+        `dm-${String(i).padStart(3, "0")}`,
+        `g${Math.floor(i / 6)}`,
+      ]),
+    ),
+  });
+
+  // Only WebKit on macOS goes wrong here: it can show a list that a drag
+  // auto-scrolled away from where the page has it. The auto-scroller in
+  // src/shared/DndContext.tsx prevents that; dnd-kit's own does not. Other
+  // engines pass either way. CI runs WebKit on Linux, which does not have the
+  // fault, so only a local macOS WebKit run can fail this.
+  test("the list still scrolls from where it is shown after a drag auto-scrolls it", async ({
+    page,
+    app,
+  }) => {
+    await page.goto(app.origin);
+    await openPage(page, "Messages");
+    const list = page.getByRole("navigation", { name: "Subscribed channels" });
+    const scrolled = () => list.evaluate((element) => element.scrollTop);
+    await expect(header(page, "g6")).toBeAttached();
+    const edges = await list.boundingBox();
+    const middle = edges.y + edges.height / 2;
+    await page.mouse.move(edges.x + edges.width / 2, middle);
+    await page.mouse.wheel(0, 1500);
+    await expect.poll(scrolled).toBe(1500);
+
+    // Hold a card just inside the top edge's band, where the list scrolls
+    // slowly, and leave while it is still mid-list: reaching either end puts
+    // the list back in step by itself.
+    const grip = await header(page, "g6").boundingBox();
+    const x = grip.x + grip.width / 2;
+    await page.mouse.move(x, grip.y + grip.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x, edges.y + edges.height * 0.13, { steps: 8 });
+    // Checked every frame in the page: the list moves on while a check from
+    // here is on its way.
+    await list.evaluate(
+      (element) =>
+        new Promise((resolve) => {
+          const check = () =>
+            element.scrollTop < 1300 ? resolve() : requestAnimationFrame(check);
+          check();
+        }),
+    );
+    // Two equal readings: the list has stopped, so a header can be aimed at.
+    await page.mouse.move(x, middle);
+    let held;
+    await expect
+      .poll(async () => {
+        const last = held;
+        held = await scrolled();
+        return held === last;
+      })
+      .toBe(true);
+    // Land one card up, so nothing above the view moves. The sidebar keeps its
+    // top rows in place by scrolling when they do, and so does revealing a
+    // moved header that is out of view. Either scroll would also fix the list.
+    const above = await header(page, "g5").boundingBox();
+    await page.mouse.move(x, above.y + above.height / 4, { steps: 4 });
+    await expect(
+      page.locator('[data-sidebar-section="group:g5"]'),
+    ).toHaveAttribute("data-drop-edge", "before");
+    await page.mouse.up();
+    await expect
+      .poll(async () => (await groups(page)).slice(5, 8))
+      .toEqual(["group:g4", "group:g6", "group:g5"]);
+    await page.evaluate(
+      () =>
+        new Promise((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(resolve)),
+        ),
+    );
+    expect(await scrolled()).toBe(held);
+
+    // A wheel scroll starts from where the list is shown, so a tick that moves
+    // the page further than it asked exposes the difference. A screenshot
+    // would not: that is drawn from the page's own position.
+    await page.mouse.wheel(0, 3);
+    await expect.poll(async () => (await scrolled()) - held).toBe(3);
+  });
 });

@@ -1,6 +1,8 @@
 import type { Context } from "../../plugins/author";
 import { UUID, PUBKEY, docAddress } from "./model";
 import { communityOrigin } from "./links";
+export const MAX_QUERY_LENGTH = 512;
+
 export type DocumentView = {
   edit?: boolean;
   dialog?: "share" | "history" | "link" | "delete";
@@ -14,6 +16,7 @@ export type WorkingRoute = DocumentView & {
   draft?: string;
   query?: string;
   trash?: boolean;
+  shared?: boolean;
   community?: string;
 };
 export type OpenTarget = Parameters<Context["navigation"]["open"]>[0];
@@ -24,6 +27,7 @@ const keys = new Set([
   "draft",
   "query",
   "trash",
+  "shared",
   "edit",
   "dialog",
   "revision",
@@ -54,10 +58,10 @@ export function workingRoute(value: unknown): WorkingRoute | undefined {
     return;
   if (
     row.query !== undefined &&
-    (typeof row.query !== "string" || row.query.length > 512)
+    (typeof row.query !== "string" || row.query.length > MAX_QUERY_LENGTH)
   )
     return;
-  for (const key of ["edit", "trash"]) {
+  for (const key of ["edit", "trash", "shared"]) {
     if (row[key] === "true") row[key] = true;
     else if (row[key] === "false") row[key] = false;
     else if (row[key] !== undefined && typeof row[key] !== "boolean") return;

@@ -1,6 +1,7 @@
-import { localActivity } from "./local-activity";
+import { isStableArray } from "../../shared/freeze-array.ts";
+import { localActivity, localWorkMatchesThread } from "./local-activity";
 import type { createAgentActivity } from "./activity";
-import { requestWork } from "./request-work";
+import { indicatorWork } from "./request-work";
 
 type Snapshot = ReturnType<
   ReturnType<typeof createAgentActivity>["queries"]["snapshot"]
@@ -21,7 +22,7 @@ function linkedTurns(turns: Turns, channelId: string, rootId: string) {
         else if (linked.at(-1) !== turn) linked.push(turn);
       }
     index = built;
-    if (Object.isFrozen(turns)) threadTurns.set(turns, index);
+    if (isStableArray(turns)) threadTurns.set(turns, index);
   }
   return index.get(`${channelId}\n${rootId}`) ?? [];
 }
@@ -40,7 +41,8 @@ export function threadWorkingAgents(
     .filter(
       (row) =>
         row.channelId === channelId &&
-        row.threadRootId === rootId &&
+        row.sourceRootId !== null &&
+        localWorkMatchesThread(row, rootId) &&
         (row.state === "waiting" || row.state === "working") &&
         !(
           represented?.messageId === row.messageId &&
@@ -61,9 +63,9 @@ export function threadWorkingAgents(
           .map((request) => request.messageId) ?? [],
     ),
   ];
-  const work = requestWork(activity, channelId, requests);
+  const work = indicatorWork(activity, channelId, requests);
   const elsewhere = represented?.agents.size
-    ? requestWork(
+    ? indicatorWork(
         activity,
         channelId,
         requests.filter((id) => id !== represented.messageId),

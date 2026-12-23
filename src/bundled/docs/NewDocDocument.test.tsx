@@ -4,11 +4,15 @@ import { render, workspaceFixture, advance, gate } from "./ui-testing";
 import { act, fireEvent, screen } from "@testing-library/react";
 import { StrictMode } from "react";
 import { expect, it, vi } from "vitest";
-import { docKey } from "./model";
+import { docKey, MAX_DOC_BYTES } from "./model";
+import type { RelaySession } from "../../features/relay/session";
 import { NewDocDocument, type NewDraft } from "./NewDocDocument";
 
-async function fixture(initial: Partial<NewDraft> = {}) {
-  const f = await workspaceFixture();
+async function fixture(
+  initial: Partial<NewDraft> = {},
+  sessionForWorkspace?: (session: RelaySession) => RelaySession,
+) {
+  const f = await workspaceFixture(undefined, sessionForWorkspace);
   const { workspace } = f;
   const realCreate = workspace.create;
   const create = vi.spyOn(workspace, "create");
@@ -93,6 +97,66 @@ it("auto-saves body-only docs with an untitled fallback", async () => {
     title: "Untitled doc",
     markdown: "First thought",
   });
+});
+
+it("waits for an oversized new draft to fit before creating it", async () => {
+  const f = await fixture({ markdown: "x".repeat(MAX_DOC_BYTES + 1) });
+  expect(screen.getByRole("status")).toHaveTextContent("Save paused");
+  await advance(1500);
+  expect(f.create).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Doc actions" }));
+  await advance(0);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Markdown source" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Markdown" }), {
+    target: { value: "Shortened draft" },
+  });
+  await advance(1500);
+  await f.finishCreate();
+  expect(f.create).toHaveBeenCalledOnce();
+  expect(f.onCreated).toHaveBeenCalledOnce();
+});
+
+it("disables retry while a failed new draft is oversized", async () => {
+  const f = await fixture({ markdown: "First thought" });
+  f.create.mockRejectedValueOnce(new Error("Relay unavailable"));
+  await advance(1500);
+  const retry = screen.getByRole("button", { name: "Retry save" });
+  expect(retry).toBeEnabled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Doc actions" }));
+  await advance(0);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Markdown source" }));
+  const source = screen.getByRole("textbox", { name: "Markdown" });
+  fireEvent.change(source, {
+    target: { value: "x".repeat(MAX_DOC_BYTES + 1) },
+  });
+  expect(retry).toBeDisabled();
+
+  fireEvent.change(source, { target: { value: "Shortened draft" } });
+  expect(retry).toBeEnabled();
+  fireEvent.click(retry);
+  await f.finishCreate();
+  expect(f.create).toHaveBeenCalledTimes(2);
+  expect(f.onCreated).toHaveBeenCalledOnce();
+});
+
+it("requests uncached media before a new doc has a channel", async () => {
+  const relayImage = `https://docs.example.test/media/${"a".repeat(64)}.png`;
+  const proxy = "https://proxy.example.test/image.png";
+  const f = await fixture(
+    { markdown: `![Diagram](${relayImage})` },
+    (session) => ({
+      ...session,
+      media: (url, _size, channel) =>
+        url === relayImage && channel === null ? proxy : undefined,
+    }),
+  );
+  expect(screen.getByRole("img", { name: "Diagram" })).toHaveAttribute(
+    "src",
+    proxy,
+  );
+  expect(f.create).not.toHaveBeenCalled();
 });
 
 it.each(["typing", "composition"])(

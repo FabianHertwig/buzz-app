@@ -1,5 +1,9 @@
 import { Service, type Context } from "@deepseek-ai/cordis";
-import { createContributions } from "../../plugins/contributions";
+import { isValidElement } from "react";
+import {
+  createContributions,
+  type Contribution,
+} from "../../plugins/contributions";
 import {
   readView,
   subscribeView,
@@ -17,7 +21,12 @@ import {
   regionLabels,
   soloRegionLabel,
 } from "../solo/region-labels";
+import {
+  registerSoloRegionHandleToken,
+  soloRegionHandleToken,
+} from "./solo-navigation-handle";
 import { soloDraft, soloDraftTarget } from "./routes";
+import type { SidebarSections } from "./sidebar-sections-service";
 import { createSoloWorkspaces } from "./solo-workspaces";
 import {
   projectSoloRegions,
@@ -31,6 +40,7 @@ import type {
   SoloRegionHandle,
   SoloRegionSnapshot,
   SoloRegionSource,
+  SoloWorkspaceCreateAction,
 } from "./solo-navigation-contract";
 
 type Runtime = {
@@ -45,6 +55,13 @@ export type SoloNavigationSnapshot = SoloPlacement &
 const readers = new WeakMap<RelaySession, SoloNavigationService>();
 export const soloNavigationFor = (session: RelaySession) =>
   readers.get(session);
+export type RegisteredCreateAction = Contribution<SoloWorkspaceCreateAction>;
+const createActionOrder = (
+  a: RegisteredCreateAction,
+  b: RegisteredCreateAction,
+) =>
+  (a.order ?? 0) - (b.order ?? 0) ||
+  (a.key < b.key ? -1 : a.key > b.key ? 1 : 0);
 /** Region drafts share a workspace slot unless the source supplies a stable key. */
 export const regionDraftKey = (
   label: string,
@@ -83,8 +100,13 @@ const samePlacement = (a: SoloNavigationSnapshot, b: SoloNavigationSnapshot) =>
 /** The connection owns source binding even while the sidebar is unmounted. */
 export class SoloNavigationService extends Service implements SoloNavigation {
   readonly version = 2 as const;
+  readonly independentWorkspaces = true as const;
+  readonly workspaceCreateActions = true as const;
   readonly workspaces;
   private readonly contributions;
+  private readonly createActionEntries;
+  private createActionSnapshot: readonly RegisteredCreateAction[] = [];
+  private orderedCreateActions: readonly RegisteredCreateAction[] = [];
   private readonly listeners = new Set<() => void>();
   private readonly runtimes = new Map<RegisteredSoloSource, Runtime>();
   private binding: SoloRegionBinding | undefined;
@@ -105,13 +127,23 @@ export class SoloNavigationService extends Service implements SoloNavigation {
   >();
   private refreshing = false;
   private refreshAgain = false;
+  private readonly plugins:
+    | Pick<PluginManager, "snapshot" | "subscribe">
+    | undefined;
 
   constructor(
     ctx: Context,
     private readonly relay: RelayData,
-    private readonly plugins?: Pick<PluginManager, "snapshot" | "subscribe">,
+    plugins?: Pick<PluginManager, "snapshot" | "subscribe">,
   ) {
     super(ctx, "soloNavigation");
+    // Only these two: cordis hands plugins a proxy that reads any data
+    // property, so a field holding the whole manager would give any plugin
+    // its install, enable and remove methods.
+    this.plugins = plugins && {
+      snapshot: () => plugins.snapshot(),
+      subscribe: (listener) => plugins.subscribe(listener),
+    };
     this.workspaces = createSoloWorkspaces(
       (binding) =>
         sameBinding(this.binding, binding)
@@ -123,6 +155,8 @@ export class SoloNavigationService extends Service implements SoloNavigation {
       SoloRegionSource & { identity: object }
     >(ctx);
     ctx.effect(() => this.contributions.subscribe(this.refresh));
+    this.createActionEntries =
+      createContributions<SoloWorkspaceCreateAction>(ctx);
     ctx.effect(() => relay.subscribe(this.bind));
     if (plugins) ctx.effect(() => plugins.subscribe(this.refresh));
     const navigation = ctx.navigation;
@@ -152,6 +186,34 @@ export class SoloNavigationService extends Service implements SoloNavigation {
   }
   snapshot = () => this.value;
   sources = () => this.contributions.snapshot();
+  /** Workspace create actions from running plugins, in menu order. */
+  createActions = () => {
+    const entries = this.createActionEntries.snapshot();
+    if (entries !== this.createActionSnapshot) {
+      this.createActionSnapshot = entries;
+      this.orderedCreateActions = Object.freeze(
+        [...entries].sort(createActionOrder),
+      );
+    }
+    return this.orderedCreateActions;
+  };
+  subscribeCreateActions = (listener: () => void) =>
+    this.createActionEntries.subscribe(listener);
+  private sidebarSections(): SidebarSections | undefined {
+    return this.ctx.reflect.get("sidebarSections") as
+      | SidebarSections
+      | undefined;
+  }
+  hostedCardKey = (identity: object | undefined): string | undefined => {
+    if (!identity) return undefined;
+    const cards = this.sidebarSections()?.snapshot() ?? [];
+    const match = cards.find(
+      (card) => soloRegionHandleToken(card.soloRegion)?.identity === identity,
+    );
+    return match ? `plugin:${match.key}` : undefined;
+  };
+  subscribeCards = (listener: () => void) =>
+    this.sidebarSections()?.subscribe(listener) ?? (() => {});
   reveal = (channelId: string, explicit = true) => {
     const target = this.ctx.navigation?.snapshot().entry.target;
     if (
@@ -502,13 +564,75 @@ export class SoloNavigationService extends Service implements SoloNavigation {
       ? { source: region.source, binding }
       : undefined;
   }
-  async openCreatedWorkspace(workspaceId: string): Promise<boolean> {
-    const region = this.value.regions.find(
-      (item) => item.source && !item.hidden && item.reason !== "disabled",
+  private orderedVisibleRegions(composition = false): readonly SoloRegion[] {
+    const visible = this.value.regions.filter(
+      (item) => !item.hidden && item.reason !== "disabled",
     );
-    const source = region?.source;
-    if (!source?.composeWorkspaces || !source.openWorkspace) return false;
+    const scope = this.value.binding?.scope ?? this.session?.scope;
+    if (!scope) return visible;
+    const saved = readView<unknown>(scope, "channel-sidebar", null);
+    const savedOrder =
+      saved && typeof saved === "object"
+        ? composition &&
+          "soloRegionOrder" in saved &&
+          Array.isArray(saved.soloRegionOrder)
+          ? saved.soloRegionOrder
+          : "contributionOrder" in saved &&
+              Array.isArray(saved.contributionOrder)
+            ? saved.contributionOrder
+            : []
+        : [];
+    const order = savedOrder.filter(
+      (key): key is string => typeof key === "string",
+    );
+    if (!order.length) return visible;
+    const cards = this.sidebarSections()?.snapshot() ?? [];
+    const cardKeyByIdentity = new Map<object, string>();
+    for (const card of cards) {
+      const token = soloRegionHandleToken(card.soloRegion);
+      if (token) cardKeyByIdentity.set(token.identity, `plugin:${card.key}`);
+    }
+    const position = new Map(order.map((key, index) => [key, index]));
+    const rank = (region: SoloRegion) => {
+      const cardKey = region.source
+        ? cardKeyByIdentity.get(region.source.identity)
+        : undefined;
+      if (cardKey !== undefined) {
+        const cardPos = position.get(cardKey);
+        if (cardPos !== undefined) return cardPos;
+      }
+      return (
+        position.get(`solo-region:${region.key}`) ?? Number.MAX_SAFE_INTEGER
+      );
+    };
+    return visible
+      .map((region, index) => ({ region, index }))
+      .sort((a, b) => rank(a.region) - rank(b.region) || a.index - b.index)
+      .map(({ region }) => region);
+  }
+  async openCreatedWorkspace(workspaceId: string): Promise<boolean> {
+    const visible = this.orderedVisibleRegions();
+    const primary = this.orderedVisibleRegions(true).find(
+      (item) => item.source && !this.hostedCardKey(item.source.identity),
+    );
+    const compositionOwner = primary?.source?.composeWorkspaces
+      ? primary
+      : undefined;
+    const candidates = visible.filter(
+      (item) =>
+        typeof item.source?.openWorkspace === "function" &&
+        (!item.source.composeWorkspaces || item === compositionOwner),
+    );
     const binding = this.value.binding;
+    const ready = binding ? candidates.find((item) => !item.reason) : undefined;
+    const region =
+      ready ??
+      (compositionOwner &&
+      typeof compositionOwner.source?.openWorkspace === "function"
+        ? compositionOwner
+        : undefined);
+    const source = region?.source;
+    if (!source?.openWorkspace) return false;
     if (!binding || region?.reason)
       throw new Error("Workspace selection is not ready. Try again.");
     await source.openWorkspace(binding, workspaceId);
@@ -517,6 +641,32 @@ export class SoloNavigationService extends Service implements SoloNavigation {
   retry = (key: string) => {
     if (this.sources().some((source) => source.key === key)) this.bind(true);
   };
+  registerWorkspaceCreateAction(action: SoloWorkspaceCreateAction) {
+    if (!this.ctx.pluginOwner)
+      throw new Error("Create actions must belong to an installed plugin");
+    if (
+      typeof action?.id !== "string" ||
+      !action.id ||
+      typeof action.label !== "string" ||
+      !action.label.trim() ||
+      action.label.length > 40 ||
+      !isValidElement(action.icon) ||
+      typeof action.run !== "function" ||
+      (action.preferred !== undefined &&
+        typeof action.preferred !== "boolean") ||
+      (action.order !== undefined && !Number.isFinite(action.order))
+    )
+      throw new Error("Invalid workspace create action");
+    const { id, label, icon, preferred, order, run } = action;
+    return this.createActionEntries.register(this.ctx, {
+      id,
+      label,
+      icon,
+      preferred,
+      order,
+      run,
+    });
+  }
   registerSource(source: SoloRegionSource): SoloRegionHandle {
     const owner = this.ctx.pluginOwner;
     if (!owner)
@@ -578,10 +728,12 @@ export class SoloNavigationService extends Service implements SoloNavigation {
       };
     };
     this.contributions.register(this.ctx, { ...source, identity });
-    return Object.freeze({
+    const handle: SoloRegionHandle = Object.freeze({
       label,
       draftContext: true,
       teamRowChannelGroups: true,
+      teamRowControls: true,
+      teamRowTiles: true,
       state(binding) {
         current(binding);
         const registered = host
@@ -687,6 +839,15 @@ export class SoloNavigationService extends Service implements SoloNavigation {
           );
       },
     });
+    registerSoloRegionHandleToken(handle, {
+      pluginId: owner.id,
+      key: `${owner.id}/${source.id}`,
+      label,
+      identity,
+      title: source.title,
+      composeWorkspaces: Boolean(source.composeWorkspaces),
+    });
+    return handle;
   }
 }
 

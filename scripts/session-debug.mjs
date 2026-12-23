@@ -13,13 +13,15 @@ export function threadId(value) {
   if (/^[a-f0-9]{64}$/i.test(value)) return value.toLowerCase();
   try {
     const url = new URL(value);
-    if (url.protocol !== "buzz:" || url.hostname !== "message")
-      throw new Error();
+    const isMessage =
+      (url.protocol === "buzz:" && url.hostname === "message") ||
+      (url.protocol === "https:" && /^\/open\/message\/?$/.test(url.pathname));
+    if (!isMessage) throw new Error();
     const id = url.searchParams.get("thread") || url.searchParams.get("id");
     if (/^[a-f0-9]{64}$/i.test(id)) return id.toLowerCase();
   } catch {}
   throw new Error(
-    "Use a Buzz thread ID, buzz://message link, or --file /absolute/session.jsonl",
+    "Use a Buzz thread ID, Buzz message link, or --file /absolute/session.jsonl",
   );
 }
 async function* files(root) {
@@ -93,7 +95,7 @@ export async function createInspector({
   rates = {},
 }) {
   const home = homedir();
-  // Buzz's Codex home (see src/bundled/codex/codex.sh), then the user's,
+  // Buzz's Codex home (see src/bundled/codex/launcher.ts), then the user's,
   // which holds threads from older Buzz builds.
   const buzzCodex =
     process.platform === "darwin"

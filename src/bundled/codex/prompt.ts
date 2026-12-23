@@ -37,16 +37,6 @@ export type Conversation = {
 };
 export const rootOf = (event: EventData) =>
   threadReference(event)?.rootId ?? event.id;
-export function developerInstructions(
-  agent: Pick<AgentHandle, "name" | "pubkey">,
-  /** The base prompt, composed for the thread. */
-  base: string,
-) {
-  return `You are ${agent.name} (pubkey ${agent.pubkey}), a coding agent in Buzz.
-The buzz namespace provides the shared Buzz tools, including messages, reactions, reads, uploads, canvas, and encrypted memory. Prefer these tools for Buzz operations. You may use the buzz CLI through the agent-specific BUZZ_CREDENTIAL_PROVIDER supplied by the runtime to this thread's shell commands. The host handles access and signing as this agent without exposing private keys. If that provider is unavailable or refuses an operation, use the available Buzz tools or report the blocker. Do not look for credentials, read private keys, change the provider, or pair the CLI as your owner. Use Codex's native coding tools in the workspace.
-
-${base}`;
-}
 /** What a conversation's Codex thread is. A conversation without a root is
  * a whole one, as every conversation of an agent with channel scope is. */
 export const sessionPlace = (conversation: {
@@ -151,19 +141,23 @@ export function turnInput(
   agent: AgentKey,
   event: EventData,
   conversation: Conversation,
-  text: string,
   steering = false,
   /** The Buzz tools' note for the end of the turn, if any. */
   note?: string,
   /** A plugin's wake, whose section takes the place of `event`'s. */
   wake?: ConversationWake,
-  /** The names shown beside the event author's pubkey, when known. */
-  names?: AuthorNames,
+  /** The agent's owner, and the names shown beside a pubkey when known. */
+  people?: Readonly<{
+    owner?: string | undefined;
+    names?: ((pubkey: string) => AuthorNames | undefined) | undefined;
+  }>,
 ) {
   const section = steering
     ? "new-message-arrived-while-you-were-working"
     : "buzz-event";
-  const body = wake ? wakeSection(wake) : eventBody(event, text, names);
+  const body = wake
+    ? wakeSection(wake)
+    : eventBody(event, people?.names?.(event.pubkey), people);
   const replyTo = conversation.sourceRoot ? conversation.root : rootOf(event);
   const routing = conversation.topLevel
     ? { posting: "top-level" }

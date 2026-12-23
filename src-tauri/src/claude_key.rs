@@ -40,12 +40,12 @@ const NOT_A_KEY: &str =
     "That is not an Anthropic API key. Create one at console.anthropic.com and paste it here.";
 
 /// Whether `process_id` of `plugin` may be given the key: Buzz's Claude,
-/// which starts its copy through `claude-sh`, and the protected release.
+/// which starts its own managed copy as `claude`, and the protected release.
 pub(crate) fn may_have(plugin: &str, process_id: &str) -> bool {
     plugin == PLUGIN
         && matches!(
             process_id,
-            "claude-sh" | "claude-protected-arm64" | "claude-protected-x64"
+            "claude" | "claude-protected-arm64" | "claude-protected-x64"
         )
 }
 

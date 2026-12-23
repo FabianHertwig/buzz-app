@@ -19,17 +19,22 @@ import {
  * the highlight, a choice, Escape, closing or a change of `within` comes
  * first. A change of `within` also leaves the highlight unmoved. Enter on
  * an action row waits the same way while no result row has arrived, unless
- * the user highlighted that row. The hook draws nothing; rows keep their own markup. */
+ * the user highlighted that row. With `holdFirst`, Enter waits the same way
+ * even on a result row, unless the user highlighted it. The hook draws
+ * nothing; rows keep their own markup. */
 export function useSearchHighlight({
   query,
   keys,
   onChoose,
+  onCancelPendingChoice,
   open = true,
   onOpen,
   highlightEmpty = false,
   wrap = false,
   pending = false,
+  holdFirst,
   isAction,
+  passOver,
   initial,
   followFirst = false,
   within,
@@ -38,6 +43,9 @@ export function useSearchHighlight({
   /** Row keys, in display order. */
   keys: readonly string[];
   onChoose: (key: string) => void;
+  /** Drops a choice the caller is holding when the user moves to another
+   * row, clears the highlight, makes a new choice, or presses Escape. */
+  onCancelPendingChoice?: (() => void) | undefined;
   /** Whether the rows are showing, for a picker in a popup. Reopening
    * scrolls the highlighted row back into view. */
   open?: boolean;
@@ -52,9 +60,15 @@ export function useSearchHighlight({
   wrap?: boolean;
   /** A row that should lead may still arrive for this text. */
   pending?: boolean;
+  /** While set, the first row may still give way to another for this text.
+   * The predicate identifies which automatic highlight starts that wait. */
+  holdFirst?: ((key: string) => boolean) | undefined;
   /** Whether a row acts on the search, such as narrowing it, rather than
    * being a result. */
   isAction?: ((key: string) => boolean) | undefined;
+  /** Rows only a move highlights, such as suggestions: the first highlight,
+   * and a waiting Enter, go to the first row after them. */
+  passOver?: ((key: string) => boolean) | undefined;
   /** The row highlighted as the picker mounts, such as the one highlighted
    * when it last closed; "" highlights none until the keyboard, pointer or
    * query does. Read once. */
@@ -89,7 +103,8 @@ export function useSearchHighlight({
   const valid =
     selection.query === query &&
     (selection.cleared || keys.includes(selection.key));
-  const fallback = highlightEmpty || query.trim() ? (keys[0] ?? "") : "";
+  const first = keys.find((key) => !passOver?.(key)) ?? "";
+  const fallback = highlightEmpty || query.trim() ? first : "";
   if (!valid && (selection.query !== query || selection.key !== fallback))
     setSelection({
       query,
@@ -119,16 +134,19 @@ export function useSearchHighlight({
   if (awaiting !== undefined && awaiting !== query) setAwaiting(undefined);
   const choose = (key: string | undefined) => {
     setAwaiting(undefined);
+    onCancelPendingChoice?.();
     if (key) onChoose(key);
   };
+  const holdingFirst = !!holdFirst;
   // biome-ignore lint/correctness/useExhaustiveDependencies: choose calls the latest onChoose.
   useEffect(() => {
-    if (open && awaiting === query && !pending) choose(keys[0]);
-  }, [open, awaiting, query, keys[0], pending]);
+    if (open && awaiting === query && !pending && !holdingFirst) choose(first);
+  }, [open, awaiting, query, first, pending, holdingFirst]);
   const rowId = (key: string) => `${id}-${key}`;
   /** Highlights a row for the user, which drops a waiting Enter. */
   const select = (key: string, pointer = false) => {
     setAwaiting(undefined);
+    if (key !== active) onCancelPendingChoice?.();
     setSelection((previous) => ({
       query,
       key,
@@ -203,8 +221,11 @@ export function useSearchHighlight({
     move(down: boolean) {
       if (keys.length) select(step(down));
     },
-    /** Highlight nothing until the keyboard, pointer or query picks a row. */
-    clear: () =>
+    /** Highlight nothing until the keyboard, pointer or query picks a row.
+     * An Enter waiting for its row is dropped too. */
+    clear: () => {
+      setAwaiting(undefined);
+      onCancelPendingChoice?.();
       setSelection((previous) => ({
         ...previous,
         query,
@@ -213,7 +234,8 @@ export function useSearchHighlight({
         resting: "",
         cleared: true,
         untouched: false,
-      })),
+      }));
+    },
     listId: id,
     rowId,
     /** Spread on the search field. */
@@ -233,6 +255,7 @@ export function useSearchHighlight({
         const key = keys.includes(selection.resting)
           ? selection.resting
           : fallback;
+        if (key !== active) onCancelPendingChoice?.();
         setSelection((previous) =>
           previous.pointer ? { ...previous, key, cleared: !key } : previous,
         );
@@ -275,6 +298,7 @@ export function useSearchHighlight({
           keys.includes(key)
         ) {
           setAwaiting(undefined);
+          if (key !== active) onCancelPendingChoice?.();
           setSelection((previous) => ({
             ...previous,
             query,
@@ -319,9 +343,9 @@ export function useSearchHighlight({
       const index = keys.indexOf(active);
       if (
         event.key === "Enter" &&
-        pending &&
         !(valid && (selection.moves || selection.pointer)) &&
-        keys.every((key) => isAction?.(key))
+        ((index >= 0 && holdFirst?.(active)) ||
+          (pending && keys.every((key) => isAction?.(key) || passOver?.(key))))
       ) {
         event.preventDefault();
         setAwaiting(query);
@@ -332,7 +356,10 @@ export function useSearchHighlight({
         choose(active);
         return true;
       }
-      if (event.key === "Escape") setAwaiting(undefined);
+      if (event.key === "Escape") {
+        setAwaiting(undefined);
+        onCancelPendingChoice?.();
+      }
       if (arrow && keys.length) {
         event.preventDefault();
         select(step(down));

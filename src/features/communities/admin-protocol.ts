@@ -10,15 +10,28 @@ const KINDS: Record<string, number> = { add: 9030, remove: 9031, role: 9032 };
 
 /** Normalized `POST /api/invites` body; unknown fields are dropped. */
 export function inviteRequest(value: unknown) {
-  const { ttl_secs: ttl, max_uses: uses = null } = (value ?? {}) as {
+  const {
+    ttl_secs: ttl,
+    max_uses: uses = null,
+    never_expires: never,
+    confirm_never_expires: confirm,
+  } = (value ?? {}) as {
     ttl_secs?: unknown;
     max_uses?: unknown;
+    never_expires?: unknown;
+    confirm_never_expires?: unknown;
   };
   if (
-    typeof ttl !== "number" ||
-    !Number.isSafeInteger(ttl) ||
-    ttl < MIN_TTL ||
-    ttl > MAX_TTL
+    (never !== undefined && (never !== true || ttl !== undefined)) ||
+    (confirm !== undefined && (confirm !== true || never !== true))
+  )
+    throw new Error("Invalid invite expiry");
+  if (
+    never !== true &&
+    (typeof ttl !== "number" ||
+      !Number.isSafeInteger(ttl) ||
+      ttl < MIN_TTL ||
+      ttl > MAX_TTL)
   )
     throw new Error("Invalid invite expiry");
   if (
@@ -29,7 +42,13 @@ export function inviteRequest(value: unknown) {
       uses > MAX_USES)
   )
     throw new Error("Invalid invite use limit");
-  return { ttl_secs: ttl, max_uses: uses };
+  return never === true
+    ? {
+        never_expires: true,
+        ...(confirm === true && { confirm_never_expires: true }),
+        max_uses: uses,
+      }
+    : { ttl_secs: ttl as number, max_uses: uses };
 }
 
 /** `GET /api/invites` path for one page; `before` is the relay's opaque cursor. */
@@ -103,6 +122,10 @@ export function memberCommand(
   };
 }
 
+/** The relay's refusal of an unconfirmed permanent link (api/invites.rs). */
+export const NEVER_EXPIRES_REFUSAL =
+  "invites that never expire are not allowed on relays that require membership";
+
 // Exact relay refusals (buzz-relay relay_admin.rs, ingest.rs, api/invites.rs).
 // Anything else, including database/internal text, stays a generic summary.
 const REASONS = new Set([
@@ -122,6 +145,7 @@ const REASONS = new Set([
   "invite_not_revocable",
   "invite_not_found",
   "invite_restricted",
+  NEVER_EXPIRES_REFUSAL,
   "community writes are temporarily unavailable",
 ]);
 

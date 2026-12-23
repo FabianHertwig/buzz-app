@@ -7,7 +7,6 @@ import { controlPlane } from "../src/bundled/builderlab/apps/environment";
 import {
   BUILDERLAB_ORIGIN,
   bindingEvent,
-  builderlabResponseStatus,
   createBuilderlab,
 } from "./builderlab.mjs";
 
@@ -134,7 +133,6 @@ it("completes browser sign-in through a loopback callback without exposing the c
     name: "A",
     expiresAt: "2030",
     capabilities: {
-      can_delete_buzz_communities: false,
       can_use_remote_agents: false,
       can_use_builderlab_decisions: false,
       can_use_hosted_transcription: false,
@@ -170,6 +168,39 @@ it("cancels a pending sign-in", async () => {
   await expect(pending).rejects.toThrow("canceled");
 });
 
+it.each([true, false])(
+  "keeps explicit identity unlink semantics across the development broker (reversible=%s)",
+  async (reversible) => {
+    const owner = "ab".repeat(32);
+    const h = account({
+      "/v1/buzz/nostr-identities/current": () =>
+        Response.json({
+          identity: { pubkey_hex: owner },
+          ...(reversible
+            ? { capabilities: { can_repair_identity: true } }
+            : {}),
+        }),
+    });
+    await signIn(h);
+    await h.builderlab.call(reversible ? "unbind" : "legacy-unbind", {
+      expected_pubkey_hex: owner,
+    });
+    expect(h.requests.at(-1)).toMatchObject({
+      path: `/v1/buzz/nostr-identities/${reversible ? "unpair" : "delete"}`,
+    });
+    expect(JSON.parse(h.requests.at(-1).init.body)).toEqual(
+      reversible ? { expected_pubkey_hex: owner } : {},
+    );
+    const before = h.requests.length;
+    await expect(
+      h.builderlab.call(reversible ? "legacy-unbind" : "unbind", {
+        expected_pubkey_hex: owner,
+      }),
+    ).rejects.toThrow("consequences again");
+    expect(h.requests).toHaveLength(before + 1);
+  },
+);
+
 it("forwards only allowlisted fields and ignores unknown actions", async () => {
   const h = account();
   await signIn(h);
@@ -190,71 +221,18 @@ it("forwards only allowlisted fields and ignores unknown actions", async () => {
   expect(await h.builderlab.call("../auth/me", {})).toBeUndefined();
 });
 
-it("forwards the exact deletion tuple for both admission and same-UUID replay", async () => {
-  const h = account({
-    "/v1/buzz/communities/delete": () =>
-      Response.json({ status: "submitted" }, { status: 202 }),
-  });
-  await signIn(h);
-  const request = {
-    community_id: "community",
-    host: "North.communities.buzz.xyz",
-    request_id: "11111111-1111-4111-8111-111111111111",
-    acknowledgement_version: 1,
-    owner_pubkey: "must-not-pass",
-    extra: "dropped",
-  };
-  const admitted = await h.builderlab.call("delete", request);
-  expect(builderlabResponseStatus(admitted)).toBe(202);
-  expect(h.requests.at(-1).path).toBe("/v1/buzz/communities/delete");
-  expect(JSON.parse(h.requests.at(-1).init.body)).toEqual({
-    community_id: request.community_id,
-    host: request.host,
-    request_id: request.request_id,
-    acknowledgement_version: 1,
-  });
-  const replay = await h.builderlab.call("delete", request);
-  expect(builderlabResponseStatus(replay)).toBe(202);
-  expect(h.requests.at(-1).path).toBe("/v1/buzz/communities/delete");
-  expect(JSON.parse(h.requests.at(-1).init.body)).toEqual({
-    community_id: request.community_id,
-    host: request.host,
-    request_id: request.request_id,
-    acknowledgement_version: 1,
-  });
-  expect(
-    h.requests.filter((item) => item.path === "/v1/buzz/communities/delete"),
-  ).toHaveLength(2);
-});
-
-it("does not expose a removed deletion receipt action", async () => {
-  const h = account({});
-  expect(await h.builderlab.call("delete-receipt", {})).toBeUndefined();
-  expect(h.requests).toHaveLength(0);
-});
-
-it.each([
-  [true, true],
-  ["true", false],
-  [1, false],
-  [undefined, false],
-])("maps delete capability %j to literal true=%s", async (value, expected) => {
-  const h = account({
-    "/v1/auth/me": () =>
-      Response.json({
-        subject: "auth0|owner",
-        email: "a@example.com",
-        expires_at: "2030",
-        capabilities: { can_delete_buzz_communities: value },
-      }),
-  });
-  expect((await signIn(h)).capabilities).toEqual({
-    can_delete_buzz_communities: expected,
-    can_use_remote_agents: false,
-    can_use_builderlab_decisions: false,
-    can_use_hosted_transcription: false,
-  });
-});
+it.each(["delete", "delete-receipt"])(
+  "does not expose the removed %s action",
+  async (action) => {
+    const h = account({});
+    await signIn(h);
+    const before = h.requests.length;
+    expect(
+      await h.builderlab.call(action, { community_id: "community" }),
+    ).toBeUndefined();
+    expect(h.requests).toHaveLength(before);
+  },
+);
 
 it("maps hosted transcription only from literal true", async () => {
   const h = account({
@@ -275,20 +253,14 @@ it.each([
   ["oversize", JSON.stringify({ value: "x".repeat(70_000) })],
 ])("rejects a %s downstream response after dispatch", async (_label, body) => {
   const h = account({
-    "/v1/buzz/communities/delete": () =>
+    "/v1/buzz/communities/archive": () =>
       new Response(body, {
-        status: 202,
         headers: { "Content-Type": "application/json" },
       }),
   });
   await signIn(h);
   await expect(
-    h.builderlab.call("delete", {
-      community_id: "community",
-      host: "north.communities.buzz.xyz",
-      request_id: "11111111-1111-4111-8111-111111111111",
-      acknowledgement_version: 1,
-    }),
+    h.builderlab.call("archive", { community_id: "community" }),
   ).rejects.toThrow(/invalid response|too large/);
 });
 
@@ -656,6 +628,35 @@ it.each([
   h.builderlab.signOut();
 });
 
+it.each([
+  { path: "/list-oauth-extensions", method: "POST", allowed: true },
+  { path: "/delete-oauth-extension", method: "POST", allowed: true },
+  { path: "/delete-oauth-extension", method: "GET", allowed: false },
+  { path: "/list-oauth-extensions?foo=bar", method: "POST", allowed: false },
+])(
+  "forwards connection route $method $path: $allowed",
+  async ({ path, method, allowed }) => {
+    const h = account({
+      "/list-oauth-extensions": () => Response.json({ extensions: [] }),
+      "/delete-oauth-extension": () => Response.json({}),
+    });
+    await signIn(h);
+    const count = h.requests.length;
+    const sent = h.builderlab.request(
+      { revision: h.builderlab.snapshot().revision, path, method, body: "{}" },
+      new AbortController().signal,
+    );
+    if (allowed) {
+      await expect(sent).resolves.toMatchObject({ status: 200 });
+      expect(h.requests).toHaveLength(count + 1);
+    } else {
+      await expect(sent).rejects.toThrow("Unsupported");
+      expect(h.requests).toHaveLength(count);
+    }
+    h.builderlab.signOut();
+  },
+);
+
 it("ends the shared session at its advertised expiry", async () => {
   const expires = new Date(Date.now() + 60_000).toISOString();
   const h = account({
@@ -988,7 +989,6 @@ it("keeps the broker sign-in and account projection when a capability-only check
       can_use_remote_agents: true,
       can_use_builderlab_decisions: false,
       can_use_hosted_transcription: false,
-      can_delete_buzz_communities: false,
     },
   });
   expect(h.builderlab.snapshot()).toEqual({

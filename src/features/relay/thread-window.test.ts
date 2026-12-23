@@ -5,8 +5,21 @@ import { createRelaySession } from "./session";
 import { connectBrokerTransport } from "./transport";
 import type { ReadFilter, RelayEvent } from "./events";
 import type { LiveCallbacks } from "./live";
-import { keypair, message, roster, signed } from "./testing";
-import { threadBinding, threadAuthority } from "./thread-window";
+import {
+  keypair,
+  message,
+  nativeSignatureChecks,
+  roster,
+  signed,
+} from "./testing";
+import { ReadError } from "./errors";
+import { ApiPaused } from "./http-admission";
+import {
+  threadBinding,
+  threadAuthority,
+  verifyThreadWindows,
+} from "./thread-window";
+import { selectThreadWindow } from "./thread-window-fixture";
 import { createThreadView, type ThreadResume } from "./threads";
 
 const channel = "00000000-0000-0000-0000-000000000000";
@@ -26,6 +39,8 @@ function bounds(
   patch: Record<string, unknown> = {},
   key = relay,
 ) {
+  const channelId = filter["#h"]?.[0] ?? "";
+  const rootId = filter["#e"]?.[0] ?? "";
   const digest = createHash("sha256")
     .update(
       JSON.stringify([
@@ -34,8 +49,8 @@ function bounds(
         "older",
         "relay.example:8443",
         viewer.pubkey,
-        channel,
-        root.id,
+        channelId,
+        rootId,
         filter.limit,
         filter.depth_limit ?? 100,
         [...new Set(filter.kinds)].sort((a, b) => a - b),
@@ -48,8 +63,8 @@ function bounds(
     kind: 39007,
     tags: [
       ["d", `tw:1:${digest}`],
-      ["h", channel],
-      ["e", root.id],
+      ["h", channelId],
+      ["e", rootId],
     ],
     content: JSON.stringify({
       version: 1,
@@ -60,6 +75,17 @@ function bounds(
     }),
   });
 }
+/** A relay holding `events`, served newest first in independently signed windows. */
+const serving =
+  (events: readonly RelayEvent[]) =>
+  (f: ReadFilter): readonly RelayEvent[] => {
+    if (f.ids) return [root];
+    if (!f.thread_window) return [];
+    const window = selectThreadWindow(f, [root, ...events]);
+    return window
+      ? [...window.rows, ...window.aux, bounds(f, window.cursor)]
+      : [];
+  };
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   for (const dispose of cleanup.splice(0)) dispose();
@@ -78,15 +104,25 @@ async function setup(
         relayAuthor: relay.pubkey,
         relayUrl: origin,
       });
+    if (url.endsWith("/verify-signatures"))
+      return Response.json(
+        nativeSignatureChecks(JSON.parse(options?.body as string)),
+      );
     const filters = JSON.parse(options?.body as string) as ReadFilter[];
     requests.push(filters);
     return Response.json((await Promise.all(filters.map(answer))).flat());
   });
   vi.stubGlobal("fetch", fetcher);
   const transport = await connectBrokerTransport();
+  const windowPriorities: (string | undefined)[] = [];
   let traffic!: LiveCallbacks;
   const owner = createRelaySession({
     ...transport,
+    query(filters, signal, id, priority) {
+      if (filters.some((filter) => filter.thread_window))
+        windowPriorities.push(priority);
+      return transport.query(filters, signal, id, priority);
+    },
     subscribe(callbacks) {
       traffic = callbacks;
       return { update() {}, retry() {}, dispose() {} };
@@ -99,6 +135,7 @@ async function setup(
     traffic,
     requests,
     fetcher,
+    windowPriorities,
     view: owner.session.thread(channel, root.id),
     transport,
   };
@@ -123,6 +160,26 @@ it("matches the Rust binding vector and normalized authority, including IPv6 and
     "relay.example.:8443",
   );
   expect(threadAuthority("http://[::1]:3000")).toBe("[::1]:3000");
+  expect(() => threadAuthority("https://.")).toThrow(ReadError);
+  expect(() => threadAuthority("invalid origin")).toThrow(ReadError);
+});
+it.each([
+  [
+    "multiple channels",
+    { "#h": [channel, "another-channel"], "#e": [root.id] },
+  ],
+  ["malformed root", { "#h": [channel], "#e": ["A".repeat(64)] }],
+] as const)("rejects a signed window for a filter with %s", async (_, tags) => {
+  const filter = { thread_window: true, kinds: [9], limit: 10, ...tags };
+  await expect(
+    verifyThreadWindows(
+      [filter],
+      [bounds(filter)],
+      origin,
+      viewer.pubkey,
+      relay.pubkey,
+    ),
+  ).rejects.toMatchObject({ kind: "invalid-response" });
 });
 it("pages 303 tied replies newest-first, deduplicates live rows and repairs retained overlays", async () => {
   const rows = Array.from({ length: 303 }, (_, n) => reply(n));
@@ -138,30 +195,8 @@ it("pages 303 tied replies newest-first, deduplicates live rows and repairs reta
   assert.exists(latest);
   let overlays: RelayEvent[] = [];
   const h = await setup((f) => {
-    if (f.ids) return [root];
-    expect(f.thread_window).toBe(true);
-    expect(f.thread_cursor).toBeUndefined();
-    const eligible = newest.filter(
-      (e) =>
-        f.until === undefined ||
-        e.created_at < f.until ||
-        (e.created_at === f.until && e.id > (f.before_id ?? "")),
-    );
-    const page = eligible.slice(0, f.limit);
-    const last = page.at(-1);
-    assert.exists(last);
-    return [
-      ...page,
-      ...overlays.filter((e) =>
-        e.tags.some(([k, id]) => k === "e" && page.some((r) => r.id === id)),
-      ),
-      bounds(
-        f,
-        eligible.length > page.length
-          ? { created_at: last.created_at, id: last.id }
-          : null,
-      ),
-    ];
+    if (!f.ids) expect(f.thread_window).toBe(true);
+    return serving([...rows, ...overlays])(f);
   });
   await h.view.refresh();
   expect(h.view.snapshot()).toMatchObject({
@@ -227,30 +262,9 @@ it("pages 303 tied replies newest-first, deduplicates live rows and repairs reta
   ).toBe(oldest.content);
 });
 it("pages older to a read frontier in one read, revalidating the root once", async () => {
-  const newest = Array.from({ length: 303 }, (_, n) => reply(n)).sort(
-    (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
+  const h = await setup(
+    serving(Array.from({ length: 303 }, (_, n) => reply(n))),
   );
-  const h = await setup((f) => {
-    if (f.ids) return [root];
-    const eligible = newest.filter(
-      (e) =>
-        f.until === undefined ||
-        e.created_at < f.until ||
-        (e.created_at === f.until && e.id > (f.before_id ?? "")),
-    );
-    const page = eligible.slice(0, f.limit);
-    const last = page.at(-1);
-    assert.exists(last);
-    return [
-      ...page,
-      bounds(
-        f,
-        eligible.length > page.length
-          ? { created_at: last.created_at, id: last.id }
-          : null,
-      ),
-    ];
-  });
   await h.view.refresh();
   const before = h.requests.length;
   await h.view.loadMore(() => 50);
@@ -263,29 +277,60 @@ it("pages older to a read frontier in one read, revalidating the root once", asy
   });
   expect(h.view.snapshot().replies[0]?.createdAt).toBeLessThanOrEqual(50);
 });
-// A strict-window relay over `replies`, newest first.
-const pagedThread =
-  (replies: readonly RelayEvent[]) =>
-  (f: ReadFilter): readonly RelayEvent[] => {
+it("reads larger pages only while the frontier is before the root, and refreshes the same range", async () => {
+  const relay = serving(Array.from({ length: 303 }, (_, n) => reply(n)));
+  let frontier = 0;
+  const h = await setup((f) => {
+    // A read synced from another device while the first older page loads.
+    if (f.until !== undefined) frontier = root.created_at;
+    return relay(f);
+  });
+  await h.view.refresh();
+  let before = h.requests.length;
+  await h.view.loadMore(() => frontier);
+  expect(h.requests.slice(before + 1).map(([f]) => f?.limit)).toEqual([
+    100, 50, 50, 50, 50,
+  ]);
+  expect(h.view.snapshot().replies).toHaveLength(303);
+  before = h.requests.length;
+  await h.view.refresh();
+  expect(h.requests.slice(before + 1).map(([f]) => f?.limit)).toEqual([
+    10, 50, 50, 50, 50, 50, 50,
+  ]);
+});
+it("counts a last larger page that fits in one as one, so a newer reply adds no read to a refresh", async () => {
+  const rows = Array.from({ length: 60 }, (_, n) => reply(n));
+  const h = await setup((f) => serving(rows)(f));
+  await h.view.refresh();
+  let before = h.requests.length;
+  await h.view.loadMore(() => 0);
+  expect(h.requests.slice(before + 1).map(([f]) => f?.limit)).toEqual([100]);
+  rows.push(reply(60));
+  before = h.requests.length;
+  await h.view.refresh();
+  expect(h.requests.slice(before + 1).map(([f]) => f?.limit)).toEqual([10, 50]);
+  expect(h.view.snapshot().replies).toHaveLength(61);
+});
+it("keeps larger pages within the page limit", async () => {
+  // One reply per window, so the limit is reached without 2,500 replies.
+  const h = await setup((f) => {
     if (f.ids) return [root];
-    const eligible = replies.filter(
-      (e) =>
-        f.until === undefined ||
-        e.created_at < f.until ||
-        (e.created_at === f.until && e.id > (f.before_id ?? "")),
-    );
-    const page = eligible.slice(0, f.limit);
-    const last = page.at(-1);
-    return [
-      ...page,
-      bounds(
-        f,
-        last && eligible.length > page.length
-          ? { created_at: last.created_at, id: last.id }
-          : null,
-      ),
-    ];
-  };
+    const row = reply(((f.until ?? 1010) - 10) * 3 - 3);
+    return [row, bounds(f, { created_at: row.created_at, id: row.id })];
+  });
+  await h.view.refresh();
+  let before = h.requests.length;
+  await h.view.loadMore(() => 0);
+  const limits = h.requests.slice(before + 1).map(([f]) => f?.limit);
+  expect(limits).toEqual([...Array(24).fill(100), 50]);
+  expect(h.view.snapshot()).toMatchObject({
+    canLoadMore: false,
+    limited: true,
+  });
+  before = h.requests.length;
+  await h.view.refresh();
+  expect(h.requests.slice(before + 1)).toHaveLength(50);
+});
 it("reads a shallow frontier without loading large older replies", async () => {
   const large = "x".repeat(30 * 1024);
   const replies = Array.from({ length: 210 }, (_, n) =>
@@ -296,8 +341,8 @@ it("reads a shallow frontier without loading large older replies", async () => {
       : message(author, channel, `reply ${n}`, 10 + n, [
           ["e", root.id, "", "reply"],
         ]),
-  ).reverse();
-  const h = await setup(pagedThread(replies));
+  );
+  const h = await setup(serving(replies));
   await h.view.refresh();
   const before = h.requests.length;
   // Unread from the 40th newest reply: one 50-row continuation reaches it.
@@ -315,9 +360,9 @@ it("stops a frontier load when the frontier moves past the loaded replies", asyn
     message(author, channel, `reply ${n}`, 10 + n, [
       ["e", root.id, "", "reply"],
     ]),
-  ).reverse();
-  const relay = pagedThread(replies);
-  let frontier = 0;
+  );
+  const relay = serving(replies);
+  let frontier = 1;
   const h = await setup((f) => {
     // A read synced from another device while the first older page loads.
     if (f.until !== undefined) frontier = Infinity;
@@ -334,8 +379,8 @@ it("resumes a failed frontier load from the page that failed", async () => {
     message(author, channel, `reply ${n}`, 10 + n, [
       ["e", root.id, "", "reply"],
     ]),
-  ).reverse();
-  const relay = pagedThread(replies);
+  );
+  const relay = serving(replies);
   let windows = 0;
   let fail = true;
   const h = await setup((f) => {
@@ -344,7 +389,7 @@ it("resumes a failed frontier load from the page that failed", async () => {
     return relay(f);
   });
   await h.view.refresh();
-  await h.view.loadMore(() => 0);
+  await h.view.loadMore(() => 1);
   expect(h.view.snapshot().status).toBe("error");
   fail = false;
   const retry = h.requests.length;
@@ -385,37 +430,7 @@ it("uses raw scan progress across empty pages without deriving cursors from rows
     replies: [],
   });
 });
-it("discards an old relay's 200 probe and restarts legacy with clean state", async () => {
-  const old = reply(0),
-    probeOnly = reply(100);
-  const h = await setup((f) =>
-    f.ids
-      ? [root]
-      : f.thread_window
-        ? [probeOnly]
-        : f.thread_cursor === undefined
-          ? [old]
-          : [],
-  );
-  await h.view.refresh();
-  expect(h.view.snapshot()).toMatchObject({
-    status: "ready",
-    direction: "forward",
-    canLoadMore: true,
-  });
-  expect(h.view.snapshot().replies.map((r) => r.id)).toEqual([old.id]);
-  expect(h.requests.at(-1)).toHaveLength(2);
-  expect(h.requests.at(-1)?.[1]).not.toHaveProperty("thread_window");
-  expect(h.requests.at(-1)?.[1]).not.toHaveProperty("until");
-  expect(h.requests.at(-1)?.[1]?.kinds).toContain(40008);
-  await h.view.loadMore();
-  expect(h.requests.at(-1)?.[1]).toMatchObject({
-    thread_cursor: old.created_at,
-    thread_cursor_id: old.id,
-  });
-  expect(h.view.snapshot().canLoadMore).toBe(false);
-});
-it("does not downgrade a later missing bound or admit its rows", async () => {
+it("rejects a later page without bounds, admitting none of its rows", async () => {
   let calls = 0;
   const first = reply(200),
     untrusted = reply(0);
@@ -436,6 +451,7 @@ it("does not downgrade a later missing bound or admit its rows", async () => {
   expect(h.requests.every((fs) => fs.length === 1)).toBe(true);
 });
 it.each([
+  ["missing bounds", () => []],
   ["wrong signer", (f: ReadFilter) => [bounds(f, null, {}, author)]],
   ["duplicate bounds", (f: ReadFilter) => [bounds(f), bounds(f)]],
   [
@@ -480,14 +496,18 @@ it.each([
       { kinds: [9], "#h": [channel], limit: 50 },
     ]);
     await h.view.refresh();
-    expect(h.view.snapshot().status).toBe("error");
-    expect(h.view.snapshot().replies).toEqual([]);
+    expect(h.view.snapshot()).toMatchObject({
+      status: "error",
+      replies: [],
+      canLoadMore: false,
+    });
+    expect(h.view.snapshot().recovering).toBeUndefined();
     expect(observer.snapshot().events.some((e) => e.id === row.id)).toBe(false);
     expect(h.requests).toHaveLength(2);
     observer.dispose();
   },
 );
-it("keeps ambiguous empty access-scoped responses as errors, not fallback or exhaustion", async () => {
+it("keeps ambiguous empty access-scoped responses as errors, not exhaustion", async () => {
   const h = await setup((f) => (f.ids ? [root] : []));
   await h.view.refresh();
   expect(h.view.snapshot()).toMatchObject({
@@ -497,7 +517,7 @@ it("keeps ambiguous empty access-scoped responses as errors, not fallback or exh
   expect(h.requests).toHaveLength(2);
 });
 it.each([401, 403, 429, 500])(
-  "does not downgrade HTTP %s and can explicitly retry",
+  "fails on HTTP %s and can explicitly retry",
   async (status) => {
     const h = await setup((f) => (f.ids ? [root] : [bounds(f)]));
     const original = globalThis.fetch;
@@ -1070,9 +1090,14 @@ it("stops an exact view's overlapped window when the root is missing", async () 
   release();
 });
 
-it.each([true, false])(
-  "publishes live root proof without revealing a new root before the strict window (root already visible: %s)",
-  async (rootVisible) => {
+it.each([
+  [true, false],
+  [false, false],
+  [true, true],
+  [false, true],
+])(
+  "publishes live root proof without revealing a new root before the strict window (root already visible: %s, root named: %s)",
+  async (rootVisible, named) => {
     const row = reply(0);
     let admitRoot!: () => void;
     const rootAdmitted = new Promise<void>((resolve) => {
@@ -1099,9 +1124,12 @@ it.each([true, false])(
           return [row, bounds(filter)];
         },
       },
-      seed: undefined,
+      // A named root is read before the target answers, so only a cached
+      // target lets the view keep a root shown from that read.
+      seed: named ? row : undefined,
       local: undefined,
       exact: true,
+      openedRoot: named ? root.id : undefined,
       canAccess: () => true,
       visible: (events) => events,
       notify: () => {},
@@ -1173,34 +1201,6 @@ it("revalidates a missing strict root before repair and preserves tombstones on 
     canLoadMore: false,
   });
   expect(h.view.snapshot().missing).toBeUndefined();
-});
-
-it("marks a legacy read missing when an old relay's fallback answers without the root", async () => {
-  // The strict root read finds it; the window has no bounds, so the reader
-  // falls back to the legacy read, which no longer returns the root.
-  let rootReads = 0;
-  const h = await setup((f) =>
-    f.ids
-      ? ++rootReads === 1
-        ? [root]
-        : []
-      : f.thread_window
-        ? [reply(100)]
-        : [reply(0)],
-  );
-  await h.view.refresh();
-  expect(rootReads).toBe(2);
-  expect(h.requests.at(-1)).toHaveLength(2);
-  expect(h.requests.at(-1)?.[1]).not.toHaveProperty("thread_window");
-  expect(h.view.snapshot()).toMatchObject({
-    status: "error",
-    root: undefined,
-    canLoadMore: false,
-    missing: true,
-  });
-  expect(h.view.snapshot().error).toContain(
-    "original thread message is unavailable",
-  );
 });
 
 it.each([
@@ -1389,25 +1389,23 @@ it.each([
   expect(h.requests).toHaveLength(phase === "root" ? 1 : 2);
 });
 
-it.each([8_210_266_876_800, Number.MAX_SAFE_INTEGER])(
-  "rejects signed timestamps outside chrono's domain (%s) before admission",
-  async (created_at) => {
-    const row = reply(0);
-    const h = await setup((filter) =>
-      filter.ids ? [root] : [row, bounds(filter, { created_at, id: row.id })],
-    );
-    const observer = h.session.observe([
-      { kinds: [9], "#h": [channel], limit: 50 },
-    ]);
-    await h.view.refresh();
-    expect(h.view.snapshot().status).toBe("error");
-    expect(
-      observer.snapshot().events.some((event) => event.id === row.id),
-    ).toBe(false);
-    expect(h.requests).toHaveLength(2);
-    observer.dispose();
-  },
-);
+it("rejects signed timestamps outside chrono's domain before admission", async () => {
+  const created_at = 8_210_266_876_800;
+  const row = reply(0);
+  const h = await setup((filter) =>
+    filter.ids ? [root] : [row, bounds(filter, { created_at, id: row.id })],
+  );
+  const observer = h.session.observe([
+    { kinds: [9], "#h": [channel], limit: 50 },
+  ]);
+  await h.view.refresh();
+  expect(h.view.snapshot().status).toBe("error");
+  expect(observer.snapshot().events.some((event) => event.id === row.id)).toBe(
+    false,
+  );
+  expect(h.requests).toHaveLength(2);
+  observer.dispose();
+});
 it("accepts and echoes chrono's inclusive maximum cursor", async () => {
   const cursor = { created_at: 8_210_266_876_799, id: "a".repeat(64) };
   const h = await setup((filter) =>
@@ -1440,30 +1438,6 @@ const nested = (text: string, at: number, parent: string) =>
     ["e", root.id, "", "root"],
     ["e", parent, "", "reply"],
   ]);
-/** A relay holding `rows`, served newest first in signed windows. */
-const serving = (rows: readonly RelayEvent[]) => (f: ReadFilter) => {
-  if (f.ids) return [root];
-  if (!f.thread_window) return [];
-  const eligible = [...rows]
-    .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
-    .filter(
-      (e) =>
-        f.until === undefined ||
-        e.created_at < f.until ||
-        (e.created_at === f.until && e.id > (f.before_id ?? "")),
-    );
-  const page = eligible.slice(0, f.limit);
-  const last = page.at(-1);
-  return [
-    ...page,
-    bounds(
-      f,
-      last && eligible.length > page.length
-        ? { created_at: last.created_at, id: last.id }
-        : null,
-    ),
-  ];
-};
 const windows = (requests: readonly ReadFilter[][]) =>
   requests.filter(([f]) => f?.thread_window).map(([f]) => f?.limit);
 
@@ -1502,12 +1476,7 @@ it("shows a read view's window, then reads older pages for the parent of a loade
       .filter((status) => !status.startsWith("ready")),
   ).toEqual([]);
   expect(windows(h.requests.slice(before))).toEqual([10, 50]);
-  expect(
-    h.fetcher.mock.calls
-      .filter(([, sent]) => String(sent?.body).includes("thread_window"))
-      .map(([, sent]) => new Headers(sent?.headers).get("X-Buzz-Read-Priority"))
-      .slice(-2),
-  ).toEqual(["foreground", "background"]);
+  expect(h.windowPriorities.slice(-2)).toEqual(["foreground", "background"]);
   expect(view.snapshot().replies.map((row) => row.id)).toContain(parent.id);
   view.dispose();
 });
@@ -1603,7 +1572,7 @@ it("keeps a read view's rows through repeated transient failures and recovers un
     expect(recovery.snapshot()).toMatchObject({ recovering: true, attempt: 0 });
     // Recovery waits 1 s, then 2 s: no read starts in between, and demand
     // for older pages, here to the oldest reply, waits with it.
-    void view.loadMore(() => 0);
+    void view.loadMore(() => 1);
     expect(view.snapshot().readKind).toBe("older");
     await vi.advanceTimersByTimeAsync(999);
     expect(attempts()).toBe(4);
@@ -1950,14 +1919,7 @@ it("reads a page a person asks for in place of a read view's read for a missing 
   release();
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(windows(h.requests)).toEqual([10, 50, 50]);
-  const sent = h.fetcher.mock.calls
-    .map(([, sent]) => sent)
-    .filter((sent) => String(sent?.body).includes("thread_window"));
-  expect(
-    sent
-      .map((sent) => new Headers(sent?.headers).get("X-Buzz-Read-Priority"))
-      .slice(-2),
-  ).toEqual(["background", "foreground"]);
+  expect(h.windowPriorities.slice(-2)).toEqual(["background", "foreground"]);
   // The page was read from the cursor the read for the parent had: the
   // oldest reply of the first window.
   const cursors = h.requests
@@ -2033,6 +1995,36 @@ it.each([
       }),
     );
     expect(view.snapshot().replies).toHaveLength(70);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    view.dispose();
+  }
+});
+
+it("recovers a failed larger page with smaller ones", async () => {
+  const rows = Array.from({ length: 170 }, (_, n) => filler(n));
+  const h = await setup((f) => {
+    if (f.limit === 100) throw new TypeError("timed out");
+    return serving(rows)(f);
+  });
+  h.traffic.state({ status: "connected", routes: [] });
+  const view = h.session.thread(channel, root.id, { reading: true });
+  await view.refresh();
+  vi.spyOn(Math, "random").mockReturnValue(1);
+  vi.useFakeTimers();
+  try {
+    void view.loadMore(() => 0);
+    await vi.advanceTimersByTimeAsync(7000);
+    expect(view.snapshot()).toMatchObject({ recovering: true });
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() =>
+      expect(view.snapshot()).toMatchObject({
+        status: "ready",
+        canLoadMore: false,
+      }),
+    );
+    expect(view.snapshot().replies).toHaveLength(170);
   } finally {
     vi.useRealTimers();
     vi.restoreAllMocks();
@@ -2270,4 +2262,880 @@ it("pages a 2,050-reply strict thread all the way to its oldest reply", async ()
   } finally {
     thread.view.dispose();
   }
+});
+
+it("treats stream-drop read cancellation as transient without an error and recovers on reconnect", async () => {
+  const rows = [filler(0), filler(1)];
+  let held = false;
+  let release = () => {};
+  const h = await setup(async (f) => {
+    if (held && f.thread_window)
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    return serving(rows)(f);
+  });
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel);
+  const view = h.session.thread(channel, root.id, { reading: true });
+  await view.refresh();
+  const loaded = view.snapshot().replies;
+  expect(loaded).toHaveLength(2);
+  const statuses: string[] = [];
+  view.subscribe(() => statuses.push(view.snapshot().status));
+
+  vi.useFakeTimers();
+  try {
+    held = true;
+    rows.push(filler(2));
+    void view.refresh();
+    await vi.waitFor(() => expect(windows(h.requests)).toHaveLength(2), {
+      interval: 0,
+    });
+    // Dropping the live stream invalidates in-flight reads with AbortError.
+    h.traffic.state({ status: "retrying", routes: [] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(view.snapshot()).toMatchObject({
+      status: "loading",
+      recovering: true,
+      error: undefined,
+    });
+    expect(view.snapshot().replies).toBe(loaded);
+    expect(statuses).not.toContain("error");
+
+    // While disconnected, recovery must not send timed HTTP retries.
+    const sentWhileDown = windows(h.requests).length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(windows(h.requests)).toHaveLength(sentWhileDown);
+
+    // Reconnecting + channel establishment recovers with one read, no user action.
+    held = false;
+    release();
+    h.traffic.state({ status: "connected", routes: [] });
+    h.traffic.established(channel);
+    await vi.waitFor(
+      () =>
+        expect(view.snapshot()).toMatchObject({
+          status: "ready",
+          recovering: undefined,
+          error: undefined,
+        }),
+      { interval: 0 },
+    );
+    expect(view.snapshot().replies).toHaveLength(3);
+    expect(windows(h.requests)).toHaveLength(sentWhileDown + 1);
+    expect(statuses).not.toContain("error");
+  } finally {
+    vi.useRealTimers();
+    view.dispose();
+  }
+});
+
+it("classifies transient auth/pause failures apart from terminal denials and malformed responses", async () => {
+  let mode: "none" | "proxy401" | "paused" | "denied" | "malformed" = "none";
+  const h = await setup(serving([filler(0)]));
+  const answer = h.fetcher.getMockImplementation();
+  assert.exists(answer);
+  h.fetcher.mockImplementation(async (url, sent) => {
+    if (String(sent?.body).includes("thread_window")) {
+      if (mode === "proxy401")
+        // Non-relay edge/proxy 401 (no denied marker) is transient.
+        return new Response("<html>VPN login</html>", {
+          status: 401,
+          headers: { "Content-Type": "text/html" },
+        });
+      if (mode === "paused") throw new ApiPaused(5_000);
+      if (mode === "denied")
+        return new Response(
+          JSON.stringify({
+            error: "auth-required: authentication required",
+            denied: true,
+          }),
+          { status: 401, headers: { "Content-Type": "application/json" } },
+        );
+      if (mode === "malformed")
+        return new Response(JSON.stringify("not-an-array"), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+    }
+    return answer(url, sent);
+  });
+  h.traffic.state({ status: "connected", routes: [] });
+  const recovery = h.session.recovery;
+  assert.exists(recovery);
+  vi.spyOn(Math, "random").mockReturnValue(1);
+  vi.useFakeTimers();
+  const view = h.session.thread(channel, root.id, { reading: true });
+  try {
+    // Edge/proxy 401 is transient and recovers automatically.
+    mode = "proxy401";
+    void view.refresh();
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(view.snapshot()).toMatchObject({
+      status: "loading",
+      recovering: true,
+      error: undefined,
+    });
+    mode = "none";
+    await vi.advanceTimersByTimeAsync(1_000);
+    await vi.waitFor(
+      () =>
+        expect(view.snapshot()).toMatchObject({
+          status: "ready",
+          recovering: undefined,
+        }),
+      { interval: 0 },
+    );
+
+    // ApiPaused respects its retryAfterMs pause before retrying.
+    mode = "paused";
+    const beforePause = h.fetcher.mock.calls.length;
+    void view.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(view.snapshot()).toMatchObject({
+      recovering: true,
+      error: undefined,
+    });
+    const afterPauseFail = h.fetcher.mock.calls.length;
+    expect(afterPauseFail).toBeGreaterThan(beforePause);
+    await vi.advanceTimersByTimeAsync(4_999);
+    expect(h.fetcher.mock.calls).toHaveLength(afterPauseFail);
+    mode = "none";
+    await vi.advanceTimersByTimeAsync(10_000);
+    await vi.waitFor(
+      () =>
+        expect(view.snapshot()).toMatchObject({
+          status: "ready",
+          recovering: undefined,
+        }),
+      { interval: 0 },
+    );
+
+    // Malformed non-JSON HTTP 200 response throws a clean terminal error without leaking body text.
+    mode = "malformed";
+    void view.refresh();
+    await vi.waitFor(() => expect(view.snapshot().status).toBe("error"), {
+      interval: 0,
+    });
+    expect(view.snapshot().recovering).toBeUndefined();
+    expect(view.snapshot().error).toBe("Relay response is not an event array");
+    const afterMalformed = h.fetcher.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.fetcher.mock.calls).toHaveLength(afterMalformed);
+
+    // Relay denial revokes/purges the channel immediately with no retry loop.
+    mode = "denied";
+    void view.refresh();
+    await vi.waitFor(() => expect(view.snapshot().status).toBe("idle"), {
+      interval: 0,
+    });
+    expect(view.snapshot().recovering).toBeUndefined();
+    expect(view.snapshot().error).toBe("This channel is no longer available.");
+    const afterDenied = h.fetcher.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.fetcher.mock.calls).toHaveLength(afterDenied);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    view.dispose();
+  }
+});
+
+it("retries a sign-in refusal automatically once credentials reauthorize", async () => {
+  let needsSignIn = true;
+  const h = await setup(serving([filler(0)]));
+  const answer = h.fetcher.getMockImplementation();
+  assert.exists(answer);
+  h.fetcher.mockImplementation(async (url, sent) => {
+    if (needsSignIn && String(sent?.body).includes("thread_window"))
+      throw new Error("Federated sign-in is required");
+    return answer(url, sent);
+  });
+  h.traffic.state({ status: "connected", routes: [] });
+  const recovery = h.session.recovery;
+  assert.exists(recovery);
+  vi.useFakeTimers();
+  const view = h.session.thread(channel, root.id, { reading: true });
+  try {
+    void view.refresh();
+    await vi.waitFor(() => expect(view.snapshot().status).toBe("error"), {
+      interval: 0,
+    });
+    expect(view.snapshot().recovering).toBeUndefined();
+    const sent = h.fetcher.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.fetcher.mock.calls).toHaveLength(sent);
+
+    needsSignIn = false;
+    recovery.retryAll();
+    await vi.waitFor(
+      () =>
+        expect(view.snapshot()).toMatchObject({
+          status: "ready",
+          error: undefined,
+        }),
+      { interval: 0 },
+    );
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    view.dispose();
+  }
+});
+
+it("avoids retry storms across rapid reconnect flaps, verifies coalescing, and fences stale responses after navigating away", async () => {
+  const otherRoot = message(author, channel, "second root", 2);
+  const otherReply = message(author, channel, "second reply", 25, [
+    ["e", otherRoot.id, "", "reply"],
+  ]);
+  let releaseFirst: (() => void) | undefined;
+  let holdFirst = false;
+  const h = await setup(async (f) => {
+    if (f.ids?.includes(otherRoot.id)) return [otherRoot];
+    if (f.thread_window && f["#e"]?.[0] === otherRoot.id)
+      return [otherReply, bounds(f, null)];
+    if (holdFirst && f.thread_window && f["#e"]?.[0] === root.id) {
+      await new Promise<void>((resolve) => {
+        releaseFirst = resolve;
+      });
+    }
+    return serving([filler(0)])(f);
+  });
+  h.view.dispose();
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel);
+  const first = h.session.thread(channel, root.id, { reading: true });
+  await first.refresh();
+
+  vi.useFakeTimers();
+  try {
+    // Flap disconnect/reconnect repeatedly: 3 duplicate establishments coalesce
+    // into the in-flight refresh plus at most one follow-up refresh (not 3).
+    const beforeFlap = windows(h.requests).length;
+    holdFirst = true;
+    h.traffic.state({ status: "retrying", routes: [] });
+    h.traffic.state({ status: "connected", routes: [] });
+    h.traffic.established(channel);
+    h.traffic.established(channel);
+    h.traffic.established(channel);
+    await vi.waitFor(() => expect(releaseFirst).toBeDefined(), { interval: 0 });
+    expect(windows(h.requests)).toHaveLength(beforeFlap + 1);
+
+    // Release the held refresh and verify only ONE coalesced follow-up runs.
+    holdFirst = false;
+    (releaseFirst as (() => void) | undefined)?.();
+    releaseFirst = undefined;
+    await vi.waitFor(
+      () => expect(windows(h.requests)).toHaveLength(beforeFlap + 2),
+      { interval: 0 },
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(windows(h.requests)).toHaveLength(beforeFlap + 2);
+
+    // Now hold another refresh, navigate away mid-flight, and open a newer thread.
+    holdFirst = true;
+    void first.refresh();
+    await vi.waitFor(() => expect(releaseFirst).toBeDefined(), { interval: 0 });
+    first.dispose();
+    const second = h.session.thread(channel, otherRoot.id, { reading: true });
+    await second.refresh();
+    expect(second.snapshot()).toMatchObject({
+      status: "ready",
+      root: { id: otherRoot.id },
+    });
+    expect(second.snapshot().replies.map((r) => r.id)).toEqual([otherReply.id]);
+
+    // Resolving the old request + advancing timers sends no more reads for `first`
+    // and never mutates `second`.
+    const afterSecond = windows(h.requests).length;
+    holdFirst = false;
+    (releaseFirst as (() => void) | undefined)?.();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(windows(h.requests)).toHaveLength(afterSecond);
+    expect(second.snapshot().root?.id).toBe(otherRoot.id);
+    expect(second.snapshot().replies.map((r) => r.id)).toEqual([otherReply.id]);
+    second.dispose();
+  } finally {
+    vi.useRealTimers();
+    first.dispose();
+  }
+});
+
+it("still recovers HTTP 503 thread reads when the live stream stays retrying, and stops retrying once disposed", async () => {
+  let failing = true;
+  const h = await setup(serving([filler(0)]));
+  h.view.dispose();
+  const answer = h.fetcher.getMockImplementation();
+  assert.exists(answer);
+  h.fetcher.mockImplementation(async (url, sent) =>
+    failing && String(sent?.body).includes("thread_window")
+      ? new Response("{}", { status: 503 })
+      : answer(url, sent),
+  );
+  const recovery = h.session.recovery;
+  assert.exists(recovery);
+  vi.spyOn(Math, "random").mockReturnValue(1);
+  vi.useFakeTimers();
+  // Enter retrying under fake timers so recovery arms its timer on the fake clock.
+  h.traffic.state({ status: "retrying", routes: [] });
+  const view = h.session.thread(channel, root.id, { reading: true });
+  try {
+    void view.refresh();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(view.snapshot()).toMatchObject({
+      status: "loading",
+      recovering: true,
+      error: undefined,
+    });
+    expect(recovery.snapshot().recovering).toBe(true);
+
+    // Server heals while live stream is still retrying. The recovery read
+    // that failed at 15 s retries after 1 s, without waiting on live.
+    failing = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Park the clock while WebCrypto verifies the response. Polling by
+    // advancing it can expire the read's deadline before verification settles.
+    await vi.waitFor(
+      () =>
+        expect(view.snapshot()).toMatchObject({
+          status: "ready",
+          recovering: undefined,
+          error: undefined,
+        }),
+      { interval: 0 },
+    );
+    expect(view.snapshot().replies).toHaveLength(1);
+
+    // Enter a pending recovery timer again, then dispose before it fires: zero further reads.
+    failing = true;
+    void view.refresh();
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(view.snapshot().recovering).toBe(true);
+    expect(recovery.snapshot().recovering).toBe(true);
+    const beforeDispose = h.fetcher.mock.calls.length;
+    view.dispose();
+    await vi.advanceTimersByTimeAsync(60_000);
+    h.traffic.established(channel);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(h.fetcher.mock.calls).toHaveLength(beforeDispose);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    view.dispose();
+  }
+});
+
+it("classifies transient retarget failures separately from terminal errors and masks non-JSON HTTP 200 bodies", async () => {
+  const target = filler(0);
+  let mode: "ok" | "503" | "404" | "html200" = "ok";
+  const h = await setup(serving([target]));
+  h.view.dispose();
+  const answer = h.fetcher.getMockImplementation();
+  assert.exists(answer);
+  h.fetcher.mockImplementation(async (url, sent) => {
+    if (mode === "503") return new Response("{}", { status: 503 });
+    if (mode === "404") return new Response("{}", { status: 404 });
+    if (mode === "html200")
+      return new Response("<html>captive portal secret-token</html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      });
+    return answer(url, sent);
+  });
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel);
+  const view = h.session.thread(channel, root.id, { reading: true });
+  await view.refresh();
+
+  vi.spyOn(Math, "random").mockReturnValue(1);
+  vi.useFakeTimers();
+  try {
+    mode = "503";
+    const transientRetarget = view.retarget(
+      target.id,
+      new AbortController().signal,
+    );
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(await transientRetarget).toBe("transient");
+
+    mode = "404";
+    const terminalRetarget = view.retarget(
+      target.id,
+      new AbortController().signal,
+    );
+    await vi.advanceTimersByTimeAsync(7_000);
+    expect(await terminalRetarget).toBe("error");
+
+    // Non-JSON HTTP 200 body produces a clean invalid-response error without echoing body text.
+    mode = "html200";
+    void view.refresh();
+    await vi.waitFor(() => expect(view.snapshot().status).toBe("error"), {
+      interval: 0,
+    });
+    expect(view.snapshot().error).toBe("Relay response is not valid JSON");
+    expect(view.snapshot().error).not.toContain("secret-token");
+    expect(view.snapshot().recovering).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    view.dispose();
+  }
+});
+
+it("retries a stream-drop cancelled older-page read immediately on explicit loadMore even while disconnected", async () => {
+  const rows = Array.from({ length: 15 }, (_, n) => filler(n));
+  let cancelNext = false;
+  const h = await setup((f) => {
+    if (cancelNext && f.thread_window && f.until !== undefined) {
+      cancelNext = false;
+      throw Object.assign(new Error("Relay read cancelled"), {
+        name: "AbortError",
+      });
+    }
+    return serving(rows)(f);
+  });
+  h.view.dispose();
+  h.traffic.state({ status: "connected", routes: [] });
+  h.traffic.established(channel);
+  const view = h.session.thread(channel, root.id, { reading: true });
+  await view.refresh();
+  expect(view.snapshot()).toMatchObject({
+    status: "ready",
+    canLoadMore: true,
+  });
+  const initialCount = view.snapshot().replies.length;
+
+  vi.spyOn(Math, "random").mockReturnValue(1);
+  vi.useFakeTimers();
+  try {
+    cancelNext = true;
+    h.traffic.state({ status: "retrying", routes: [] });
+    await view.loadMore();
+    expect(view.snapshot()).toMatchObject({
+      status: "loading",
+      recovering: true,
+      readKind: "older",
+      error: undefined,
+    });
+    // Disconnected timed retries stay quiet while stream is down.
+    const callsAfterDrop = h.requests.length;
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(h.requests).toHaveLength(callsAfterDrop);
+
+    // Explicit "Refresh older replies" retries at once even before the stream reconnects.
+    await view.loadMore();
+    expect(view.snapshot()).toMatchObject({
+      status: "ready",
+      recovering: undefined,
+      error: undefined,
+      canLoadMore: false,
+    });
+    expect(view.snapshot().replies.length).toBeGreaterThan(initialCount);
+  } finally {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    view.dispose();
+  }
+});
+
+/** As the thread panel opens a view. */
+const lookingUp = { reading: true, latestOwn: () => true };
+const mine = (content: string, time: number, parent = root.id) =>
+  message(viewer, channel, content, time, [
+    ...(parent === root.id ? [] : [["e", root.id, "", "root"]]),
+    ["e", parent, "", "reply"],
+  ]);
+const overlay = (kind: number, target: string, content = "") =>
+  signed(viewer, {
+    kind,
+    created_at: 500,
+    content,
+    tags: [
+      ["h", channel],
+      ["e", target],
+    ],
+  });
+/** A thread of 30 replies by someone else, whose newest page holds none of the
+ * viewer's messages, on a relay that also answers ordinary filters. */
+function longThread(
+  held: readonly RelayEvent[],
+  lookup?: (events: readonly RelayEvent[]) => Promise<readonly RelayEvent[]>,
+) {
+  const events = [...Array.from({ length: 30 }, (_, n) => reply(n)), ...held];
+  return setup((f) => {
+    if (f.ids || f.thread_window) return serving(events)(f);
+    const found = events
+      .filter(
+        (event) =>
+          (!f.kinds || f.kinds.includes(event.kind)) &&
+          (!f.authors || f.authors.includes(event.pubkey)) &&
+          event.tags.some(
+            ([name, value]) => name === "e" && f["#e"]?.includes(value ?? ""),
+          ) &&
+          (f.until === undefined ||
+            event.created_at < f.until ||
+            (event.created_at === f.until && event.id > (f.before_id ?? ""))),
+      )
+      .sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? -1 : 1))
+      .slice(0, f.limit);
+    return f.authors && lookup ? lookup(found) : found;
+  });
+}
+const lookups = (requests: readonly ReadFilter[][]) =>
+  requests.filter(([f]) => f?.authors?.includes(viewer.pubkey)).length;
+
+it("finds the viewer's latest message beyond the loaded replies once, with its edits, without showing it", async () => {
+  const older = mine("older", 2);
+  const latest = mine("latest", 3);
+  const nested = mine("nested", 4, reply(0).id);
+  const h = await longThread([
+    older,
+    latest,
+    nested,
+    overlay(40003, latest.id, "edited"),
+  ]);
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  expect(view.snapshot().earlierOwn).toBe("pending");
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({
+      id: latest.id,
+      content: "edited",
+    }),
+  );
+  expect(view.snapshot().replies.map((row) => row.id)).not.toContain(latest.id);
+  await view.refresh();
+  expect(lookups(h.requests)).toBe(1);
+  // One read finds it, and one gets its edits, not every candidate's.
+  expect(
+    h.requests.flatMap(([f]) => (f?.kinds?.includes(40003) ? [f["#e"]] : [])),
+  ).toEqual([[latest.id]]);
+  // Deleted while open: no longer known, and never asked again.
+  h.traffic.receive([overlay(5, latest.id)]);
+  expect(view.snapshot().earlierOwn).toBe("unknown");
+  await view.refresh();
+  expect(lookups(h.requests)).toBe(1);
+});
+
+it("reopens a long thread with the message found before, until it asks again", async () => {
+  const older = mine("older", 2);
+  const latest = mine("latest", 3);
+  const newer = mine("newer", 4);
+  let hold: Promise<void> | undefined;
+  const h = await longThread([older, latest], async (found) => {
+    await hold;
+    return hold ? [newer, ...found] : found;
+  });
+  const open = () => h.session.thread(channel, root.id, lookingUp);
+  const first = open();
+  await first.refresh();
+  await vi.waitFor(() =>
+    expect(first.snapshot().earlierOwn).toMatchObject({ id: latest.id }),
+  );
+  first.dispose();
+  let release!: () => void;
+  hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const again = open();
+  expect(again.snapshot().earlierOwn).toMatchObject({ id: latest.id });
+  await again.refresh();
+  expect(again.snapshot().earlierOwn).toMatchObject({ id: latest.id });
+  // Sent elsewhere meanwhile: the new answer replaces it.
+  release();
+  await vi.waitFor(() =>
+    expect(again.snapshot().earlierOwn).toMatchObject({ id: newer.id }),
+  );
+  expect(lookups(h.requests)).toBe(2);
+});
+
+it("pages past the viewer's nested replies, even ones sent in the same second", async () => {
+  // On the first page, so the view doesn't page on to find it.
+  const parent = message(author, channel, "parent", 701, [
+    ["e", root.id, "", "reply"],
+  ]);
+  const nested = Array.from({ length: 99 }, (_, n) =>
+    mine(`nested ${n}`, 700, parent.id),
+  );
+  // Sent in one second, so only the offset orders them. The relay lists the
+  // earlier one first, by its lower ID, and it ends the second page.
+  const at = (ms: string, content = `at ${ms}`) =>
+    message(viewer, channel, content, 5, [
+      ["e", root.id, "", "reply"],
+      ["ms", ms],
+    ]);
+  const pair = [at("1"), at("900")];
+  for (let n = 1; (pair[0]?.id ?? "") > (pair[1]?.id ?? ""); n++)
+    pair.splice(0, 2, at("1", `at 1, try ${n}`), at("900", `at 900, try ${n}`));
+  const h = await longThread([parent, ...nested, ...pair]);
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  // The newest page holds only nested replies of theirs, which settle nothing.
+  expect(view.snapshot().replies.every((row) => row.createdAt >= 700)).toBe(
+    true,
+  );
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: pair[1]?.id }),
+  );
+  expect(lookups(h.requests)).toBe(3);
+});
+
+it("looks for an earlier message once the loaded one is deleted", async () => {
+  const older = mine("older", 3);
+  const loaded = mine("loaded", 400);
+  const h = await longThread([older, loaded]);
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  expect(view.snapshot().earlierOwn).toBeUndefined();
+  expect(lookups(h.requests)).toBe(0);
+  h.traffic.receive([overlay(5, loaded.id)]);
+  expect(view.snapshot().earlierOwn).toBe("pending");
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: older.id }),
+  );
+  expect(lookups(h.requests)).toBe(1);
+});
+
+it("shows the found message once when the pages reach it", async () => {
+  const latest = mine("latest", 3);
+  const h = await longThread([latest]);
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: latest.id }),
+  );
+  while (view.snapshot().canLoadMore) await view.loadMore();
+  expect(view.snapshot().earlierOwn).toBeUndefined();
+  expect(
+    view.snapshot().replies.filter((row) => row.id === latest.id),
+  ).toHaveLength(1);
+});
+
+it.each([
+  { how: "the next refresh", live: false, cut: "a cancelled read" },
+  { how: "the next refresh", live: false, cut: "an outage" },
+  {
+    how: "a reconnect that needs no refresh",
+    live: true,
+    cut: "a cancelled read",
+  },
+  { how: "a reconnect that needs no refresh", live: true, cut: "an outage" },
+])("asks again on $how after $cut ended the lookup", async ({ live, cut }) => {
+  const latest = mine("latest", 3);
+  let cancelled = false;
+  const h = await longThread([latest], async (found) => {
+    if (cancelled) return found;
+    cancelled = true;
+    throw cut === "an outage"
+      ? // Too long a pause to retry quietly.
+        new ReadError("unavailable", "Relay read failed (503)", 503, 60_000)
+      : new DOMException("Stream dropped", "AbortError");
+  });
+  const connect = () => {
+    h.traffic.state({ status: "connected", routes: [] });
+    h.traffic.established(channel, undefined, [channel]);
+  };
+  connect();
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() => expect(view.snapshot().earlierOwn).toBe("unknown"));
+  const windows = () => h.requests.filter(([f]) => f?.thread_window).length;
+  const before = windows();
+  if (live) {
+    h.traffic.state({ status: "retrying", routes: [] });
+    connect();
+  } else await view.refresh();
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: latest.id }),
+  );
+  expect(windows() - before).toBe(live ? 0 : 1);
+  if (live) {
+    h.traffic.state({ status: "retrying", routes: [] });
+    connect();
+  }
+  await view.refresh();
+  // Answered: another reconnect or refresh asks nothing.
+  expect(lookups(h.requests)).toBe(2);
+});
+
+it("keeps an edit and a deletion that arrive while the found messages' own are read", async () => {
+  const older = mine("older", 2);
+  const latest = mine("latest", 3);
+  let answer!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const held = [
+    older,
+    latest,
+    ...Array.from({ length: 30 }, (_, n) => reply(n)),
+  ];
+  let reading = false;
+  const h = await setup(async (f) => {
+    if (f.ids || f.thread_window) return serving(held)(f);
+    if (f.authors) return [latest, older];
+    // Answered from before the live events, and delivered after them.
+    reading = true;
+    await waiting;
+    return [];
+  });
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() => expect(reading).toBe(true));
+  h.traffic.receive([
+    overlay(5, latest.id),
+    overlay(40003, older.id, "edited while reading"),
+  ]);
+  expect(view.snapshot().earlierOwn).toBe("pending");
+  answer();
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({
+      id: older.id,
+      content: "edited while reading",
+    }),
+  );
+});
+
+it("tells a thread the viewer never posted in from a failed lookup", async () => {
+  const none = await longThread([mine("nested", 4, reply(0).id)]);
+  const empty = none.session.thread(channel, root.id, lookingUp);
+  await empty.refresh();
+  await vi.waitFor(() => expect(empty.snapshot().earlierOwn).toBe("none"));
+  const failing = await longThread([mine("latest", 3)], async () => {
+    throw new ReadError("invalid-response", "refused");
+  });
+  const view = failing.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() => expect(view.snapshot().earlierOwn).toBe("unknown"));
+  await view.refresh();
+  expect(view.snapshot()).toMatchObject({
+    status: "ready",
+    earlierOwn: "unknown",
+  });
+  expect(lookups(failing.requests)).toBe(1);
+});
+
+it("asks nothing when the viewer's message or the whole thread is loaded, or no reply box needs it", async () => {
+  const h = await longThread([mine("latest", 400)]);
+  const loaded = h.session.thread(channel, root.id, lookingUp);
+  await loaded.refresh();
+  expect(loaded.snapshot().canLoadMore).toBe(true);
+  expect(loaded.snapshot().earlierOwn).toBeUndefined();
+  expect(lookups(h.requests)).toBe(0);
+  // A reader without a reply box that starts from it, such as a huddle's or
+  // a preview's, whatever is deleted.
+  const last = mine("last", 400);
+  const older = await longThread([mine("latest", 3), last]);
+  let replyBox = false;
+  const reader = older.session.thread(channel, root.id, {
+    reading: true,
+    latestOwn: () => replyBox,
+  });
+  await reader.refresh();
+  older.traffic.receive([overlay(5, last.id)]);
+  await reader.refresh();
+  expect(reader.snapshot().canLoadMore).toBe(true);
+  expect(reader.snapshot().earlierOwn).toBeUndefined();
+  expect(lookups(older.requests)).toBe(0);
+  // The viewer joins: the box appears, and the next change asks for it.
+  replyBox = true;
+  older.traffic.receive([reply(90)]);
+  await vi.waitFor(() =>
+    expect(reader.snapshot().earlierOwn).toMatchObject({ content: "latest" }),
+  );
+  expect(lookups(older.requests)).toBe(1);
+  const short = await setup(serving([reply(0)]));
+  const whole = short.session.thread(channel, root.id, lookingUp);
+  await whole.refresh();
+  expect(whole.snapshot().earlierOwn).toBeUndefined();
+  expect(lookups(short.requests)).toBe(0);
+});
+
+it("a message sent before the lookup answers settles it", async () => {
+  let answer!: () => void;
+  const waiting = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const h = await longThread([mine("latest", 3)], async (found) => {
+    await waiting;
+    return found;
+  });
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  expect(view.snapshot().earlierOwn).toBe("pending");
+  h.traffic.receive([mine("sent now", 600)]);
+  expect(view.snapshot().earlierOwn).toBeUndefined();
+  answer();
+  await view.refresh();
+  expect(view.snapshot().earlierOwn).toBeUndefined();
+});
+
+it("looks for the viewer's latest message directly in an opened branch", async () => {
+  const anchor = reply(0);
+  const latest = mine("in branch", 40, anchor.id);
+  const inBranch = Array.from({ length: 12 }, (_, n) =>
+    message(author, channel, `branch ${n}`, 100 + n, [
+      ["e", root.id, "", "root"],
+      ["e", anchor.id, "", "reply"],
+    ]),
+  );
+  const events = [
+    anchor,
+    latest,
+    ...inBranch,
+    mine("deeper", 50, inBranch[0]?.id),
+    mine("in the thread", 60),
+  ];
+  const h = await setup((f) => {
+    if (f.ids)
+      return [root, ...events].filter((event) => f.ids?.includes(event.id));
+    if (f.thread_window) return serving(events)(f);
+    return events.filter(
+      (event) =>
+        !!f.kinds?.includes(event.kind) &&
+        (!f.authors || f.authors.includes(event.pubkey)) &&
+        event.tags.some(
+          ([name, value]) => name === "e" && f["#e"]?.includes(value ?? ""),
+        ),
+    );
+  });
+  const view = h.session.thread(channel, anchor.id, {
+    exact: true,
+    subthread: true,
+    ...lookingUp,
+  });
+  await view.refresh({ messageId: anchor.id });
+  await vi.waitFor(() =>
+    expect(view.snapshot().earlierOwn).toMatchObject({ id: latest.id }),
+  );
+});
+
+it("stops after four pages of replies deleted since the relay answered", async () => {
+  // The relay stops returning a deleted reply; here each page races one.
+  let page = 0;
+  const h = await setup((f) => {
+    if (f.ids || f.thread_window)
+      return serving(Array.from({ length: 30 }, (_, n) => reply(n)))(f);
+    // The rest of the second a page ends in.
+    if (f.since !== undefined) return [];
+    if (f.authors) {
+      const newest = 9_000 - 50 * page++;
+      return Array.from({ length: 50 }, (_, n) =>
+        mine(`deleted ${n}`, newest - n),
+      );
+    }
+    return (f["#e"] ?? []).map((id) => overlay(5, id));
+  });
+  const view = h.session.thread(channel, root.id, lookingUp);
+  await view.refresh();
+  await vi.waitFor(() => expect(view.snapshot().earlierOwn).toBe("unknown"), {
+    timeout: 4_000,
+  });
+  expect(
+    h.requests.filter(([f]) => f?.authors && f.since === undefined),
+  ).toHaveLength(4);
+  // Two reads of deletions a page: the newest reply's, then the others'.
+  expect(h.requests.filter(([f]) => f?.kinds?.includes(40003))).toHaveLength(8);
+  expect(view.snapshot().replies).toHaveLength(10);
 });

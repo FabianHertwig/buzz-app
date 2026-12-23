@@ -5,8 +5,9 @@ import {
 } from "../../shared/clock-preference";
 import { localTimeLabel, profileTimeZone } from "./local-time";
 
-/** Someone's local time from their profile `tz`, refreshed on each minute;
- * renders nothing when they have not shared a usable zone. */
+/** Someone's local time from their profile `tz` and, with time zone details
+ * on, how far it is from the viewer's, refreshed on each minute; renders
+ * nothing when they have not shared a usable zone. */
 export function ProfileLocalTime({
   timeZone,
   className,
@@ -43,15 +44,17 @@ export function ProfileLocalTime({
     zone,
     now,
     new Intl.DateTimeFormat().resolvedOptions().timeZone,
-    { hourCycle: clockHourCycle(), difference: localTimeDetails },
+    {
+      hourCycle: clockHourCycle(),
+      difference: localTimeDetails,
+    },
   );
   if (!label) return null;
+  const [clock, offset] = label.split(" local time");
   return (
-    <>
-      <p className={className}>{label}</p>
-      {localTimeDetails && (
-        <p className={className}>{zone?.replaceAll("_", " ")}</p>
-      )}
-    </>
+    <span className={className}>
+      {clock}
+      {offset && <span className="text-secondary">{offset}</span>}
+    </span>
   );
 }

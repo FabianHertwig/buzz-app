@@ -26,6 +26,7 @@ import {
 import type { FederatedIdentity } from "../federated-identity/service";
 import { OnboardingBack } from "../identity/OnboardingBack";
 import { OnboardingScreen } from "../identity/OnboardingScreen";
+import { SignedInAs } from "../identity/SignedInAs";
 import styles from "./Communities.module.css";
 
 /** What the join dialog reports to the app that owns its visit. */
@@ -46,8 +47,12 @@ export function CommunityDialog({
   federatedIdentity,
   onWritingChange,
   onFormChange,
+  onIdentity,
 }: {
   communities: Communities;
+  /** Opens Settings → Identity, for an invite asked of someone who may be
+   * signed in with a different identity. */
+  onIdentity?: (() => void) | undefined;
   /** Offers protected-community sign-in when admission refuses for it. */
   federatedIdentity?: FederatedIdentity | undefined;
   mode: "join" | "profile";
@@ -621,6 +626,31 @@ export function CommunityDialog({
                       maxLength={256}
                     />
                   </Field>
+                )}
+                {needsInvite && client.viewer && (
+                  <SignedInAs
+                    viewer={client.viewer}
+                    name={client.profile.name}
+                    hint={
+                      <>
+                        Is this your community? You might be signed in with a
+                        different identity.
+                        {onIdentity && (
+                          <>
+                            {" "}
+                            <Button
+                              size="inline"
+                              variant="link"
+                              disabled={busy}
+                              onClick={onIdentity}
+                            >
+                              Check your identity
+                            </Button>
+                          </>
+                        )}
+                      </>
+                    }
+                  />
                 )}
                 {policy && !consentGiven && (
                   <div className={styles.policy}>

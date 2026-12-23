@@ -12,7 +12,7 @@ import {
   signed,
 } from "../../features/relay/testing";
 import { eventDto } from "../../features/relay/events";
-import { useSearchMessages } from "./useSearchMessages";
+import { PAGE_SIZE, useSearchMessages } from "./useSearchMessages";
 
 it.each([
   { count: 0, scope: "crew", dropped: false },
@@ -393,5 +393,101 @@ it("shows the error without a narrower read when the wider first read fails othe
   } finally {
     cleanup();
     owner.dispose();
+  }
+});
+
+it("sends search_from: people across pages only when the relay advertises buzz-search-from and text is present", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    author = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const discovery = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, author.pubkey]),
+  ];
+  const makeSession = (searchFrom?: true) =>
+    createRelaySession({
+      ...wire.transport,
+      ...(searchFrom ? { searchFrom } : {}),
+      query(filters, signal) {
+        if (filters.some((filter) => filter.kinds?.includes(9)))
+          return wire.transport.query(filters, signal);
+        return Promise.resolve(
+          discovery.filter((event) =>
+            filters.some((filter) => filter.kinds?.includes(event.kind)),
+          ),
+        );
+      },
+    });
+  const supported = makeSession(true);
+  try {
+    supported.session.channels.ensureList();
+    await waitFor(() =>
+      expect(supported.session.channels.get?.("crew")).toBeDefined(),
+    );
+    const { result, rerender } = renderHook(
+      ({ query }) => useSearchMessages(supported.session, query),
+      { initialProps: { query: "from:people" } },
+    );
+    // Without search text, `search_from` would 400 on the relay; wait for words.
+    expect(result.current.needsText).toBe(true);
+    expect(wire.pending).toHaveLength(0);
+
+    rerender({ query: "from:people deploy" });
+    await waitFor(() => expect(wire.pending).toHaveLength(1));
+    const page1 = wire.next();
+    expect(page1.filters[0]).toMatchObject({
+      search: "deploy",
+      search_from: "people",
+    });
+    expect(page1.filters[0]).not.toHaveProperty("authors");
+    await act(async () =>
+      page1.respond(
+        Array.from({ length: PAGE_SIZE }, (_, i) =>
+          message(author, "crew", `deploy ${i}`, 1700000100 - i),
+        ),
+      ),
+    );
+    await waitFor(() => expect(result.current.hasMore).toBe(true));
+
+    await act(async () => result.current.loadMore());
+    await waitFor(() => expect(wire.pending).toHaveLength(1));
+    const page2 = wire.next();
+    expect(page2.filters[0]).toMatchObject({
+      search: "deploy",
+      search_from: "people",
+      page: 2,
+    });
+    await act(async () => page2.respond([]));
+
+    // `from:agents` and `from:agent` both send `search_from: "agents"`.
+    rerender({ query: "from:agent deploy" });
+    await waitFor(() => expect(wire.pending).toHaveLength(1));
+    const agentSearch = wire.next();
+    expect(agentSearch.filters[0]).toMatchObject({
+      search: "deploy",
+      search_from: "agents",
+    });
+    await act(async () => agentSearch.respond([]));
+  } finally {
+    cleanup();
+    supported.dispose();
+  }
+
+  // An older relay without `buzz-search-from` never receives `search_from`.
+  const legacy = makeSession(undefined);
+  try {
+    legacy.session.channels.ensureList();
+    await waitFor(() =>
+      expect(legacy.session.channels.get?.("crew")).toBeDefined(),
+    );
+    const { result } = renderHook(() =>
+      useSearchMessages(legacy.session, "from:people deploy"),
+    );
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(wire.pending).toHaveLength(0);
+  } finally {
+    cleanup();
+    legacy.dispose();
   }
 });

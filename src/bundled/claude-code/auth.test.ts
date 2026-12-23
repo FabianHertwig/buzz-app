@@ -54,8 +54,10 @@ function store(saved = true) {
 }
 beforeEach(() => void store());
 
-/** A host whose `claude.sh review` prints a review folder, and whose
- * `claude auth status` reports `own`, the person's own setup (signed out
+/** The host's review folder. */
+const REVIEWS = { reviewHome: async () => "/Users/me/review" };
+
+/** A host whose `claude auth status` reports `own`, the person's own setup (signed out
  * unless set); every start but that check is recorded. */
 function host(own: Record<string, unknown> = { loggedIn: false }) {
   const started: { id: string; options: HostProcessOptions | undefined }[] = [];
@@ -75,8 +77,6 @@ function host(own: Record<string, unknown> = { loggedIn: false }) {
       };
     }
     started.push({ id, options });
-    if (id === "review")
-      queueMicrotask(() => options?.onStdout?.("/Users/me/review\n"));
     return {
       write: async () => undefined,
       end: async () => undefined,
@@ -207,6 +207,59 @@ it("counts a device-list key for ordinary agents, after the person's own setup",
   await expect(new ClaudeAuth(host().spawn).check()).resolves.toBeUndefined();
 });
 
+it("launches with a sign-in the person made in the Claude CLI once it is noticed, without a check", async () => {
+  const own = host({ loggedIn: false });
+  store(false);
+  const auth = new ClaudeAuth(own.spawn);
+  const launch = auth.authorize(own.spawn, true);
+  await expect(launch("claude", { env: ENV })).rejects.toThrow(
+    "Claude needs an Anthropic API key.",
+  );
+  own.status.own = { loggedIn: true, authMethod: "claude.ai" };
+  await expect(auth.login()).resolves.toBe("");
+  await launch("claude", { env: ENV });
+  expect(own.started.at(-1)).toEqual({ id: "claude", options: { env: ENV } });
+});
+
+it("tells a new sign-in of the person's own setup from the one before, and an expired one from none", async () => {
+  const own = host({ loggedIn: false });
+  const auth = new ClaudeAuth(own.spawn);
+  await expect(auth.login()).resolves.toBeUndefined();
+  const later = new Date(Date.now() + 60_000).toISOString();
+  own.status.own = {
+    loggedIn: true,
+    authMethod: "claude.ai",
+    loginExpiresAt: new Date(Date.now() - 1).toISOString(),
+  };
+  // Claude still says signed in, but by its own account the sign-in is over.
+  await expect(auth.login()).resolves.toBeUndefined();
+  own.status.own = { ...own.status.own, loginExpiresAt: later };
+  const first = await auth.login();
+  expect(first).toBeDefined();
+  await expect(auth.login()).resolves.toBe(first);
+  own.status.own = {
+    ...own.status.own,
+    loginExpiresAt: new Date(Date.now() + 120_000).toISOString(),
+  };
+  await expect(auth.login()).resolves.not.toBe(first);
+  // What Settings and setup show stays the same.
+  await expect(auth.check()).resolves.toEqual({});
+});
+
+it("rejects when Claude can't say which sign-in the person's own setup has, rather than reading it as signed out", async () => {
+  const own = host({ loggedIn: true, authMethod: "claude.ai" });
+  let broken = false;
+  const spawn: Spawn = (id, options) =>
+    broken ? Promise.reject(new Error("no process")) : own.spawn(id, options);
+  const auth = new ClaudeAuth(spawn);
+  await expect(auth.login()).resolves.toBe("");
+  broken = true;
+  await expect(auth.login()).rejects.toThrow();
+  broken = false;
+  own.status.own = { loggedIn: false };
+  await expect(auth.login()).resolves.toBeUndefined();
+});
+
 it("asks again until a key is saved, then once until it is saved or checked", async () => {
   const { spawn } = host();
   store(false);
@@ -252,19 +305,19 @@ it("saves the key with native code alone and tells listeners, but not of a refus
 
 it("gives a review its own folder, the key coming from native code", async () => {
   const { spawn } = host();
-  await expect(new ClaudeAuth(spawn).review()).resolves.toEqual({
+  await expect(new ClaudeAuth(spawn, REVIEWS).review()).resolves.toEqual({
     home: "/Users/me/review",
     env: {},
   });
   store(false);
-  await expect(new ClaudeAuth(spawn).review()).rejects.toThrow(
+  await expect(new ClaudeAuth(spawn, REVIEWS).review()).rejects.toThrow(
     "Claude needs an Anthropic API key.",
   );
 });
 
 it("clears the native key, invalidates cached authorization, and notifies sessions", async () => {
   const { spawn, started } = host();
-  const auth = new ClaudeAuth(spawn);
+  const auth = new ClaudeAuth(spawn, REVIEWS);
   const told = vi.fn();
   auth.subscribe(told);
   await auth.authorize(spawn, true)("claude");
@@ -319,6 +372,20 @@ it("links a turn that failed for want of a working key to Settings", async () =>
   expect(auth.explainTurn("Error: overloaded", settings)).toBe(
     "Error: overloaded",
   );
+  // No key fixes an expired session, and a key's setup has no sign-in.
+  const expired = auth.explainTurn(
+    "Failed to authenticate: OAuth session expired and could not be refreshed",
+    settings,
+  );
+  expect(expired).toContain("Claude CLI");
+  expect(expired).toContain(`[Settings](${settings})`);
+  expect(expired).not.toMatch(/key|sign in/i);
+  const signedOut = auth.explainTurn(
+    "Not logged in · Please run /login",
+    settings,
+  );
+  expect(signedOut).toContain(`[Settings](${settings})`);
+  expect(signedOut).not.toMatch(/sign in|replace/i);
 });
 
 it("points a refusal at both the saved key and the own setup while protected launches use the key", async () => {
@@ -336,13 +403,13 @@ it("points a refusal at both the saved key and the own setup while protected lau
     "Invalid API key · Please run /login",
   ])
     expect(auth.explainTurn(error, settings)).toBe(
-      `Claude could not authenticate. Protected agents use the API key in [Settings](${settings}): replace it there if it was revoked or ran out of credit. Other agents use your own Claude setup: fix it with the Claude CLI. Then try again.`,
+      `Claude could not authenticate. Protected agents use the API key in [Settings](${settings}): replace it there if it was revoked or ran out of credit. Other agents use your own Claude setup: fix it with the Claude CLI. Buzz offers to resume requests you sent once it works again.`,
     );
   // Once the key is removed, only the own setup is left to fix.
   await auth.clear();
   await auth.check();
   expect(auth.explainTurn("Invalid API key", settings)).toBe(
-    "Claude could not authenticate with your own Claude setup. Fix it with the Claude CLI, then try again.",
+    "Claude could not authenticate with your own Claude setup. Fix it with the Claude CLI; Buzz offers to resume requests you sent once it works again.",
   );
 });
 
@@ -383,7 +450,7 @@ it("needs no key while the person's own setup works", async () => {
 
 it("still gives security reviews the key, in their own folder", async () => {
   const { spawn, started } = host(SIGNED_IN);
-  const auth = new ClaudeAuth(spawn);
+  const auth = new ClaudeAuth(spawn, REVIEWS);
   await auth.check();
   const review = await auth.review();
   const env = { ...ENV, CLAUDE_CONFIG_DIR: review.home };
@@ -476,13 +543,21 @@ it("points a refused own setup at the Claude CLI rather than a key", async () =>
   for (const error of [
     "Invalid API key · Please run /login",
     "OAuth token has expired. Please run /login",
+    "Not logged in · Please run /login",
   ])
     expect(auth.explainTurn(error, settings)).toBe(
-      "Claude could not authenticate with your own Claude setup. Fix it with the Claude CLI, then try again.",
+      "Claude could not authenticate with your own Claude setup. Fix it with the Claude CLI; Buzz offers to resume requests you sent once it works again.",
     );
   expect(auth.explainTurn("Error: overloaded", settings)).toBe(
     "Error: overloaded",
   );
+  // Expiry still offers recovery when the cached setup check says signed in.
+  const expired =
+    "Failed to authenticate: OAuth session expired and could not be refreshed";
+  const explained = auth.explainTurn(expired, settings);
+  expect(explained).not.toContain(expired);
+  expect(explained).toContain("Claude CLI");
+  expect(explained).toContain(`[Settings](${settings})`);
 });
 
 it("keeps the person's own setup with a device-list key: no key is asked for", async () => {

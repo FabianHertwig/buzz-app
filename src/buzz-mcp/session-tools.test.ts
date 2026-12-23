@@ -10,7 +10,6 @@ import {
   sessionTools,
 } from "./session-tools";
 import { TOOL_TITLES, toolTitle } from "./tool-titles";
-import { TOOLS } from "./tools";
 import type { ProtectionAction } from "../features/agent-protection/service";
 import {
   createToolOperation,
@@ -62,30 +61,13 @@ it("titles every Buzz tool, and lists the title with it", async () => {
   });
 });
 
-// The retired owner-read tools, listed here rather than taken from a catalog.
-const RETIRED_OWNER_TOOLS = [
-  "owner_channel_list",
-  "owner_channel_get",
-  "owner_member_list",
-  "owner_read",
-  "owner_canvas_get",
-  "owner_canvas_history",
-];
-
-it("neither lists nor mentions the retired owner-read tools", () => {
-  const names = sessionTools([tool("notes_add")]).map((each) => each.name);
-  const hint = sessionHint([tool("notes_add")]);
-  for (const name of RETIRED_OWNER_TOOLS) {
-    expect(names).not.toContain(name);
-    expect(hint).not.toContain(name);
-  }
-  expect(hint).not.toMatch(/owner's (own )?access|with your access/);
-});
-
-it("loads the Buzz tools up front, and attention and plugins' tools on search", () => {
+it("loads the common Buzz tools up front, and the rest, attention and plugins' tools on search", () => {
   const tools = sessionTools([tool("notes_add")]);
   const load = (name: string) => tools.find((each) => each.name === name)?.load;
-  expect(TOOLS.every((each) => load(each.name) === "always")).toBe(true);
+  expect(load("send")).toBe("always");
+  expect(load("canvas_set")).toBe("search");
+  expect(load("workspace_conversations")).toBe("search");
+  expect(load("conversation_workspace")).toBe("search");
   expect(ATTENTION_TOOLS.every((each) => load(each.name) === "search")).toBe(
     true,
   );

@@ -5,6 +5,7 @@
 // read; a standalone host reads as the agent. Both give a type the same
 // answers, so the type runs the same code in either.
 import type { Memories } from "../../buzz-mcp/client";
+import { isStableArray } from "../../shared/freeze-array";
 import type { Profile } from "../relay/contracts";
 import { validVerifiedName } from "../relay/verified-profile";
 import type { AuthorNames } from "../agent-harness/turn-records";
@@ -66,9 +67,15 @@ export type AgentReads = Readonly<{
   workflowAuthority(): string | undefined;
   /** The connected relay signing its channel metadata. */
   relayAuthor?(): string | undefined;
+  /** Whether the relay advertises `buzz-search-from`. */
+  searchFrom?(): boolean;
   /** The agent's memory, or only entry `slug` when given; `partial` when the
    * entries may be incomplete. `signal` stops the read. */
-  memoryListing(signal: AbortSignal, slug?: string): Promise<MemoryListing>;
+  memoryListing(
+    signal: AbortSignal,
+    slug?: string,
+    strong?: boolean,
+  ): Promise<MemoryListing>;
   /** The channel's current Canvas text when `owner`, or an agent they
    * attest, wrote it; undefined when it has none, someone else wrote it, or
    * the reader cannot read Canvas. */
@@ -82,12 +89,40 @@ export type AgentReads = Readonly<{
   ): Promise<boolean>;
 }>;
 
+/** Each listed channel by id, kept until the session replaces its stable list. */
+const listedById = new WeakMap<
+  readonly { id: string }[],
+  ReadonlyMap<string, { id: string }>
+>();
+function listedChannel<T extends { id: string }>(
+  channels: readonly T[],
+  id: string,
+): T | undefined {
+  if (!isStableArray(channels))
+    return channels.find((channel) => channel.id === id);
+  let byId = listedById.get(channels);
+  if (!byId) {
+    const first = new Map<string, T>();
+    // As `find`: the first of any repeated id.
+    for (const channel of channels) {
+      const { id } = channel;
+      if (!first.has(id)) first.set(id, channel);
+    }
+    byId = first;
+    listedById.set(channels, byId);
+  }
+  return byId.get(id) as T | undefined;
+}
+
 /** The reads of the owner's connection to the agent's community, while it is
  * ready; undefined otherwise. Memory is encrypted to the owner, so the owner's
  * session reads it without the agent's key. */
 export function ownerReads(
   relay: RelayData | undefined,
   pubkey: string,
+  /** Who must be signed in for the owner's reads; unknown, any session not
+   * the agent's own. */
+  owner?: string,
 ): AgentReads | undefined {
   const snapshot = relay?.snapshot();
   if (snapshot?.status !== "ready") return undefined;
@@ -97,7 +132,7 @@ export function ownerReads(
     scope: snapshot.scope ?? "",
     channel: async (id: string) => {
       const summary =
-        session.channels.list().channels.find((item) => item.id === id) ??
+        listedChannel(session.channels.list().channels, id) ??
         session.channels.get?.(id);
       return summary
         ? {
@@ -122,9 +157,7 @@ export function ownerReads(
       profileNames(session.profiles.snapshot().get(person), person),
     profile: (person: string) => session.profiles.event?.(person),
     channelLabel: (id: string) => {
-      const summary = session.channels
-        .list()
-        .channels.find((item) => item.id === id);
+      const summary = listedChannel(session.channels.list().channels, id);
       return (
         summary && {
           name: summary.name,
@@ -133,15 +166,22 @@ export function ownerReads(
         }
       );
     },
+    // Only the owner's session tells what the owner can read; the agent's own
+    // lists channels the owner may not be in.
     ownerReadable: (id: string) =>
-      session.channels.list().channels.some((item) => item.id === id) ||
-      !!session.channels.get?.(id),
+      Boolean(snapshot.viewer) &&
+      (owner === undefined
+        ? snapshot.viewer !== pubkey
+        : snapshot.viewer === owner) &&
+      (!!listedChannel(session.channels.list().channels, id) ||
+        !!session.channels.get?.(id)),
     subscribeChannels: (listener: () => void) =>
       session.channels.subscribeList(listener),
     workflowAuthority: () => session.workflowAuthority,
     relayAuthor: () => session.relayAuthor,
+    searchFrom: () => session.searchFrom,
     soloChat: (owner: string, channelId: string, signal: AbortSignal) =>
-      soloChat(() => relay, owner, channelId, signal),
+      soloChat(() => relay, owner, channelId, signal, pubkey),
     canvas: (channelId: string, owner: string) =>
       ownerCanvas(
         session.canvas,
@@ -149,8 +189,8 @@ export function ownerReads(
         channelId,
         session.channelWrites.startingCanvas(channelId),
       ),
-    memoryListing: (signal: AbortSignal, slug?: string) =>
-      session.agentMemories.read(pubkey, signal, slug),
+    memoryListing: (signal: AbortSignal, slug?: string, strong?: boolean) =>
+      session.agentMemories.read(pubkey, signal, slug, strong),
   });
 }
 
@@ -169,7 +209,8 @@ export function workflowMarked(event: RelayEvent, owner: string) {
 const OWN_RETRY_MS = 1_000;
 const OWN_RETRY_MAX_MS = 15_000;
 
-/** `ownerReads` of the agent's own community and owner, once the community is
+/** `ownerReads` of the agent's own community, through a session signed in as
+ * its owner or as the agent itself, once the community is
  * ready, has listed its channels and knows the kind of `channelId`, which a
  * turn needs to tell where to answer: now when it has, or after the reconnect
  * under way, through a new session in the same community and owner if that
@@ -179,7 +220,7 @@ const OWN_RETRY_MAX_MS = 15_000;
  * disconnected or fails in a way the service does not recover from by itself,
  * or when `signal` aborts first. It waits for the service's own notifications
  * and never reconnects. Its errors name what waits, `what`. */
-export function readyOwnerReads(
+export function readyAgentReads(
   relay: RelayData | undefined,
   agent: Readonly<{ relay: string; owner: string; pubkey: string }>,
   signal: AbortSignal,
@@ -195,7 +236,7 @@ export function readyOwnerReads(
   } catch {
     return Promise.reject(unavailable());
   }
-  const scope = relayPartition(origin, agent.owner);
+
   // The reads, `pending` while the community reconnects or lists its
   // channels, or undefined when it will not become ready here.
   const pending = Symbol();
@@ -205,8 +246,9 @@ export function readyOwnerReads(
     if (snapshot.status === "ready" && !snapshot.cached) {
       if (
         snapshot.origin !== origin ||
-        snapshot.viewer !== agent.owner ||
-        snapshot.scope !== scope
+        !snapshot.viewer ||
+        ![agent.owner, agent.pubkey].includes(snapshot.viewer) ||
+        snapshot.scope !== relayPartition(origin, snapshot.viewer)
       )
         return undefined;
       const { channels } = snapshot.session;
@@ -222,7 +264,7 @@ export function readyOwnerReads(
         )?.channelType
       )
         return own(channelId) ?? pending;
-      return ownerReads(relay, agent.pubkey);
+      return ownerReads(relay, agent.pubkey, agent.owner);
     }
     if (
       snapshot.status === "connecting" ||

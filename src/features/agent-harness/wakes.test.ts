@@ -24,15 +24,17 @@ const trigger = {
 } as unknown as WakeTrigger;
 
 describe("wakePrompt", () => {
-  it("gives plugins' instructions only to a standalone turn, whose prompt is the whole turn", async () => {
+  it("gives plugins' instructions and attention only to a standalone turn, whose prompt is the whole turn", async () => {
     // A conversation's turn adds them itself, so its wake text leaves them out.
     const anchored = await wakePrompt(agent, trigger, "daily", () => true);
     expect(anchored).toContain("Run daily");
     expect(anchored).not.toContain("<plugin-instructions");
+    expect(anchored).not.toContain("<attention>");
     const standalone = await wakePrompt(agent, trigger, "daily", () => true, {
       standalone: true,
     });
     expect(standalone?.match(/<plugin-instructions /g)).toHaveLength(1);
     expect(standalone).toMatch(/<\/plugin-instructions>\n\n<attention>/);
+    expect(standalone?.match(/<attention>/g)).toHaveLength(1);
   });
 });

@@ -6,6 +6,7 @@ import { SwitchPreferenceRow } from "../shared/design-system/ui/SwitchPreference
 import { Header, InlineHeader } from "../shared/design-system/ui/Header";
 import {
   Fragment,
+  useCallback,
   useEffect,
   useId,
   useRef,
@@ -87,9 +88,9 @@ const editorRows = (sendWithModEnter: boolean): readonly Row[] =>
     },
     {
       title: "Send message",
-      bindings: [
-        sendWithModEnter ? { key: "Enter", mod: true } : { key: "Enter" },
-      ],
+      bindings: sendWithModEnter
+        ? [{ key: "Enter", mod: true }]
+        : [{ key: "Enter" }, { key: "Enter", mod: true }],
     },
     {
       title: "New line",
@@ -196,10 +197,15 @@ function useShortcutGroups({
   desktop?: boolean;
   apple?: boolean;
 }) {
-  const host = useSyncExternalStore(
-    shortcuts.hostSubscribe,
-    shortcuts.hostSnapshot,
+  const subscribeHost = useCallback(
+    (listener: () => void) => shortcuts.hostSubscribe(listener),
+    [shortcuts],
   );
+  const getHostSnapshot = useCallback(
+    () => shortcuts.hostSnapshot(),
+    [shortcuts],
+  );
+  const host = useSyncExternalStore(subscribeHost, getHostSnapshot);
   const contributed = useSyncExternalStore(
     shortcuts.subscribe,
     shortcuts.snapshot,
@@ -457,7 +463,7 @@ export function ShortcutSettings({
       <div className="grid gap-5">
         <MessageKeyPreference
           title="Sending messages"
-          label={`Send with ${sendChord}`}
+          label={`Require ${sendChord} to send`}
           description={`Enter adds a new line. ${sendChord} sends your message.`}
           preference={sendKeyPreference}
         />

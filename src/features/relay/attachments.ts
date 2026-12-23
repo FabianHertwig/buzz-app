@@ -1,6 +1,8 @@
 import {
+  audioUploadDemuxer,
   isHeic,
   isVoiceNote,
+  preparedAudioName,
   videoDemuxer,
   VIDEO_PREPARATION_MS,
 } from "./video-preparation.ts";
@@ -8,11 +10,13 @@ import { IMETA_DIM, safeAttachmentName } from "./message-content.ts";
 
 import {
   mediaByteLimit,
+  oversizeRejection,
   relayRejection,
   UPLOAD_MAX_BYTES,
   UPLOAD_TIMEOUT_MS,
+  type UploadUsage,
 } from "./attachment-limits.ts";
-export { UPLOAD_MAX_BYTES, UPLOAD_TIMEOUT_MS };
+export { UPLOAD_MAX_BYTES, UPLOAD_TIMEOUT_MS, type UploadUsage };
 export type UploadedAttachment = Readonly<{
   name: string;
   url: string;
@@ -45,14 +49,17 @@ export type AttachmentUpload = (
   file: File,
   signal: AbortSignal,
   progress?: UploadProgress,
+  usage?: UploadUsage,
 ) => Promise<UploadedAttachment>;
 export const UPLOAD_FAILURES = {
   unavailable: "Uploads are unavailable on this connection.",
   size: "File exceeds the supported limit: images 50 MiB, GIFs 10 MiB, documents 100 MiB, videos 500 MiB. The relay may enforce a lower limit.",
   image: "Image conversion failed. This HEIC/HEIF photo could not be prepared.",
+  broken_ffmpeg:
+    "FFmpeg could not start. Reinstall FFmpeg and retry the upload.",
   ffmpeg:
     "Media conversion requires ffmpeg on this computer (version 8 or newer for HEIC images). Install or update it, then restart the app.",
-  io: "Media preparation could not access temporary storage. Check available disk space and retry.",
+  io: "Media preparation could not access upload storage. Retry, or restart Buzz if it keeps failing.",
   video:
     "Video preparation failed. This recording could not be converted to MP4.",
   capacity: "Uploads are busy. Retry this file shortly.",
@@ -60,6 +67,8 @@ export const UPLOAD_FAILURES = {
     "This file needs metadata cleanup before it can be uploaded. Choose an exported copy without metadata, or remove it for now.",
   resolution:
     "This video is larger than 4K (3840×2160). Export it at a smaller size, then retry.",
+  dimensions:
+    "Images can be at most 25 megapixels. Export this one at a smaller size, then retry.",
   duration:
     "Videos can be at most 10 minutes long. Trim this recording, then retry.",
   codec:
@@ -128,16 +137,21 @@ export function validateUploadResult(
 /** A file's name as relay filename metadata takes it: a basename capped at
  * 255 UTF-8 bytes. */
 export function attachmentName(file: string) {
+  const encoder = new TextEncoder();
+  const clean = Array.from(file, (char) =>
+    !safeAttachmentName(char) || char === "/" || char === "\\" ? " " : char,
+  ).join("");
+  // A capped name keeps its extension, which says how receivers read the
+  // file: a converted `.m4a` plays as audio rather than as a blank video.
+  const extension = /\.[A-Za-z0-9]{1,10}$/.exec(clean)?.[0] ?? "";
   let name = "";
-  let bytes = 0;
-  for (const char of file) {
-    const clean =
-      !safeAttachmentName(char) || char === "/" || char === "\\" ? " " : char;
-    bytes += new TextEncoder().encode(clean).length;
+  let bytes = encoder.encode(extension).length;
+  for (const char of clean.slice(0, clean.length - extension.length)) {
+    bytes += encoder.encode(char).length;
     if (bytes > 255) break;
-    name += clean;
+    name += char;
   }
-  return name.trim() || "File";
+  return `${name}${extension}`.trim() || "File";
 }
 /** An uploaded file's Markdown link: inline media embeds, others link. */
 export function attachmentMarkdown(
@@ -160,9 +174,9 @@ async function prepareMedia(
 ): Promise<File> {
   const header = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
   signal.throwIfAborted();
-  const voice = isVoiceNote(file.name);
+  const voice =
+    isVoiceNote(file.name) || !!audioUploadDemuxer(file.name, header);
   const heic = !voice && isHeic(header, file.name);
-  if (voice && file.size > 128 * 1024 * 1024) throw new UploadError("size");
   if (!heic && !voice && !videoDemuxer(header)) {
     if (file.type.startsWith("video/")) throw new UploadError("video");
     return file;
@@ -211,10 +225,14 @@ async function prepareMedia(
   bounded.throwIfAborted();
   if (blob.size !== length) throw new UploadError("invalid");
   const name = file.name.replace(/\.[^.]+$/, "") || "Attachment";
-  return new File([blob], `${name}.${heic ? "jpg" : "mp4"}`, {
-    type,
-    lastModified: file.lastModified,
-  });
+  return new File(
+    [blob],
+    voice ? preparedAudioName(file.name) : `${name}.${heic ? "jpg" : "mp4"}`,
+    {
+      type,
+      lastModified: file.lastModified,
+    },
+  );
 }
 
 export function brokerUpload(
@@ -223,11 +241,14 @@ export function brokerUpload(
   send: typeof fetch = fetch,
 ): AttachmentUpload {
   return hostUpload(
-    (file, signal) =>
+    (file, signal, _progress, usage) =>
       send(`${endpoint}/upload`, {
         method: "POST",
         credentials: "same-origin",
-        headers: { "Content-Type": file.type || "application/octet-stream" },
+        headers: {
+          "Content-Type": file.type || "application/octet-stream",
+          ...(usage ? { "X-Buzz-Upload-Usage": usage } : {}),
+        },
         body: file,
         signal,
       }),
@@ -243,11 +264,12 @@ export function hostUpload(
     file: File,
     signal: AbortSignal,
     progress?: UploadProgress,
+    usage?: UploadUsage,
   ) => Promise<Response>,
   origin: string,
   prepare?: (file: File, signal: AbortSignal) => Promise<File>,
 ): AttachmentUpload {
-  return async (file, signal, progress) => {
+  return async (file, signal, progress, usage) => {
     signal.throwIfAborted();
     if (!file.size || file.size > UPLOAD_MAX_BYTES)
       throw new UploadError("size");
@@ -257,7 +279,7 @@ export function hostUpload(
       signal,
       AbortSignal.timeout(UPLOAD_TIMEOUT_MS),
     ]);
-    const response = await send(file, bounded, progress);
+    const response = await send(file, bounded, progress, usage);
     bounded.throwIfAborted();
     const body = await readUploadResponse(response);
     bounded.throwIfAborted();
@@ -267,20 +289,62 @@ export function hostUpload(
 
 /** One relay-status and bounded-body policy for raw and host-prepared uploads. */
 export async function readUploadResponse(response: Response): Promise<unknown> {
-  if ([401, 403, 413, 429].includes(response.status)) {
+  if ([401, 403, 429].includes(response.status)) {
     try {
       await response.body?.cancel();
     } catch {
       /* Keep the known failure. */
     }
+    throw new UploadError(response.status === 429 ? "capacity" : "denied");
+  }
+  if (response.status === 413) {
+    let text = "";
+    try {
+      text = await boundedText(response);
+    } catch (error) {
+      // A missing or oversized body is still a size refusal; aborts propagate.
+      if (!(error instanceof UploadError)) throw error;
+    }
+    let code: unknown;
+    try {
+      code = (JSON.parse(text) as { code?: unknown } | null)?.code;
+    } catch {
+      /* The relay's body is `{ error }`. */
+    }
     throw new UploadError(
-      response.status === 413
-        ? "size"
-        : response.status === 429
-          ? "capacity"
-          : "denied",
+      code === "dimensions" ? code : oversizeRejection(text),
     );
   }
+  const text = await boundedText(response);
+  if (!response.ok) {
+    let code: unknown;
+    try {
+      code = (JSON.parse(text) as { code?: unknown } | null)?.code;
+    } catch {
+      /* A relay error body is `{ error }` or plain text. */
+    }
+    throw new UploadError(
+      typeof code === "string" &&
+        code !== "broken_ffmpeg" &&
+        code !== "ffmpeg" &&
+        Object.hasOwn(UPLOAD_FAILURES, code)
+        ? (code as UploadCode)
+        : // The relay's own content rejections (the broker maps these the same way).
+          [400, 415, 422].includes(response.status)
+          ? relayRejection(text)
+          : "failed",
+    );
+  }
+  let body: unknown;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    throw new UploadError("invalid");
+  }
+  return body;
+}
+
+async function boundedText(response: Response): Promise<string> {
   let text = "";
   const reader = response.body?.getReader();
   if (!reader) throw new UploadError("invalid");
@@ -302,29 +366,7 @@ export async function readUploadResponse(response: Response): Promise<unknown> {
       /* Do not replace a parsing failure. */
     }
   }
-  if (!response.ok) {
-    let code: unknown;
-    try {
-      code = (JSON.parse(text) as { code?: unknown } | null)?.code;
-    } catch {
-      /* A relay error body is `{ error }` or plain text. */
-    }
-    throw new UploadError(
-      typeof code === "string" && Object.hasOwn(UPLOAD_FAILURES, code)
-        ? (code as UploadCode)
-        : // The relay's own content rejections (the broker maps these the same way).
-          [400, 415, 422].includes(response.status)
-          ? relayRejection(text)
-          : "failed",
-    );
-  }
-  let body: unknown;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    throw new UploadError("invalid");
-  }
-  return body;
+  return text;
 }
 
 /** Only completed uploads enter the existing message/outbox contract. */
@@ -357,6 +399,33 @@ export function attachmentMessage(
     content: [content.trim(), ...links].filter(Boolean).join("\n\n"),
     tags,
   };
+}
+
+/** The uploads `attachmentMessage` wrote into a message's imeta tags, so a
+ * message can be composed again with the same files. Tags it did not write
+ * are left out. */
+export function imetaAttachments(
+  tags: readonly (readonly string[])[],
+): UploadedAttachment[] {
+  return tags.flatMap(([name, ...fields]) => {
+    if (name !== "imeta") return [];
+    const field = (key: string) =>
+      fields
+        .find((entry) => entry.startsWith(`${key} `))
+        ?.slice(key.length + 1);
+    const dim = field("dim");
+    const filename = field("filename");
+    const attachment = {
+      // A name that renders unsafely is not one attachmentMessage wrote.
+      name: filename && safeAttachmentName(filename),
+      url: field("url"),
+      type: field("m"),
+      size: Number(field("size")),
+      sha256: field("x"),
+      ...(dim ? { dim } : {}),
+    };
+    return isUploadedAttachment(attachment) ? [attachment] : [];
+  });
 }
 
 function validateVoiceMetadata(

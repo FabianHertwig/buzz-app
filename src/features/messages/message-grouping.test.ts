@@ -1,7 +1,10 @@
 import { expect, it } from "vitest";
 import type { ChannelMessage } from "../relay/contracts";
 import {
+  gutterRuns,
   continuesMessageGroup,
+  liveAgentsStackWithPrevious,
+  newestRow,
   publicMessageNeighbor,
 } from "./message-grouping";
 
@@ -113,3 +116,83 @@ it.each([-1, 1] as const)(
     );
   },
 );
+
+it("finds the newest row that passes, or none", () => {
+  const rows = ["a", "b", "c"].map((id) => ({ ...first, id }));
+  expect(newestRow(rows, () => true)?.id).toBe("c");
+  expect(newestRow(rows, (row) => row.id !== "c")?.id).toBe("b");
+  expect(newestRow(rows, () => false)).toBeUndefined();
+  expect(newestRow([], () => true)).toBeUndefined();
+});
+
+it("folds eligible title runs without breaking the surrounding author's group", () => {
+  const titles = [1, 2].map((i) => ({
+    ...first,
+    id: `title-${i}`,
+    threadTitle: true as const,
+    createdAt: first.createdAt + i,
+  }));
+  const last = { ...first, id: "last", createdAt: first.createdAt + 3 };
+  const rows = [first, ...titles, last];
+  const runs = gutterRuns(rows, (row) => !!row.threadTitle);
+  expect(runs.map((run) => run.ids)).toEqual([["title-1", "title-2"]]);
+  const ids = new Set(runs.flatMap((run) => run.ids));
+  expect(publicMessageNeighbor(rows, 0, 1, ids)).toBe(last);
+  expect(publicMessageNeighbor(rows, 3, -1, ids)).toBe(first);
+  expect(continuesMessageGroup(first, last)).toBe(true);
+  expect(
+    gutterRuns(rows, (row) => !!row.threadTitle, "title-2").map(
+      (run) => run.ids,
+    ),
+  ).toEqual([["title-1"], ["title-2"]]);
+});
+
+it("keeps adjacent notices with titles up to the next divider or conversation row", () => {
+  const title = { ...first, id: "title", threadTitle: true as const };
+  const next = { ...title, id: "next" };
+  const member = {
+    ...first,
+    id: "added",
+    membership: {
+      type: "member_joined" as const,
+      actor: "author",
+      target: "peer",
+    },
+  };
+  const removed = {
+    ...member,
+    id: "removed",
+    membership: { ...member.membership, type: "member_removed" as const },
+  };
+  const notice = { ...removed, membershipRows: [member, removed] };
+  const eligible = (row: ChannelMessage) => !!row.threadTitle;
+  const rows = [title, notice, next];
+  const runs = gutterRuns(rows, eligible);
+  expect(runs).toHaveLength(1);
+  expect(runs[0]?.items).toEqual(rows);
+  expect(runs[0]?.gutter).toEqual([title, next]);
+  expect(runs[0]?.memberships).toEqual([notice]);
+  expect(gutterRuns(rows, eligible, member.id).map((run) => run.ids)).toEqual([
+    [title.id],
+    [notice.id, next.id],
+  ]);
+  expect(
+    gutterRuns(
+      [title, notice, { ...next, createdAt: next.createdAt + 86400 }],
+      eligible,
+    ).map((run) => run.ids),
+  ).toEqual([[title.id, notice.id], [next.id]]);
+  expect(
+    gutterRuns([notice, first, title], eligible).map((run) => run.ids),
+  ).toEqual([[title.id]]);
+});
+
+it("stacks a live typing preview only when the sole live agent matches the previous author", () => {
+  expect(liveAgentsStackWithPrevious(["agent-a"], "agent-a")).toBe(true);
+  expect(liveAgentsStackWithPrevious(["agent-a", "agent-b"], "agent-a")).toBe(
+    false,
+  );
+  expect(liveAgentsStackWithPrevious(["agent-b"], "agent-a")).toBe(false);
+  expect(liveAgentsStackWithPrevious([], "agent-a")).toBe(false);
+  expect(liveAgentsStackWithPrevious(["agent-a"], undefined)).toBe(false);
+});

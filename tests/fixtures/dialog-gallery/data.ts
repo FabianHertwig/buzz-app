@@ -5,11 +5,13 @@ import type {
 import { createRelaySession } from "../../../src/features/relay/session";
 import {
   keypair,
+  nativeSignatureChecks,
   signed,
   profile,
   metadata,
   roster,
   message,
+  threadWindowQuery,
 } from "../../../src/features/relay/testing";
 
 const viewer = keypair();
@@ -20,7 +22,7 @@ export const attachment = {
   kind: "image" as const,
   dimensions: { width: 564, height: 1002 },
 };
-export const sampleImage = "/shell-gradient.png";
+export const sampleImage = "/tests/fixtures/attachment-media/portrait.png";
 
 /** Every community request is answered in this frame, including writes. */
 export function installCommunityFixture() {
@@ -35,6 +37,10 @@ export function installCommunityFixture() {
     if (!url.pathname.startsWith("/api/")) return original(input, init);
     const route = url.pathname.split("/").at(-1);
     if (route === "register") return Response.json({});
+    if (route === "verify-signatures")
+      return Response.json(
+        nativeSignatureChecks(JSON.parse(String(init?.body))),
+      );
     if (route === "info")
       return Response.json({
         name: "Design studio",
@@ -133,21 +139,25 @@ export function mediaFixture() {
     roster(relay, "studio", [viewer.pubkey]),
     metadata(relay, "studio", "Design studio"),
   ];
+  const scope = "https://relay.example.test";
   const owner = createRelaySession({
     viewer: viewer.pubkey,
     relayAuthor: relay.pubkey,
+    scope,
     media: (url) => (url === imageUrl ? sampleImage : undefined),
     async query(filters) {
+      const window = threadWindowQuery(
+        { relay, scope, viewer: viewer.pubkey },
+        filters,
+        events,
+      );
+      if (window) return window;
       return events.filter((event) =>
         filters.some(
           (filter) =>
             (!filter.kinds || filter.kinds.includes(event.kind)) &&
             (!filter.ids || filter.ids.includes(event.id)) &&
             (!filter.authors || filter.authors.includes(event.pubkey)) &&
-            (filter.thread_cursor === undefined ||
-              event.created_at > filter.thread_cursor ||
-              (event.created_at === filter.thread_cursor &&
-                event.id > (filter.thread_cursor_id ?? ""))) &&
             (!filter["#e"] ||
               event.tags.some(
                 ([key, value]) =>

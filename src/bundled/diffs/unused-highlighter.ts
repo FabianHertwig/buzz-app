@@ -4,3 +4,4 @@
 export const LiveTokenizer = undefined;
 export const codeToTokens = undefined;
 export const isSupportedLanguage = undefined;
+export const registerLanguages = undefined;

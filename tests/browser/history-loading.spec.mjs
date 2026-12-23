@@ -30,26 +30,21 @@ tall(
   async ({ page, app }) => {
     await open(page, app, { cold: true });
     await expect(
-      page.getByRole("dialog", {
-        name: "Buzz is having trouble connecting",
-        exact: true,
-      }),
+      page.getByText(
+        "Buzz is having trouble connecting. Retrying automatically.",
+        {
+          exact: true,
+        },
+      ),
     ).toHaveCount(0);
     await history(page).hover();
-    // Distance from the bottom: rows above that measure taller raise
-    // scrollTop by their growth while the reader's row stays put.
-    const fromBottom = () =>
-      history(page).evaluate((e) => e.scrollHeight - e.scrollTop);
+    // Let each wheel gesture complete and settle Virtua's deferred row-resize
+    // jump before sending the next one: reading scrollHeight - scrollTop while
+    // a resize hold is pending can inflate the baseline above the post-wheel
+    // offset, and flushing that hold mid-wheel interrupts Linux WebKit's scroll.
     for (let i = 0; i < 100 && !app.pending.length; i++) {
-      const before = await fromBottom();
-      await page.mouse.wheel(0, -450);
-      // Each wheel step must land (scroll moves or the older page is
-      // requested) before the next one.
-      await expect
-        .poll(
-          async () => app.pending.length > 0 || (await fromBottom()) > before,
-        )
-        .toBe(true);
+      if ((await history(page).evaluate((e) => e.scrollTop)) < 4) break;
+      await wheel(page, -450);
       if (
         await history(page)
           .getByRole("button", { name: "Loading older…", exact: true })
@@ -70,20 +65,37 @@ test("landed pages keep reading ahead of a reader who stops at the top", async (
   page,
   app,
 }) => {
-  await open(page, app, { cold: true });
+  // Hold the opening's read: the top is then a short scroll away.
+  await open(page, app, { cold: true, hold: true });
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
   await toOlder(page, app);
   // No more input: each landed page asks for the next while the reader is
   // still within reach of the top, then reading stops.
   const reads = [];
   for (;;) {
-    reads.push(app.pending.shift());
-    reads.at(-1).release();
+    const read = app.pending.shift();
+    reads.push(read);
+    read.release();
+    // Wait for the page to land, not only for the geometry to rest: a
+    // released page can still be on its way, showing "Loading older…".
+    // Its aux closure is read once it has landed.
+    await expect
+      .poll(() =>
+        app.report.queries.some(
+          ({ filter }) =>
+            filter.include_aux &&
+            !filter.include_summaries &&
+            filter.until === read.filter.until,
+        ),
+      )
+      .toBe(true);
     await settle(page);
     if (!(await history(page).getByText("Loading older…").count())) break;
     await expect.poll(() => app.pending.length).toBe(1);
@@ -162,21 +174,24 @@ test.describe("past the history budget", () => {
   });
 });
 
-test("returning to the top continues history loading on wheel without a button", async ({
+test("returning to a read in flight continues history loading on wheel without a button", async ({
   page,
   app,
 }) => {
   await open(page, app, { cold: true });
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
-  await toOlder(page, app);
+  // Take the reader's read where it starts: the top can be a long scroll away.
+  await toOlder(page, app, { top: false });
   await settle(page);
   // Navigate away while a real cursor request is in flight, then return to the
-  // saved top before releasing it; this must remain an ordinary scroll journey.
+  // saved place before releasing it; this must remain an ordinary scroll journey.
   await page.getByRole("button", { name: "Beta", exact: true }).click();
   await expect(
     page.getByRole("textbox", { name: "Message #Beta", exact: true }),
@@ -187,7 +202,7 @@ test("returning to the top continues history loading on wheel without a button",
   ).toBeVisible();
   app.pending.shift().release();
   await settle(page);
-  await toOlder(page, app);
+  await toOlder(page, app, { top: false });
   app.pending.shift().release();
 });
 
@@ -218,10 +233,12 @@ test("saved top resumes automatic history on an upward gesture after remount", a
   // The saved top stays in the head the reload reads.
   await open(page, app, { cold: true, hold: true });
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
   await history(page).hover();
   // Establish the saved top with real input; remeasurement can consume part
@@ -247,10 +264,12 @@ test("saved top resumes automatic history on an upward gesture after remount", a
   await openPage(page, "Messages");
   await expect(history(page)).toBeVisible();
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
   await settle(page);
   await expect.poll(() => history(page).evaluate((e) => e.scrollTop)).toBe(0);
@@ -269,10 +288,12 @@ test.describe("quota retry without threshold-driven continuation", () => {
   }) => {
     await open(page, app, { cold: true });
     await expect(
-      page.getByRole("dialog", {
-        name: "Buzz is having trouble connecting",
-        exact: true,
-      }),
+      page.getByText(
+        "Buzz is having trouble connecting. Retrying automatically.",
+        {
+          exact: true,
+        },
+      ),
     ).toHaveCount(0);
     // An older page's aux closure, read apart from its rows, is not a page.
     const olderAlpha = (filter) =>
@@ -366,11 +387,39 @@ test.describe("pages inside one second", () => {
   // More rows share a second than a page holds. Relay pages break ties by id,
   // rows by send time, so the next page lands among the loaded rows of that second.
   test.use({ historyRowsPerSecond: 30 });
-  // Hold the read ahead on open while reading `depth` px above the newest rows.
+  // Hold the read ahead on open while reading `depth` px above the newest rows
+  // (or at the top edge when `depth` is "top").
   async function reading(page, app, depth) {
     await open(page, app, { cold: true, hold: true });
     await history(page).hover();
-    await wheel(page, -depth);
+    if (depth === "top") await edge(page, -1);
+    else {
+      // A single wheel gesture can end short on Linux WebKit when newly
+      // rendered rows above measure differently from their estimate; keep
+      // wheeling until the reader reaches `depth` above the bottom or the top.
+      const position = () =>
+        history(page).evaluate((element) => ({
+          top: element.scrollTop,
+          fromBottom:
+            element.scrollHeight - element.scrollTop - element.clientHeight,
+        }));
+      for (let gesture = 0; gesture < 8; gesture++) {
+        const before = await position();
+        if (before.top < 4 || before.fromBottom >= depth - 4) break;
+        const step = Math.min(before.top, depth - before.fromBottom);
+        await wheel(page, -step);
+        const after = await position();
+        expect(
+          after.fromBottom,
+          "reading gesture moves away from bottom",
+        ).toBeGreaterThan(before.fromBottom);
+      }
+      const final = await position();
+      expect(
+        final.top < 4 || final.fromBottom >= depth - 4,
+        `reading position reaches ${depth}px above bottom or the top`,
+      ).toBe(true);
+    }
     expect(app.pending).toHaveLength(1);
     const pending = app.pending.shift();
     // The page starts among the loaded rows of that second.
@@ -417,7 +466,7 @@ test.describe("pages inside one second", () => {
       page,
       app,
     }) => {
-      const pending = await reading(page, app, 3000);
+      const pending = await reading(page, app, "top");
       const before = await anchor(page);
       const first = history(page).locator("[data-message-id]").first();
       await expect(first).toHaveAttribute("data-message-id", before.id);

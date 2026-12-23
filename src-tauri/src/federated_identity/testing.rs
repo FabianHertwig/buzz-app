@@ -14,14 +14,37 @@ pub(crate) fn signed_in(adapter_base: String, relay: &str, required: bool) -> Fe
 /// `origin`, a plain loopback fixture, so granted API calls and the adapter's
 /// session route reach one test server.
 pub(crate) fn signed_in_at(origin: String) -> FederatedIdentity {
+    signed_in_with(origin, |_| {})
+}
+/// As `signed_in_at`, for a build's server that covers the community at
+/// `host`.
+pub(crate) fn signed_in_covering(origin: String, host: &str) -> FederatedIdentity {
+    signed_in_with(origin, |inner| {
+        inner.config.as_mut().unwrap().community_hosts = vec![host.into()];
+    })
+}
+/// The build's server signed in at `first_origin`, as `signed_in_at`, with a
+/// compiled peer signed in at `peer_origin` that covers `peer_host`. Returns
+/// both.
+pub(crate) fn signed_in_with_peer(
+    first_origin: String,
+    peer_origin: String,
+    peer_host: &str,
+) -> (FederatedIdentity, FederatedIdentity) {
+    let peer = signed_in_with(peer_origin, |inner| {
+        let config = inner.config.as_mut().unwrap();
+        config.id = "peer".into();
+        config.community_hosts = vec![peer_host.into()];
+    });
+    let first = signed_in_with(first_origin, |inner| inner.peers = vec![peer.clone()]);
+    (first, peer)
+}
+fn signed_in_with(origin: String, edit: impl FnOnce(&mut super::Inner)) -> FederatedIdentity {
     let store = Arc::new(tests::Memory::default());
     let mut owner = tests::at_adapter(store.clone(), origin.clone());
-    Arc::get_mut(&mut owner.0)
-        .unwrap()
-        .config
-        .as_mut()
-        .unwrap()
-        .identity_origin = origin;
+    let inner = Arc::get_mut(&mut owner.0).unwrap();
+    inner.config.as_mut().unwrap().identity_origin = origin;
+    edit(inner);
     let session = tests::record();
     *store.raw.lock().unwrap() = Some(session.raw.clone());
     owner.install(session);
@@ -44,6 +67,7 @@ fn undiscovered(adapter_base: String, relay: &str) -> FederatedIdentity {
 
 /// Signed in as a@example.com, through a loopback adapter that renews the
 /// session once, into b@example.com (see `renew_for_test`).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn renewing_into_another_account() -> FederatedIdentity {
     let (base, _server) = tests::adapter(vec![
         serde_json::json!({"session_token":"other-session-token","expires_at":"2099-02-01T00:00:00Z"}),
@@ -60,6 +84,7 @@ pub(crate) struct Gate {
     pub(crate) resume: Arc<tokio::sync::Notify>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl FederatedIdentity {
     /// Pauses the next renewal after its retirement is recorded, before it installs.
     pub(crate) fn gate_install_for_test(&self) -> Gate {
@@ -166,6 +191,19 @@ pub(crate) fn trusted_root_file() -> &'static std::path::Path {
         file.into_temp_path()
     })
 }
+/// A TLS acceptor serving that certificate, for a loopback HTTPS server.
+pub(crate) fn acceptor() -> tokio_rustls::TlsAcceptor {
+    let key =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certificate().signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate().cert.der().clone()], key)
+        .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(server))
+}
 pub(crate) fn trusted_connector() -> tokio_tungstenite::Connector {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificate().cert.der().clone()).unwrap();
@@ -199,15 +237,6 @@ pub(crate) async fn community(required: bool) -> Community {
     let viewer = host.viewer().await.unwrap();
     let relay = format!("wss://{authority}");
     let (adapter, token, _) = issuer(&viewer, &relay).await;
-    let key =
-        rustls::pki_types::PrivateKeyDer::Pkcs8(certificate().signing_key.serialize_der().into());
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let server = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate().cert.der().clone()], key)
-        .unwrap();
     Community {
         fi: undiscovered(adapter, &relay),
         host,
@@ -215,7 +244,7 @@ pub(crate) async fn community(required: bool) -> Community {
         required,
         token,
         listener: Arc::new(listener),
-        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(server)),
+        acceptor: acceptor(),
     }
 }
 impl Community {
@@ -398,12 +427,14 @@ pub(crate) fn reply(status: &str, body: &str) -> String {
 }
 
 /// A configured session still restoring, as at launch; [`FederatedIdentity::finish_restore_for_test`] signs it in.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn restoring() -> FederatedIdentity {
     tests::at_adapter(
         Arc::new(tests::Memory::default()),
         "http://127.0.0.1:9".into(),
     )
 }
+#[cfg_attr(not(unix), allow(dead_code))]
 impl FederatedIdentity {
     /// The restore found the saved session, as `restore` does: signed in.
     pub(crate) fn finish_restore_for_test(&self) {

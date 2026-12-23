@@ -14,6 +14,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { ContextMenuRoot, MenuPopup } from "../../shared/design-system/ui/Menu";
 import {
+  ChannelLifecycleStale,
   ChannelLifecycleUnconfirmed,
   type ChannelLifecycleCapability,
 } from "../../features/relay/channel-lifecycle";
@@ -21,6 +22,7 @@ import { ChannelLifecycleMenu } from "./ChannelLifecycleMenu";
 import { ChannelLifecycleDialog } from "./ChannelLifecycleDialog";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { ProfileQueries } from "../../features/relay/profile-directory";
+import { idleJoin } from "../../features/relay/channel-join";
 
 afterEach(() => {
   cleanup();
@@ -42,6 +44,9 @@ function capability() {
     snapshot: () => ({ status: "ready", hidden: [] }),
     subscribe: () => () => {},
     observeRemoval: () => () => {},
+    joinState: () => idleJoin,
+    join() {},
+    watchJoin: () => () => {},
     refreshVisibility: async () => {},
   } satisfies ChannelLifecycleCapability;
 }
@@ -220,21 +225,70 @@ it("fetches a missing owner profile in the background without holding back Leave
     screen.getAllByRole("menuitem").map((item) => item.textContent),
   ).toEqual(["Leave channel", "Archive channel", "Delete channel"]);
 });
-it("fetches an evicted owner profile again instead of dropping owner-agent actions", () => {
+it("keeps owner-agent actions in place, unavailable, while an evicted owner profile is fetched again", () => {
   const host = session(capability(), { [agent]: viewer });
   menu(summary({ viewerRole: "member", owners: [agent] }), host);
   expect(host.profiles.ensure).not.toHaveBeenCalled();
+  const available = () =>
+    screen
+      .getAllByRole("menuitem")
+      .map((item) => [
+        item.textContent,
+        item.getAttribute("aria-disabled") !== "true",
+      ]);
   act(() => host.evict(agent));
-  expect(
-    screen.getAllByRole("menuitem").map((item) => item.textContent),
-  ).toEqual(["Leave channel"]);
+  expect(available()).toEqual([
+    ["Leave channel", true],
+    ["Archive channel", false],
+    ["Delete channel", false],
+  ]);
   expect(host.profiles.ensure).toHaveBeenCalledExactlyOnceWith(
     [agent],
     "background",
   );
   act(() => host.hold(agent, viewer));
-  expect(screen.getAllByRole("menuitem")).toHaveLength(3);
+  expect(available()).toEqual([
+    ["Leave channel", true],
+    ["Archive channel", true],
+    ["Delete channel", true],
+  ]);
 });
+it.each([
+  ["Archive", false],
+  ["Unarchive", true],
+])(
+  "keeps %s in place, unavailable, when the channel changes under an open menu",
+  async (label, archived) => {
+    const user = userEvent.setup();
+    const choose = vi.fn();
+    const host = session();
+    const view = (archived: boolean) => (
+      <ContextMenuRoot open>
+        <MenuPopup>
+          <ChannelLifecycleMenu
+            channel={summary(archived ? { archived: true } : {})}
+            session={host}
+            choose={choose}
+            disabled={false}
+            separator
+          />
+        </MenuPopup>
+      </ContextMenuRoot>
+    );
+    const { rerender } = render(view(archived));
+    const item = screen.getByRole("menuitem", { name: `${label} channel` });
+    expect(item).not.toHaveAttribute("aria-disabled", "true");
+
+    // Someone else archives or restores it. The opposite action isn't the one
+    // the person is reaching for.
+    rerender(view(!archived));
+    expect(screen.getAllByRole("menuitem")[0]).toBe(item);
+    expect(item).toHaveTextContent(`${label} channel`);
+    expect(item).toHaveAttribute("aria-disabled", "true");
+    await user.click(item);
+    expect(choose).not.toHaveBeenCalled();
+  },
+);
 it("fetches an owner profile again after a cache shrink cancels its read", () => {
   const { host } = menu(summary({ viewerRole: "member", owners: [agent] }));
   expect(host.profiles.ensure).toHaveBeenCalledOnce();
@@ -499,6 +553,48 @@ it("uncertain delivery reports refresh guidance in a toast without offering blin
   expect(lifecycle.run).toHaveBeenCalledOnce();
 });
 
+it.each([
+  [
+    "a permission that changed",
+    new ChannelLifecycleStale(
+      "This action is no longer permitted. Refresh channels to see what you can do now.",
+    ),
+    false,
+  ],
+  [
+    "an unconfirmed result",
+    new ChannelLifecycleUnconfirmed("connection lost"),
+    true,
+  ],
+])("flags %s for a channel refresh", async (_, error, unconfirmed) => {
+  const lifecycle = capability();
+  lifecycle.run.mockRejectedValueOnce(error);
+  const failed = vi.fn();
+  render(
+    <ToastProvider>
+      <ChannelLifecycleDialog
+        channelId="id"
+        channelName="Fixture"
+        action="archive"
+        lifecycle={lifecycle}
+        close={() => {}}
+        completed={() => {}}
+        failed={failed}
+      />
+    </ToastProvider>,
+  );
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Archive channel" }));
+  await waitFor(() =>
+    expect(failed).toHaveBeenCalledExactlyOnceWith(
+      "Archive channel failed",
+      error.message,
+      unconfirmed,
+      true,
+    ),
+  );
+});
+
 it.each(
   ([{ action: "delete", label: "Delete channel" }] as const).flatMap(
     ({ action, label }) =>
@@ -683,8 +779,8 @@ it("chat archive runs without confirmation, then Undo unarchives from its result
               completed();
               setOpen(false);
             }}
-            failed={(title, message) => {
-              failed(title, message);
+            failed={(title, message, unconfirmed, refresh) => {
+              failed(title, message, unconfirmed, refresh);
               setOpen(false);
             }}
             undo={() => {
@@ -735,6 +831,9 @@ it("chat archive runs without confirmation, then Undo unarchives from its result
     expect(failed).toHaveBeenCalledExactlyOnceWith(
       "Unarchive chat failed",
       "Relay rejected the request.",
+      false,
+      // A refusal is not stale state; refreshing channels would not help.
+      false,
     ),
   );
   await waitFor(() =>

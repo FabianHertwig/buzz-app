@@ -9,9 +9,13 @@ import {
 } from "../../shared/design-system/icons/index";
 import {
   navigationOwner,
-  pagePlacement,
+  listsInSidebar,
   orderPages,
   pagePresentation,
+  pinnedPages,
+  resolvePluginPins,
+  addPinsByLabel,
+  sortPinsByLabel,
 } from "./presentation";
 
 function page(key: string, title: string, icon?: string): RegisteredPage {
@@ -88,7 +92,6 @@ test("bundled pages get their own icons", () => {
 
 describe("page mark precedence", () => {
   const owl = "data:image/svg+xml,%3Csvg%20id%3D%22owl%22%3E%3C%2Fsvg%3E";
-  const fox = "data:image/png;base64,iVBORfox";
 
   test.each([
     [
@@ -128,57 +131,20 @@ describe("page mark precedence", () => {
     const { tone: _tone, ...actual } = pagePresentation(input);
     expect(actual).toStrictEqual(mark);
   });
-
-  test("two plugins with local id main each get their own image", () => {
-    const one = pagePresentation(page("example.one/main", "One", owl));
-    const two = pagePresentation(page("example.two/main", "Two", fox));
-    expect(one).toHaveProperty("image", owl);
-    expect(two).toHaveProperty("image", fox);
-  });
 });
 
-test.each([undefined, "toolbar"] as const)(
-  "bundled Messages uses host placement regardless of registered %s placement",
-  (placement) => {
-    expect(
-      pagePlacement({
-        ...messages,
-        primary: true,
-        ...(placement ? { placement } : {}),
-      }),
-    ).toBe("dock");
-  },
-);
-
-test.each([undefined, "dock"] as const)(
-  "bundled Activity is a Messages sidebar row regardless of registered %s placement",
-  (placement) => {
-    expect(
-      pagePlacement({
-        ...inbox,
-        primary: true,
-        ...(placement ? { placement } : {}),
-      }),
-    ).toBe("sidebar");
-  },
-);
-
+// There is no separate dock: every requested placement lists the app in the
+// Messages sidebar, except bundled Messages, which is the sidebar itself.
 test.each([
-  [undefined, "sidebar"],
-  ["sidebar", "sidebar"],
-  ["dock", "dock"],
-  // Pre-dock names stay accepted and resolve to the dock.
-  ["topbar", "dock"],
-  ["toolbar", "dock"],
-] as const)("a plugin's %s placement resolves to %s", (placement, expected) => {
-  expect(
-    pagePlacement({
-      ...page("example.plugin/main", "Plugin"),
-      primary: true,
-      ...(placement ? { placement } : {}),
-    }),
-  ).toBe(expected);
-});
+  ["bundled Messages", "toolbar", false, messages],
+  ["bundled Activity", "dock", true, inbox],
+  ["a plugin", "topbar", true, page("example.plugin/main", "Plugin")],
+] as const)(
+  "%s with %s placement lists in the sidebar: %s",
+  (_name, placement, listed, input) => {
+    expect(listsInSidebar({ ...input, primary: true, placement })).toBe(listed);
+  },
+);
 
 describe("navigation owner", () => {
   const primary = (
@@ -203,9 +169,9 @@ describe("navigation owner", () => {
     ["example.sidebar/main", messages.key],
     ["example.listed/main", messages.key],
     ["example.own-sidebar/main", messages.key],
-    // External dock apps own themselves.
-    ["example.header/main", "example.header/main"],
-    ["example.tools/main", "example.tools/main"],
+    // Apps that asked for the retired dock are listed there too.
+    ["example.header/main", messages.key],
+    ["example.tools/main", messages.key],
     // Destinations without a navigation entry select nothing in the dock.
     ["example.linked/main", "example.linked/main"],
     ["settings", "settings"],
@@ -229,9 +195,91 @@ test("unlisted conversation pages keep Messages without adding a navigation row"
     primary: false,
     conversationNavigation: true,
   };
-  expect(pagePlacement(taskPage)).toBeUndefined();
+  expect(listsInSidebar(taskPage)).toBe(false);
   expect(
     navigationOwner([{ ...messages, primary: true }, taskPage], taskPage.key),
   ).toBe(messages.key);
   expect(navigationOwner([taskPage], taskPage.key)).toBe(taskPage.key);
+});
+
+describe("plugin pins", () => {
+  const reminders = page("buzz.reminders/reminders", "Reminders");
+  const notes = page("fixture.notes/notes", "Notes");
+  const pages = [projects, notes, reminders, inbox];
+  const builtInOn = ["buzz.reminders", "buzz.inbox"];
+
+  test("before any choice, built-in plugins are pinned in navigation order", () => {
+    expect(resolvePluginPins(undefined, builtInOn, pages)).toEqual([
+      "buzz.inbox",
+      "buzz.reminders",
+    ]);
+  });
+
+  test("a built-in plugin that's on is a default pin before its page arrives", () => {
+    // Saving the defaults while it is still starting keeps it pinned.
+    expect(
+      resolvePluginPins(undefined, [...builtInOn, "buzz.agents"], pages),
+    ).toEqual(["buzz.inbox", "buzz.reminders", "buzz.agents"]);
+  });
+
+  test("a saved choice wins, even an empty one", () => {
+    expect(resolvePluginPins(["fixture.notes"], builtInOn, pages)).toEqual([
+      "fixture.notes",
+    ]);
+    expect(resolvePluginPins([], builtInOn, pages)).toEqual([]);
+  });
+
+  test("new pins land A–Z among the pins, without moving dragged ones", () => {
+    // Untouched A–Z list: stays A–Z.
+    expect(
+      addPinsByLabel(
+        ["buzz.inbox", "buzz.reminders"],
+        ["fixture.notes"],
+        pages,
+      ),
+    ).toEqual(["buzz.inbox", "fixture.notes", "buzz.reminders"]);
+    // Pins without a page stay last; already pinned ones aren't added twice.
+    expect(
+      addPinsByLabel(
+        ["buzz.inbox", "gone.plugin"],
+        ["buzz.reminders", "buzz.inbox"],
+        pages,
+      ),
+    ).toEqual(["buzz.inbox", "buzz.reminders", "gone.plugin"]);
+    // A new pin without a page has no label to place it by, so it goes last.
+    expect(
+      addPinsByLabel(["buzz.inbox", "buzz.reminders"], ["new.plugin"], pages),
+    ).toEqual(["buzz.inbox", "buzz.reminders", "new.plugin"]);
+  });
+
+  test("A–Z sorts pins by label and keeps pins without a page last", () => {
+    expect(
+      sortPinsByLabel(
+        ["buzz.reminders", "gone.plugin", "fixture.notes", "buzz.inbox"],
+        pages,
+      ),
+    ).toEqual(["buzz.inbox", "fixture.notes", "buzz.reminders", "gone.plugin"]);
+  });
+
+  test("unknown built-ins leave pins unresolved", () => {
+    expect(resolvePluginPins(undefined, undefined, pages)).toBeUndefined();
+  });
+
+  test("the card lists pinned pages in pin order and skips missing plugins", () => {
+    expect(
+      pinnedPages(pages, ["fixture.notes", "gone.plugin", "buzz.inbox"], ""),
+    ).toEqual([notes, inbox]);
+  });
+
+  test("the open page shows after the pins while it isn't pinned", () => {
+    expect(pinnedPages(pages, ["buzz.inbox"], projects.key)).toEqual([
+      inbox,
+      projects,
+    ]);
+    expect(pinnedPages(pages, ["buzz.inbox"], inbox.key)).toEqual([inbox]);
+  });
+
+  test("without pins, the card lists every page", () => {
+    expect(pinnedPages(pages, undefined, "")).toEqual(orderPages(pages));
+  });
 });

@@ -20,7 +20,14 @@ import type { PageNavigation } from "../navigation/service";
 import { conversationTarget } from "../channel-navigation/routes";
 import { SOLO_LABEL } from "../solo/labels";
 import { createRelaySession } from "../relay/session";
-import { bounds, keypair, message, roster, signed } from "../relay/testing";
+import {
+  bounds,
+  keypair,
+  message,
+  roster,
+  signed,
+  threadWindowQuery,
+} from "../relay/testing";
 import { MessageComposer } from "./MessageComposer";
 import { MediaReviewViewer } from "./MediaReviewViewer";
 import { composerDOMFixture } from "./composer-testing";
@@ -107,6 +114,11 @@ async function fixture(archived = false) {
       media: (url) => url,
       uploadAttachment: upload,
       query: async (filters) =>
+        threadWindowQuery(
+          { relay, scope: "https://fixture.test", viewer: viewer.pubkey },
+          filters,
+          [root, comment],
+        ) ??
         filters.flatMap((filter) => {
           if (filter.kinds?.some((kind) => kind === 39000 || kind === 39002))
             return [channel, membership];
@@ -122,11 +134,6 @@ async function fixture(archived = false) {
                 next_cursor: null,
               }),
             ];
-          if (filter.depth_limit)
-            return filter.thread_cursor === undefined ||
-              filter.thread_cursor < comment.created_at
-              ? [comment]
-              : [];
           return [];
         }),
       writer: {
@@ -202,6 +209,7 @@ it.each([false, true])(
     const relayData = h.relayData;
     const navigation: PageNavigation = {
       entryId: "visit",
+      openingId: "visit",
       target: conversationTarget(
         h.scope,
         "11111111-1111-4111-8111-111111111111",

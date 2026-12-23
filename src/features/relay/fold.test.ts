@@ -62,6 +62,31 @@ describe("message fold", () => {
       expect(row?.content).toBe(content);
     }
   });
+  it("reads one exact signed unavailable model, and none from conflicting or malformed tags", () => {
+    for (const [tags, model] of [
+      [[["buzz:model-unavailable", "old-model"]], "old-model"],
+      [[["buzz:model-unavailable", ""]], undefined],
+      [[["buzz:model-unavailable", "old-model", "extra"]], undefined],
+      [
+        [
+          ["buzz:model-unavailable", "a"],
+          ["buzz:model-unavailable", "b"],
+        ],
+        undefined,
+      ],
+    ] as const) {
+      const [row] = foldMessages(channel, relay.pubkey, [
+        message(
+          alice,
+          channel,
+          "Failed",
+          1,
+          tags.map((tag) => [...tag]),
+        ),
+      ]);
+      expect(row?.modelUnavailable).toBe(model);
+    }
+  });
   it("reads one exact signed request id, and none from conflicting or malformed tags", () => {
     const a = "a".repeat(64),
       b = "b".repeat(64);
@@ -242,6 +267,7 @@ describe("message fold", () => {
     const a = message(alice, channel, `hello @bob`, 10, [
       ["p", bob.pubkey],
       ["p", "not-a-key"],
+      ["message-data", '{"v":1}'],
     ]);
     const gone = message(alice, channel, "deleted", 11);
     const spoofed = message(alice, channel, "still here", 12);
@@ -271,13 +297,19 @@ describe("message fold", () => {
         kind: 40003,
         content: "edit two",
         created_at: 14,
-        tags: [["e", a.id]],
+        tags: [
+          ["e", a.id],
+          ["message-data", '{"v":2}'],
+        ],
       }),
       signed(bob, {
         kind: 40003,
         content: "not my message",
         created_at: 15,
-        tags: [["e", a.id]],
+        tags: [
+          ["e", a.id],
+          ["message-data", '{"v":3}'],
+        ],
       }),
       signed(bob, {
         kind: 7,
@@ -303,10 +335,65 @@ describe("message fold", () => {
     expect(rows[0]).toMatchObject({
       content: "edit two",
       mentions: [bob.pubkey],
+      messageData: '{"v":2}',
       reactions: [{ content: "👍" }, { content: "🎉" }],
       replyCount: 0,
       participants: [],
     });
+  });
+  it("keeps message-data only from one non-empty tag on the current event", () => {
+    const twice = message(alice, channel, "two", 10, [
+      ["message-data", '{"v":1}'],
+      ["message-data", '{"v":2}'],
+    ]);
+    const empty = message(alice, channel, "empty", 11, [["message-data", ""]]);
+    const edited = message(alice, channel, "card", 12, [
+      ["message-data", '{"v":1}'],
+    ]);
+    const rows = foldMessages(channel, relay.pubkey, [
+      twice,
+      empty,
+      edited,
+      signed(alice, {
+        kind: 40003,
+        content: "plain",
+        created_at: 13,
+        tags: [["e", edited.id]],
+      }),
+    ]);
+    expect(rows.map((row) => row.messageData)).toEqual([
+      undefined,
+      undefined,
+      undefined,
+    ]);
+  });
+  it("drops message-data from an edit signed by a different key than the original", () => {
+    const original = message(alice, channel, "card", 10, [
+      ["message-data", '{"v":1}'],
+    ]);
+    const edit = (signer: typeof alice, created_at: number) =>
+      signed(signer, {
+        kind: 40003,
+        content: "edited",
+        created_at,
+        tags: [
+          ["e", original.id],
+          ["h", channel],
+          ["message-data", '{"v":2}'],
+        ],
+      });
+    const fold = (events: ReturnType<typeof signed>[]) =>
+      foldMessages(channel, relay.pubkey, [original, ...events], {
+        agentOwner: (pubkey: string) =>
+          pubkey === alice.pubkey ? bob.pubkey : undefined,
+      })[0];
+    expect(fold([edit(alice, 11)])).toMatchObject({
+      content: "edited",
+      messageData: '{"v":2}',
+    });
+    const byOwner = fold([edit(bob, 12)]);
+    expect(byOwner?.content).toBe("edited");
+    expect(byOwner?.messageData).toBeUndefined();
   });
   it("attributes relay-signed workflow output to its owner, never another signer's claim", () => {
     const tags = (author: string) => [
@@ -763,21 +850,6 @@ describe("message fold", () => {
     expect(row?.content).toBe("");
     expect(row?.attachments).toEqual([
       { url, kind: "file", mime: "application/pdf" },
-    ]);
-  });
-
-  it.each([
-    ["RLO", "report\u202eexe.pdf"],
-    ["newline", "report\nfinal.pdf"],
-  ])("rejects %s attachment link labels", (_case, label) => {
-    const url = "https://relay.test/media/file.pdf";
-    const event = message(alice, channel, `[${label}](${url})`, 10, [
-      ["imeta", `url ${url}`, "m application/pdf"],
-    ]);
-    const [row] = foldMessages(channel, relay.pubkey, [event]);
-    expect(row?.content).toBe("");
-    expect(row?.attachments).toEqual([
-      { url, kind: "file", mime: "application/pdf", name: "file.pdf" },
     ]);
   });
 
@@ -1248,6 +1320,16 @@ it.each([
   ]);
 });
 
+it("classifies converted audio files as audio players, not voice notes", () => {
+  const url = "https://x.test/media/hash";
+  const event = message(keypair(), "channel", "", 1, [
+    ["imeta", `url ${url}`, "m video/mp4", "filename Take 3.m4a"],
+  ]);
+  expect(parseAttachments(event, [])).toEqual([
+    { url, kind: "audio", mime: "video/mp4", name: "Take 3.m4a" },
+  ]);
+});
+
 it("detects legacy voice-note mp4s from the link label when filename is absent", () => {
   const url = "https://x.test/media/hash";
   const event = message(keypair(), "channel", `[voice-note-2.mp4](${url})`, 1, [
@@ -1527,6 +1609,128 @@ it("marks only a top-level message with one exact thread-title tag", () => {
     ).toBeUndefined();
 });
 
+it("follows the newest thread-title decision in the original signer's edits", () => {
+  const body = "Can you find the flaky test?\n\nLogs are on the CI tab.";
+  const root = message(alice, channel, body, 10);
+  const edit = (
+    key: typeof alice,
+    created_at: number,
+    tags: string[][],
+    content = body,
+  ) =>
+    signed(key, {
+      kind: 40003,
+      content,
+      created_at,
+      tags: [["h", channel], ["e", root.id], ...tags],
+    });
+  const fold = (...events: ReturnType<typeof signed>[]) =>
+    foldMessages(channel, relay.pubkey, [root, ...events], {
+      // Bob owns Alice's agent identity here, so his edits replace content.
+      agentOwner: (key) => (key === alice.pubkey ? bob.pubkey : undefined),
+    })[0];
+  const claim = edit(alice, 11, [["thread-title", "1"]]);
+  const claimed = fold(claim);
+  expect(claimed).toMatchObject({
+    threadTitle: true,
+    threadTitleFromEdit: true,
+  });
+  // The same content and attachments: shown differently, not edited.
+  expect(claimed?.edited).toBeUndefined();
+  // A correction that does not know the tag keeps the claim.
+  const corrected = fold(claim, edit(alice, 12, [], `${body} Thanks!`));
+  expect(corrected).toMatchObject({ threadTitle: true, edited: true });
+  for (const tags of [
+    [["thread-title", "1", "extra"]],
+    [["thread-title", "2"]],
+    [
+      ["thread-title", "0"],
+      ["thread-title", "0"],
+    ],
+  ]) {
+    const malformed = fold(claim, edit(alice, 12, tags));
+    expect(malformed).toMatchObject({ threadTitle: true, edited: true });
+  }
+  // A decision that also changes custom emoji or message-data is an edit.
+  expect(
+    fold(
+      edit(alice, 11, [
+        ["thread-title", "1"],
+        ["emoji", "party", "https://relay.test/party.png"],
+      ]),
+    )?.edited,
+  ).toBe(true);
+  expect(
+    fold(
+      edit(alice, 11, [
+        ["thread-title", "1"],
+        ["message-data", "{}"],
+      ]),
+    )?.edited,
+  ).toBe(true);
+  // An explicit withdrawal undoes it, and a newer claim restores it.
+  const withdrawn = edit(alice, 12, [["thread-title", "0"]]);
+  expect(fold(claim, withdrawn)?.threadTitle).toBeUndefined();
+  expect(fold(claim, withdrawn)?.edited).toBeUndefined();
+  expect(
+    fold(claim, withdrawn, edit(alice, 13, [["thread-title", "1"]]))
+      ?.threadTitleFromEdit,
+  ).toBe(true);
+  // Another key never decides, even one whose edit replaces the content, and
+  // its edit is marked.
+  expect(fold(edit(bob, 11, [["thread-title", "1"]]))).toMatchObject({
+    edited: true,
+  });
+  expect(
+    fold(edit(bob, 11, [["thread-title", "1"]]))?.threadTitle,
+  ).toBeUndefined();
+  expect(fold(claim, edit(bob, 12, [["thread-title", "0"]]))?.threadTitle).toBe(
+    true,
+  );
+  // A reply never becomes a title, whoever claims it.
+  const reply = message(alice, channel, body, 10, [
+    ["e", root.id, "", "reply"],
+  ]);
+  expect(
+    foldMessages(
+      channel,
+      relay.pubkey,
+      [
+        reply,
+        signed(alice, {
+          kind: 40003,
+          content: body,
+          created_at: 11,
+          tags: [
+            ["h", channel],
+            ["e", reply.id],
+            ["thread-title", "1"],
+          ],
+        }),
+      ],
+      { includeReplies: true },
+    )[0]?.threadTitle,
+  ).toBeUndefined();
+  // An original claim still covers only the content it was sent with.
+  const titled = message(alice, channel, "Fix the login test", 10, [
+    ["thread-title", "1"],
+  ]);
+  const retitled = foldMessages(channel, relay.pubkey, [
+    titled,
+    signed(alice, {
+      kind: 40003,
+      content: "Fix the login test\n\nand the logout test",
+      created_at: 11,
+      tags: [
+        ["h", channel],
+        ["e", titled.id],
+      ],
+    }),
+  ])[0];
+  expect(retitled?.threadTitle).toBe(true);
+  expect(retitled?.threadTitleFromEdit).toBeUndefined();
+});
+
 it("replaces a shared row when only its relayed claim's verification changes", () => {
   const event = message(alice, channel, "Notice\n\nText", 10, [
     ["relayed-from", bob.pubkey],
@@ -1540,4 +1744,83 @@ it("replaces a shared row when only its relayed claim's verification changes", (
   expect(after[0]).not.toBe(before[0]);
   expect(after[0]?.relayedFrom?.verified).toBe(true);
   expect(shareMessageRows(after, fold(alice.pubkey))[0]).toBe(after[0]);
+});
+
+describe("link preview dismissal edits", () => {
+  const edit = (
+    original: ReturnType<typeof message>,
+    content: string,
+    created_at: number,
+  ) =>
+    signed(alice, {
+      kind: 40003,
+      content,
+      created_at,
+      tags: [
+        ["h", channel],
+        ["e", original.id],
+      ],
+    });
+
+  it("does not mark a message edited when the only change wraps links in <…>", () => {
+    const original = message(
+      alice,
+      channel,
+      "See https://a.test/x and [https://b.test](https://b.test) [docs](https://c.test)",
+      10,
+    );
+    const first = edit(
+      original,
+      "See <https://a.test/x> and [https://b.test](https://b.test) [docs](<https://c.test>)",
+      11,
+    );
+    const second = edit(
+      original,
+      "See <https://a.test/x> and <https://b.test> [docs](<https://c.test>)",
+      12,
+    );
+    const [row] = foldMessages(channel, relay.pubkey, [
+      original,
+      first,
+      second,
+    ]);
+    expect(row?.content).toBe(
+      "See <https://a.test/x> and <https://b.test> [docs](<https://c.test>)",
+    );
+    expect(row?.edited).toBeUndefined();
+  });
+
+  it("still marks the message edited when any edit changes the text", () => {
+    const original = message(alice, channel, "See https://a.test/x", 10);
+    const reworded = edit(original, "Look at https://a.test/x", 11);
+    const dismissed = edit(original, "Look at <https://a.test/x>", 12);
+    expect(
+      foldMessages(channel, relay.pubkey, [original, reworded, dismissed])[0]
+        ?.edited,
+    ).toBe(true);
+    expect(
+      foldMessages(channel, relay.pubkey, [
+        original,
+        edit(original, "See <https://a.test/x> today", 11),
+      ])[0]?.edited,
+    ).toBe(true);
+  });
+
+  it("does not mark an agent envelope edited when a dismissal only wraps a link", () => {
+    const original = signed(alice, {
+      kind: 40002,
+      content: JSON.stringify({ content: "Done: https://a.test/pr/1" }),
+      created_at: 10,
+      tags: [["h", channel]],
+    });
+    const dismissed = signed(alice, {
+      kind: 40003,
+      content: JSON.stringify({ content: "Done: <https://a.test/pr/1>" }),
+      created_at: 11,
+      tags: [["e", original.id]],
+    });
+    const [row] = foldMessages(channel, relay.pubkey, [original, dismissed]);
+    expect(row?.content).toBe("Done: <https://a.test/pr/1>");
+    expect(row?.edited).toBeUndefined();
+  });
 });

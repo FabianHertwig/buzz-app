@@ -61,7 +61,9 @@
   height: 100%;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  /* Clip, not hidden: a sheet over the composer that brings its content into
+     view must not scroll the reader out of place. */
+  overflow: clip;
 }
 .workspaceReader {
   flex: 1;
@@ -124,6 +126,10 @@
   height: 1.125rem;
   flex: 0 0 1.125rem;
   place-items: center;
+}
+.contributionCardBody {
+  max-height: min(24rem, 50vh);
+  overflow-y: auto;
 }
 .contributionNavigationItem {
   width: 100%;
@@ -229,7 +235,7 @@
   margin-inline-start: calc(-1 * var(--space-1h));
 }
 .unreadEdge[data-edge="above"] {
-  top: var(--space-3);
+  top: calc(var(--space-3) + var(--unread-edge-top-offset, 0px));
 }
 .unreadEdge[data-edge="below"] {
   bottom: var(--space-3);
@@ -291,67 +297,78 @@
 .unreadEdge[data-beside-action] :is(.unreadDmPreviews, .unreadEdgeSuffix) {
   display: none;
 }
+/* Sections carry no outside margin: the sidebar's list spaces its cards
+   (SidebarFrame's --sidebar-card-gap), however each card is wrapped. */
 .channelSection {
   position: relative;
   flex-shrink: 0;
-  --sidebar-section-gap: var(--space-2);
-}
-.channelSection[data-sidebar-section="starred"] {
-  --sidebar-section-gap: var(--space-4);
-}
-.channelSection + .channelSection {
-  margin-top: var(--sidebar-section-gap);
-}
-[data-sidebar-slot]:has(> .channelSection)
-  ~ [data-sidebar-slot]
-  > .channelSection:first-child {
-  margin-top: var(--sidebar-section-gap);
 }
 .channelSection[data-drop-target] {
   border-radius: var(--radius-row);
   background: var(--affordance-panel-hover);
 }
-.createSectionSlot + .channelSection {
-  margin-top: 0;
+/* On the tint, a section is its own card (its surface is Panel's). Cards keep
+   their content height, let drop lines into the gap, and sit a small gap apart. */
+[data-sidebar-cards] .channelSection[data-sidebar-card] {
+  height: auto;
+  overflow: visible;
+  /* Titles and rows start 16px in, clear of the card's round corners. */
+  padding: var(--space-1) var(--space-2);
+  --affordance-panel-hover: var(--affordance-sidebar-hover);
 }
-.createSectionHitArea {
-  position: absolute;
-  inset: calc(-1 * var(--sidebar-section-gap)) 0 0;
-  pointer-events: none;
+/* An unpadded card lets its body sit flush against the card's rounded edges.
+   Outer overflow stays visible for drag drop-edge lines; corner clipping lives
+   on the body wrapper. Titled cards keep the host's header inset. */
+[data-sidebar-cards] .channelSection[data-sidebar-card][data-sidebar-unpadded] {
+  padding: 0;
+  border: 0;
 }
-.createSectionReveal {
-  overflow: hidden;
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded]
+  > [class~="navigation-section-heading"] {
+  padding: var(--space-1) var(--space-2);
 }
-.createSectionDrop {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-1);
-  /* Match the avatar uploader's compact 80px drop area at the default scale. */
-  min-height: calc(5 * var(--space-4));
-  margin-bottom: var(--space-4);
-  padding: var(--space-2);
-  border: 2px solid transparent;
-  border-radius: var(--radius-control);
-  background: var(--surface-inset);
-  color: var(--text-subtle);
-  text-align: center;
-  transition: background-color var(--duration-state) var(--easing-state);
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded]
+  .contributionCardBody {
+  overflow-x: hidden;
+  isolation: isolate;
+  border-end-start-radius: var(--radius-container);
+  border-end-end-radius: var(--radius-container);
 }
-.createSectionDrop > svg {
-  flex-shrink: 0;
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded][data-sidebar-headerless]
+  .contributionCardBody {
+  border-radius: var(--radius-container);
 }
-.createSectionDrop[data-drop-target] {
-  border-color: var(--text-standard);
-  border-style: dashed;
-  background: var(--affordance-subtle-hover);
-  color: var(--text-standard);
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded][data-sidebar-headerless]
+  .contributionFeedback
+  + .sectionContent
+  .contributionCardBody {
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
+/* Drop lines sit in the middle of the list's gap between cards. */
+[data-sidebar-cards] .channelSection {
+  --sidebar-section-gap: var(--sidebar-card-gap);
+  /* Cards slide smoothly to open a landing gap. */
+  transition: translate var(--duration-fast) var(--easing-state);
 }
 @media (prefers-reduced-motion: reduce) {
-  .createSectionDrop {
+  [data-sidebar-cards] .channelSection {
     transition: none;
   }
+}
+/* The pages card has no grip, but keeps the room a grip adds under the last
+   row. */
+[data-sidebar-cards]
+  .channelSection[data-sidebar-section="pages"]
+  > .sectionContent {
+  padding-block-end: var(--space-1);
+}
+[data-sidebar-cards] .channelSection[data-sidebar-card][data-drop-target] {
+  border-radius: var(--radius-container);
 }
 [data-channel-dragging],
 .channelSection[data-section-dragging] {
@@ -362,9 +379,9 @@
   content: "";
   position: absolute;
   inset-inline: 0;
-  height: calc(var(--space-1) / 2 + 1px);
+  height: var(--size-drop-line);
   border-radius: var(--radius-pill);
-  background: var(--border-accent);
+  background: var(--border-drop-line);
   pointer-events: none;
 }
 .channelSection[data-drop-edge="before"]::before {
@@ -374,6 +391,56 @@
 .channelSection[data-drop-edge="after"]::before {
   bottom: calc(var(--space-2) * -1);
   transform: translateY(50%);
+}
+/* Between cards the line sits in the middle of the gap. */
+[data-sidebar-cards] .channelSection[data-drop-edge="before"]::before {
+  top: calc(var(--sidebar-section-gap) / -2);
+}
+[data-sidebar-cards] .channelSection[data-drop-edge="after"]::before {
+  bottom: calc(var(--sidebar-section-gap) / -2);
+}
+/* A card the list can measure draws its landing line from the list instead
+   (CardDropLine): the cards below the gap slide down to give it room. */
+[data-sidebar-cards] .channelSection[data-drop-line]::before {
+  content: none;
+}
+[data-sidebar-cards] [data-drop-shift] {
+  translate: 0 var(--space-2);
+}
+/* A moved card's header, drawn as a collapsed card around the header's own
+   box (the overlay takes the header's size); it lifts with the panel shadow. */
+.cardDragOverlay {
+  block-size: calc(100% + 2 * var(--space-1));
+  margin: calc(-1 * var(--space-1)) calc(-1 * var(--space-2));
+  cursor: grabbing;
+}
+/* A card grabbed by its body shows a header as tall as its own content. */
+.cardDragOverlay[data-fit] {
+  block-size: auto;
+}
+/* An unpadded headerless card's body already spans the card width, so the
+   overlay needs no negative inline margin to reach the card edges. */
+.cardDragOverlay[data-fit][data-unpadded] {
+  margin-inline: 0;
+}
+.cardDragHeader {
+  padding: var(--space-1) var(--space-2);
+}
+.cardDropLine {
+  position: fixed;
+  z-index: 1;
+  block-size: var(--space-4);
+  pointer-events: none;
+}
+.cardDropLine::before {
+  content: "";
+  position: absolute;
+  inset-inline: var(--space-3);
+  top: 50%;
+  height: var(--size-drop-line);
+  border-radius: var(--radius-pill);
+  background: var(--border-drop-line);
+  transform: translateY(-50%);
 }
 .channelDragOverlay {
   display: flex;
@@ -396,15 +463,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The highlighted destination replaces the preview while it accepts the drop. */
-body:has([data-create-section-drop][data-drop-target]) .channelDragOverlay {
-  visibility: hidden;
-}
 /* The heading row is the design system's NavigationSectionHeading; this module
    keeps only the section's own label content and unread emphasis. */
 .sectionLabel {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+}
+.sectionNameEditor {
+  flex: 1 1 auto;
   min-width: 0;
 }
 .sectionTitle {
@@ -413,11 +480,19 @@ body:has([data-create-section-drop][data-drop-target]) .channelDragOverlay {
   overflow: hidden;
   white-space: nowrap;
 }
-/* Collapsed headings stand in for their hidden rows, using the same unread
-   evidence as the sidebar edge cues. Muted destinations stay quiet. */
+.sectionMetadata {
+  color: var(--text-metadata);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+/* Collapsed headings stand in for their hidden rows: bold for backlog or for
+   anything that needs you. Muted destinations stay quiet. */
 .channelSection:has(
     > .sectionContent
-      :is([data-channel-unread], [data-channel-activity]):not(
+      :is([data-channel-unread], [data-channel-needs-you]):not(
         [data-channel-muted]
       )
   )
@@ -425,7 +500,7 @@ body:has([data-create-section-drop][data-drop-target]) .channelDragOverlay {
   details:not([open])
   .sectionTitle {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .contributionFeedback {
   margin: 0;
@@ -433,6 +508,16 @@ body:has([data-create-section-drop][data-drop-target]) .channelDragOverlay {
   color: var(--text-danger);
   font-size: var(--text-body-sm);
   line-height: var(--text-body-sm--line-height);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded]
+  > .contributionFeedback {
+  padding: 0 var(--space-4) var(--space-2);
+}
+[data-sidebar-cards]
+  .channelSection[data-sidebar-card][data-sidebar-unpadded][data-sidebar-headerless]
+  > .contributionFeedback {
+  padding-block-start: var(--space-2);
 }
 .sectionLabel [data-sidebar-group-icon] {
   width: var(--space-5);
@@ -445,7 +530,12 @@ body:has([data-create-section-drop][data-drop-target]) .channelDragOverlay {
   flex: 0 0 var(--space-4);
   place-items: center;
   color: var(--text-subtle);
-  transition: transform 160ms ease-out;
+  transition:
+    transform 160ms ease-out,
+    var(--navigation-heading-hover-transition, opacity 0s);
+  /* Decorative: a click lands on the summary itself, so WebKit's Tab starts
+     from the heading rather than from the icon inside it. */
+  pointer-events: none;
 }
 details:not([open]) > summary .sectionChevron {
   transform: rotate(-90deg);
@@ -485,17 +575,13 @@ details:not([open]) > summary .sectionChevron {
     )
   );
   position: relative;
-  border-inline-start: 1px solid var(--border-standard);
   grid-column: 2;
   min-width: 0;
   min-height: 0;
   display: grid;
   grid-auto-rows: minmax(0, 1fr);
-}
-.panelStack
-  > :not([inert], [hidden], [data-panel-resize])
-  ~ :not([inert], [hidden], [data-panel-resize]) {
-  border-block-start: 1px solid var(--border-standard);
+  /* Stacked panels are separate cards too. */
+  row-gap: var(--space-1);
 }
 .retainedPanel[hidden] {
   display: none;
@@ -596,6 +682,7 @@ details:not([open]) > summary .sectionChevron {
     inset: 0 0 0 auto;
     width: min(26.25rem, 100%);
     z-index: 2;
+    border-radius: var(--radius-container);
     box-shadow: var(--elevation-dock);
   }
 }
@@ -619,6 +706,7 @@ details:not([open]) > summary .sectionChevron {
     inset: 0 0 0 auto;
     width: min(26.25rem, 100%);
     z-index: 2;
+    border-radius: var(--radius-container);
     box-shadow: var(--elevation-dock);
   }
 }
@@ -632,7 +720,6 @@ details:not([open]) > summary .sectionChevron {
   .panelStack {
     grid-column: 1 / -1;
     width: 100%;
-    border-inline-start: 0;
   }
   .roster {
     font-size: var(--text-caption);
@@ -648,19 +735,19 @@ details:not([open]) > summary .sectionChevron {
 }
 .settingsContent {
   overflow: auto;
-  padding: var(--space-5);
+  padding: var(--space-4);
   display: flex;
   flex-direction: column;
-  gap: var(--space-6);
+  gap: var(--space-4);
   font-size: var(--text-body-sm);
   line-height: var(--text-body-sm--line-height);
   letter-spacing: var(--text-body-sm--letter-spacing);
 }
 .settingsIdentity {
   display: flex;
-  align-items: center;
   flex-direction: column;
-  gap: var(--space-4);
+  align-items: center;
+  gap: var(--space-1);
   padding-block: var(--space-5);
   text-align: center;
   overflow-wrap: anywhere;
@@ -671,7 +758,7 @@ details:not([open]) > summary .sectionChevron {
 .settingsTitleAction {
   display: inline-block;
   max-width: 100%;
-  /* Reserve both sides equally; only the trailing space contains artwork. */
+  /* Reserve equal space so the name stays centered beside its pencil. */
   padding: 0 calc(var(--space-4) + var(--space-2));
   border: 0;
   background: transparent;
@@ -688,6 +775,7 @@ details:not([open]) > summary .sectionChevron {
   width: 0;
   height: 1em;
   vertical-align: middle;
+  color: var(--text-subtle);
 }
 .settingsTitlePencil > svg {
   position: absolute;
@@ -695,117 +783,142 @@ details:not([open]) > summary .sectionChevron {
   top: 50%;
   transform: translateY(-50%);
 }
+.settingsHeroMeta {
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+}
 .settingsIcon {
   display: grid;
   place-items: center;
+  flex-shrink: 0;
   width: 4.5rem;
   height: 4.5rem;
+  margin-block-end: var(--space-3);
   border-radius: var(--radius-pill);
   background: var(--affordance-prominent);
   color: var(--text-on-prominent);
 }
-.settingsDetails {
-  border: 1px solid var(--border-standard);
-  border-radius: var(--radius-card);
-}
-.settingsDetails > div {
-  position: relative;
-  padding: var(--space-4);
-}
-.settingsDetails > div:first-child {
-  border-start-start-radius: inherit;
-  border-start-end-radius: inherit;
-}
-.settingsDetails > div:last-child {
-  border-end-start-radius: inherit;
-  border-end-end-radius: inherit;
-}
-.settingsDetails
-  > div:has(.settingsDetailAction:not(.settingsLabelAction):hover) {
-  background: var(--affordance-panel-hover);
-}
-.settingsDetails
-  > div:has(.settingsDetailAction:not(.settingsLabelAction):active) {
-  background: var(--affordance-subtle-pressed);
-}
-.settingsDetailAction {
-  display: flex;
+.settingsHeroDescription {
+  display: grid;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
+  justify-content: center;
   width: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: start;
+  color: var(--text-subtle);
+}
+.settingsDescription {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.settingsDescription[data-editable] {
   cursor: pointer;
 }
-.settingsDetailLabel {
+.settingsDescription > :first-child {
+  margin-top: 0;
+  line-height: inherit;
+}
+.settingsHeroDescription[data-editable] {
+  /* Mirror the edit button's width so short and wrapped text stay centered. */
+  grid-template-columns:
+    var(--size-control-sm) minmax(0, max-content)
+    var(--size-control-sm);
+}
+.settingsHeroDescription[data-editable] > .settingsDescription {
+  grid-column: 2;
+}
+.settingsEmptyDescription {
+  color: var(--text-metadata);
+}
+.settingsRowValue {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
+  color: var(--text-subtle);
+  flex-shrink: 0;
+}
+.settingsRowChevron {
+  display: inline-flex;
+  color: var(--text-subtle);
 }
 .settingsDetailIcon {
   display: inline-flex;
   color: var(--text-subtle);
 }
-html[data-keyboard-navigation] .settingsTitleAction:focus-visible,
-html[data-keyboard-navigation] .settingsLabelAction:focus-visible {
+html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   border-radius: var(--radius-control);
   outline: 2px solid var(--border-focus);
   outline-offset: 2px;
 }
-.settingsDetailAction:not(.settingsLabelAction):focus-visible {
-  outline: none;
-}
-html[data-keyboard-navigation]
-  .settingsDetails
-  > div:has(.settingsDetailAction:not(.settingsLabelAction):focus-visible) {
-  outline: 2px solid var(--border-focus);
-  outline-offset: -2px;
-}
-.settingsDetailAction:not(.settingsLabelAction)::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-}
-/* The value holds its own links, so only the label opens the editor. Its
-   24px target overhangs the label's line box without moving the row. */
-.settingsLabelAction {
-  width: fit-content;
-  min-height: var(--space-6);
-  margin-block: calc((1lh - var(--space-6)) / 2);
-}
-.settingsDetails > div + div {
-  border-top: 1px solid var(--border-standard);
-}
-.settingsDetails dd {
-  margin: var(--space-1) 0 0;
+.settingsUnavailable {
   color: var(--text-subtle);
 }
-.settingsAccess {
-  display: inline-flex;
-  align-items: center;
+.settingsLifecycleActions {
+  display: grid;
   gap: var(--space-2);
 }
-/* The switch trails its description; an error spans the row below both. */
-.settingsSwitch > dd {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+.settingsFooter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-block-start: var(--space-3);
+  border-block-start: 1px solid var(--border-standard);
+}
+.settingsFooterContent {
+  display: flex;
   align-items: center;
-  gap: var(--space-1) var(--space-3);
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  color: var(--text-metadata);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  font-weight: var(--type-weight-normal);
 }
-.settingsSwitch > dd > [role="alert"] {
-  grid-column: 1 / -1;
+.settingsFooter button:hover .settingsFooterContent,
+.settingsFooter button:focus-visible .settingsFooterContent {
+  color: var(--text-subtle);
 }
-.settingsSwitch[data-disabled] > dt {
-  color: var(--text-unavailable);
+.settingsFooterCopy {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
 }
-.settingsId {
+.settingsFooterCopy > span:first-child {
+  flex-shrink: 0;
+}
+.settingsFooterValue {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.settingsFooterError {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-inline: var(--space-4);
+}
+.settingsFooterError > p {
+  margin: 0;
+}
+.settingsFooterFallback {
+  display: block;
+  min-width: 0;
+  color: var(--text-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
   overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .settingsDiagnostics > summary {
   cursor: pointer;
@@ -840,15 +953,15 @@ html[data-keyboard-navigation]
 }
 .channelMenuLabel[data-ordinary] {
   color: var(--text-navigation-unread);
-  font-weight: var(--type-weight-semibold);
+  font-weight: var(--type-weight-unread);
 }
 .channelMenuIndicators {
   display: flex;
   align-items: center;
   gap: var(--space-2);
 }
-.priorityDot,
-.threadActivityDot {
+/* A conversation that needs you: a DM, a mention or a followed reply. */
+.needsYouDot {
   display: block;
   margin-inline-start: auto;
   flex-shrink: 0;
@@ -856,9 +969,6 @@ html[data-keyboard-navigation]
   height: 0.375rem;
   border-radius: 50%;
   background: var(--affordance-prominent-mark);
-}
-.threadActivityDot {
-  cursor: help;
 }
 .activityStale {
   margin: 0;
@@ -882,6 +992,7 @@ html[data-keyboard-navigation]
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
   white-space: normal;
+  overflow-wrap: anywhere;
   font-size: var(--text-body-sm);
   line-height: var(--text-body-sm--line-height);
   letter-spacing: var(--text-body-sm--letter-spacing);
@@ -903,6 +1014,15 @@ html[data-keyboard-navigation]
   display: flex;
   margin-left: auto;
   gap: var(--space-1h);
+}
+/* Installed plugins draw their own launcher icons; the host's stroke keeps the row a set. */
+.pluginLauncher {
+  display: contents;
+}
+.pluginLauncher svg,
+.pluginLauncher svg * {
+  /* biome-ignore lint/complexity/noImportantStyles: Plugin icons may set an inline stroke-width. */
+  stroke-width: 2 !important;
 }
 .channelDrawer {
   --panel-motion-exit-duration: 0ms;
@@ -934,6 +1054,19 @@ html[data-keyboard-navigation]
 .indicatorLayer,
 .thinkingBadge {
   grid-area: 1 / 1;
+}
+
+/* A row's working pill or temporary clock sits before the unread dot, which
+   keeps the row's end so it stays put as either comes and goes. A tile has
+   room for one, so its indicators stack. */
+.indicatorRow {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+}
+/* Only a drawn dot takes the gap; other unread states are spoken, not seen. */
+.indicatorRow > * + .indicatorLayer > .needsYouDot {
+  margin-inline-start: var(--space-2);
 }
 
 .indicatorLayer {
@@ -997,6 +1130,12 @@ html[data-keyboard-navigation]
   place-items: center;
 }
 
+/* The agents a DM's name leaves out, after the name in its row. */
+.dmAgents {
+  color: var(--text-metadata);
+  font-weight: var(--type-weight-normal);
+}
+
 .dmCount {
   display: grid;
   width: 1.375rem;
@@ -1018,15 +1157,6 @@ html[data-keyboard-navigation]
   margin-block: calc(-1 * var(--space-1));
 }
 
-.settingsDescription {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-/* The dd spaces the value from its label and sets the values' line height. */
-.settingsDescription > :first-child {
-  margin-top: 0;
-  line-height: inherit;
-}
 .detailsEditor {
   display: grid;
   gap: var(--space-4);
@@ -1061,18 +1191,19 @@ html[data-keyboard-navigation]
 
 /* Small status/count badges on a selected sidebar destination use a quieter
    paired surface so working never resembles the overflow glyph. */
-[class~="buzz-sidebar-navigation"]
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoids [class~=] attribute invalidation across every classed element in the sidebar. */
+:global(.buzz-sidebar-navigation)
   [data-selected]
   :is(.dmCount, .typing, .thinkingBadge) {
   background: var(--surface-row-selected-detail);
   color: var(--text-row-selected-detail);
 }
-[class~="buzz-sidebar-navigation"] [data-selected] .typing > span {
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+:global(.buzz-sidebar-navigation) [data-selected] .typing > span {
   background: currentColor;
 }
-[class~="buzz-sidebar-navigation"]
-  [data-selected]
-  :is(.priorityDot, .threadActivityDot) {
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+:global(.buzz-sidebar-navigation) [data-selected] .needsYouDot {
   background: var(--text-row-selected);
 }
 
@@ -1090,39 +1221,152 @@ html[data-keyboard-navigation]
   min-width: 0;
 }
 
-/* Show more and Show fewer are text actions sharing one row below a capped
-   section, which spans the row fill. Like ChannelSidebarRow, Show more's caret
-   and label sit on the row icons and titles, and Show fewer ends where trailing
-   content ends, 8px inside the fill. Show more fills the space between them, so
-   the inner edges need little padding: at the 220px minimum the two labels
-   leave only about 9px between them. */
-.sectionShowMore {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  margin-inline: var(--channel-row-fill-start, 0) var(--channel-row-fill-end, 0);
+/* A card shows every row until its grip is moved, and clips the rest; dragging
+   down reveals them. Its own formatting context keeps the last row's margin
+   inside the full height. */
+.cardRows {
+  position: relative;
+  display: flow-root;
+  /* Clip, not hidden: rows past the edge can never be scrolled into view
+     inside the card, by focus or otherwise. */
+  overflow: clip;
 }
-.sectionShowMore > [data-show-more-expand] {
-  --space-row-gap: calc(var(--space-1) + var(--space-half));
+/* The open conversation, when it sorts past the edge, shows under the last row
+   (or at the start of a new tile line) instead, until another opens. */
+.cardRows [data-card-pinned] {
+  position: absolute;
+  inset-block-start: var(--card-pin-top);
+  inset-inline: 0;
+}
+[data-card-display="icons"] .cardRows [data-card-pinned] {
+  inset-inline-end: auto;
+}
+/* The pinned row takes the place of the first row past the edge, which then
+   shows through only once a drag puts the pinned row back. */
+.cardRows[data-card-has-pinned] [data-card-clipped] {
+  visibility: hidden;
+}
+/* A card shown as icons: every row as an identity tile, wrapping. Room above
+   the first line only, so the grip sits right under the last line, as it sits
+   under the last row of a list card. */
+.cardTiles {
+  padding-block-start: var(--space-half);
+}
+/* Holds the rows and the line for unread past the edge. */
+.cardBody {
+  display: flow-root;
+}
+/* Releases and key steps settle onto a whole row; the drag itself follows the
+   pointer exactly. */
+.cardRows:not([data-resizing]) {
+  transition: max-height var(--duration-fast) var(--easing-enter);
+}
+/* The tour's tidy trims every card slowly, as a show. */
+.cardRows[data-card-showcase]:not([data-resizing]) {
+  transition-duration: var(--card-trim-duration, var(--duration-showcase));
+  transition-timing-function: var(--easing-settle);
+}
+/* The grip sits in the card's bottom edge and appears on hover. */
+.cardResize {
+  position: relative;
+  height: var(--space-2);
+  margin: 0 0 calc(-1 * var(--space-1));
+  padding: 0;
+  border: 0;
+  background: transparent;
+  /* An open hand at rest, a closed one while dragging, like the card grab. */
+  cursor: grab;
+  touch-action: none;
+}
+.cardResize[data-resizing] {
+  cursor: grabbing;
+}
+.cardResize::after {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 3.5rem;
+  height: 0.1875rem;
+  border-radius: var(--radius-pill);
+  background: var(--border-focus);
+  content: "";
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scaleX(calc(40 / 56));
+  transition:
+    background-color var(--duration-fast) var(--easing-state),
+    opacity var(--duration-fast) var(--easing-state),
+    transform var(--duration-fast) var(--easing-enter);
+}
+/* A card with rows past its edge keeps a quiet handle at rest; hover, focus or
+   a drag darken it. A card showing every row hides it until then. */
+.cardResize[data-more]::after {
+  background: var(--border-standard);
+  opacity: 1;
+}
+@media (hover: hover) and (pointer: fine) {
+  .cardResize:hover::after {
+    background: var(--border-focus);
+    opacity: 1;
+    transform: translate(-50%, -50%) scaleX(1);
+  }
+}
+.cardResize:focus-visible::after,
+.cardResize[data-resizing]::after {
+  background: var(--border-focus);
+  opacity: 1;
+  transform: translate(-50%, -50%) scaleX(1);
+}
+.cardResize:focus-visible {
+  outline: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cardRows:not([data-resizing]),
+  .cardResize::after {
+    transition: none;
+  }
+}
+
+/* See all sits after the last visible conversation. */
+.cardSeeMore {
+  display: flow-root;
+}
+.subnavHost:empty {
+  display: none;
+}
+/* The subnav: the card itself, filling the list's second page
+   (SidebarListPage), with the card's own surface and padding. */
+.cardPage {
   flex: 1;
-  width: auto;
-  min-width: 0;
-  padding-inline: calc(
-      var(--space-2) +
-      var(--space-half) -
-      var(--channel-row-fill-start, 0%)
-    )
-    0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
-.sectionShowMore > [data-show-more-fold] {
-  flex: 0 0 auto;
-  width: auto;
-  padding-inline: var(--space-1) var(--space-2);
-}
-.sectionShowMoreIcon {
+/* The subnav's name is its back button, led by a back chevron. */
+.subnavBack {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: var(--space-5);
-  flex: 0 0 var(--space-5);
+  gap: var(--space-1);
+  min-width: 0;
+}
+.cardPageRows {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block-end: var(--sidebar-scroll-tail, 0px);
+  scrollbar-width: thin;
+}
+
+/* The card fills the frame. Its last row can scroll clear of the floating
+   action through trailing space on the card's own surface. */
+.cardPageRows::after {
+  content: "";
+  display: block;
+  block-size: var(--sidebar-scroll-tail, 0px);
+}
+
+/* Match Base UI ContextMenuTrigger's touch-callout suppression on portaled rows. */
+.rowContext {
+  -webkit-touch-callout: none;
 }

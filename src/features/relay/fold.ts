@@ -1,13 +1,14 @@
-import { readForward } from "./forwarded-message";
+import { forwardQuote, readForward } from "./forwarded-message";
 import { workflowOwner } from "./workflow-attribution";
 import type { CustomEmoji } from "./emoji";
 import { validatedBlurhash } from "./blurhash";
-import { threadReference } from "./thread-reference";
+import { sentFromThread, threadReference } from "./thread-reference";
 import { messageAudience } from "./audience";
 import { relayedFromClaim, relayNotice } from "./relayed-from";
-import { threadTitleClaim } from "./thread-title";
+import { threadTitleSource } from "./thread-title";
 import { pluginRequestId } from "./plugin-request";
 import { emojiTags } from "./emoji";
+import { readTeamMentions } from "./team-mentions";
 import { objectBody } from "./body";
 import { huddleRoom } from "../huddle/lifecycle";
 import { newer } from "./events";
@@ -15,6 +16,7 @@ import type { EventData } from "./events";
 import {
   MAX_ATTACHMENT_DURATION_SECONDS,
   MEDIA_TARGET_TAG,
+  MODEL_UNAVAILABLE_TAG,
   type Attachment,
   type ChannelMessage,
 } from "./contracts";
@@ -32,18 +34,10 @@ import {
   membershipChange,
 } from "./membership";
 import { reactionTarget } from "./reaction-target";
-import { compareMessages, eventMs } from "./message-order";
+import { compareIds, compareMessages, eventMs } from "./message-order";
+import { freezeArray } from "../../shared/freeze-array.ts";
+import { isConvertedAudio } from "./video-preparation";
 const HEX64 = /^[0-9a-f]{64}$/;
-
-function isLegacyVoiceNote(mime: string | undefined, name: string | undefined) {
-  // Old Buzz uploads voice notes as video/mp4: a 16x16 H.264 black track plus AAC
-  // because the relay video validator requires a video track; classify by filename convention.
-  return (
-    (mime === "video/mp4" || mime?.startsWith("video/mp4;") === true) &&
-    name?.startsWith("voice-note-") === true &&
-    name.endsWith(".mp4")
-  );
-}
 
 function attachmentKind(
   fields: Record<string, string>,
@@ -51,9 +45,10 @@ function attachmentKind(
   detectionName: string | undefined,
 ): Attachment["kind"] {
   const mime = fields.m?.toLowerCase();
-  const voiceNoteName = detectionName?.toLowerCase();
   if (mime?.startsWith("image/")) return "image";
-  if (mime?.startsWith("audio/") || isLegacyVoiceNote(mime, voiceNoteName))
+  // The relay stores converted audio as video/mp4 with a blank 16x16 track,
+  // since its validator requires one; the filename marks it as audio.
+  if (mime?.startsWith("audio/") || isConvertedAudio(mime, detectionName))
     return "audio";
   if (mime?.startsWith("video/")) return "video";
   if (fields.m) return "file";
@@ -75,6 +70,48 @@ function attachmentName(url: string): string | undefined {
       ? safeAttachmentName(segment)
       : undefined;
   }
+}
+
+/** Each part owns its Markdown definitions and attachment labels. */
+export function projectForward(
+  { note, snapshot }: NonNullable<ChannelMessage["forward"]>,
+  urls: ReadonlySet<string>,
+) {
+  const copied = new Set(snapshot.attachmentUrls ?? urls);
+  const noteUrls = new Set([...urls].filter((url) => !copied.has(url)));
+  const snapshotUrls = new Set([...urls].filter((url) => copied.has(url)));
+  return {
+    note: projectMarkdownAttachments(note, noteUrls),
+    snapshot: projectMarkdownAttachments(snapshot.content, snapshotUrls),
+    snapshotUrls,
+  };
+}
+function projectForwardBody(
+  forward: NonNullable<ChannelMessage["forward"]>,
+  urls: ReadonlySet<string>,
+) {
+  const { note, snapshot } = projectForward(forward, urls);
+  const quote = forwardQuote({
+    ...forward.snapshot,
+    content: snapshot.content,
+  });
+  const content = [note.content, quote].filter(Boolean).join("\n\n");
+  // Map seams back into the fallback body. forwardQuote prefixes every quoted
+  // line with "> ", so each newline at or after a seam moves it 2 fewer.
+  let offset = content.length - snapshot.content.length;
+  let end = snapshot.content.length;
+  const copiedSeams = [...snapshot.seams].reverse().map((seam) => {
+    while (end > seam) {
+      if (snapshot.content[--end] === "\n") offset -= 2;
+    }
+    return offset + seam;
+  });
+  return {
+    content,
+    seams: freezeArray([...note.seams, ...copiedSeams.reverse()]),
+    urls: [...note.urls, ...snapshot.urls],
+    names: [...note.names, ...snapshot.names],
+  };
 }
 
 export function imetaAttachmentUrls(event: {
@@ -179,13 +216,24 @@ export function parseAttachments(
   return result;
 }
 
+/** Whether `after` differs from `before` only by links rewritten to `<url>`,
+ * the edit a dismissed link preview publishes; it does not mark a message as
+ * edited. */
+function onlyPreviewsRemoved(before: string, after: string) {
+  const plain = (text: string) =>
+    text
+      .replace(/<([a-z][a-z\d+.-]*:[^\s<>]*)>/gi, "$1")
+      .replace(/\[([a-z][a-z\d+.-]*:[^\s\]]*)\]\(\1\)/gi, "$1");
+  return plain(before) === plain(after);
+}
+
 function parseSummary(
   event: EventData | undefined,
 ): Pick<ChannelMessage, "replyCount" | "participants"> {
-  if (!event) return { replyCount: 0, participants: Object.freeze([]) };
+  if (!event) return { replyCount: 0, participants: freezeArray([]) };
   try {
     const body = objectBody(event.content);
-    if (!body) return { replyCount: 0, participants: Object.freeze([]) };
+    if (!body) return { replyCount: 0, participants: freezeArray([]) };
     const replyCount =
       typeof body.descendant_count === "number" &&
       Number.isInteger(body.descendant_count) &&
@@ -204,10 +252,10 @@ function parseSummary(
       : [];
     return {
       replyCount,
-      participants: Object.freeze([...new Set(participants)]),
+      participants: freezeArray([...new Set(participants)]),
     };
   } catch {
-    return { replyCount: 0, participants: Object.freeze([]) };
+    return { replyCount: 0, participants: freezeArray([]) };
   }
 }
 
@@ -242,7 +290,7 @@ export function deletionApplies(
   event: EventData,
   signingAuthority: string | undefined,
 ) {
-  const messageKind = [9, 40002].includes(event.kind);
+  const messageKind = event.kind === 9 || event.kind === 40002;
   const nip09 = deletion.kind === 5 || deletion.kind === 9005;
   return (
     (nip09 && deletion.pubkey === event.pubkey) ||
@@ -263,6 +311,98 @@ export function deletionApplies(
  * of a root layer on top of its summary: they add to `replyCount` and their authors lead
  * `participants`, so an own reply counts and shows before the relay's summary round trip.
  * Output is ascending by time; ties break on id so windows merge deterministically. */
+/** Whether `edits[index]` only decides the message's thread-title claim: a
+ * well-formed decision by the original's signer on a kind 9, keeping the
+ * attachments, custom emoji and `message-data` the message showed before it.
+ * The caller compares the content. `edits` are newest first. */
+function titleDecisionOnly(
+  event: EventData,
+  edits: readonly EventData[],
+  index: number,
+) {
+  const edit = edits[index];
+  if (!edit || event.kind !== 9 || edit.pubkey !== event.pubkey) return false;
+  const decisions = edit.tags.filter(([name]) => name === "thread-title");
+  if (
+    decisions.length !== 1 ||
+    decisions[0]?.length !== 2 ||
+    (decisions[0][1] !== "1" && decisions[0][1] !== "0")
+  )
+    return false;
+  const older = edits.slice(index + 1);
+  const previous = older[0] ?? event;
+  const tags = (item: EventData, name: string) =>
+    JSON.stringify(item.tags.filter((tag) => tag[0] === name));
+  const has = (item: EventData, name: string) =>
+    item.tags.some((tag) => tag[0] === name);
+  // Attachments come from the newest event with imeta; custom emoji from the
+  // newest event if it has any, else the original; message-data from the
+  // newest event when the original's key signed it.
+  const media = older.find((item) => has(item, "imeta")) ?? event;
+  const emoji = (item: EventData) =>
+    tags(has(item, "emoji") ? item : event, "emoji");
+  const data = (item: EventData) =>
+    item.pubkey === event.pubkey ? tags(item, "message-data") : "[]";
+  return (
+    (!has(edit, "imeta") || tags(edit, "imeta") === tags(media, "imeta")) &&
+    emoji(edit) === emoji(previous) &&
+    data(edit) === data(previous)
+  );
+}
+
+/** The NIP-TT decision edit of `event` that changes nothing else the fold
+ * shows: the newest edit's content, trimmed as every edit must be, the
+ * attachments of `attachmentSourceId` (the event the fold took them from,
+ * else `event`), the custom emoji the fold takes, and the newest observed
+ * edit's created_at, which the edit must follow. `events` holds the edits and
+ * deletions read for `event`; content comes only from its signer's edits, so
+ * the caller refuses a message whose shown edit is an agent owner's. */
+export function threadTitleDecision(
+  event: EventData,
+  events: readonly EventData[],
+  claimed: boolean,
+  attachmentSourceId?: string,
+): { content: string; tags: string[][]; after: number | undefined } {
+  const about = (item: EventData, id: string) =>
+    item.tags.some(([name, value]) => name === "e" && value === id);
+  const has = (item: EventData, name: string) =>
+    item.tags.some((tag) => tag[0] === name);
+  const observed = events.filter(
+    (item) =>
+      item.kind === 40003 &&
+      item.pubkey === event.pubkey &&
+      about(item, event.id),
+  );
+  const edits = observed
+    .filter(
+      (edit) =>
+        !events.some(
+          (item) =>
+            (item.kind === 5 || item.kind === 9005) &&
+            about(item, edit.id) &&
+            deletionApplies(item, edit, undefined),
+        ),
+    )
+    .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id));
+  const newest = edits[0];
+  const media =
+    (attachmentSourceId !== undefined &&
+      events.find((item) => item.id === attachmentSourceId)) ||
+    event;
+  const emoji = newest && has(newest, "emoji") ? newest : event;
+  return {
+    content: (newest?.content ?? event.content).trim(),
+    tags: [
+      ...media.tags.filter((tag) => tag[0] === "imeta").map((tag) => [...tag]),
+      ...emoji.tags.filter((tag) => tag[0] === "emoji").map((tag) => [...tag]),
+      ["thread-title", claimed ? "1" : "0"],
+    ],
+    after: observed.length
+      ? Math.max(...observed.map((edit) => edit.created_at))
+      : undefined,
+  };
+}
+
 export function foldMessages(
   channelId: string,
   relayAuthor: string,
@@ -320,7 +460,7 @@ export function foldMessages(
   const byAuthor = (item: EventData, event: EventData) =>
     item.pubkey === event.pubkey ||
     item.pubkey === messageAuthor(event, signingAuthority) ||
-    ([9, 40002].includes(event.kind) &&
+    ((event.kind === 9 || event.kind === 40002) &&
       item.tags.some((entry) => entry[0] === "h" && entry[1] === channelId) &&
       item.pubkey === agentOwner?.(messageAuthor(event, signingAuthority)));
   const deleted = (event: EventData) =>
@@ -331,12 +471,13 @@ export function foldMessages(
   for (const event of events) {
     if (!channelRowKind(event.kind)) continue;
     if (channelRowChannel(event) !== channelId) continue;
-    if (
+    const channelReply =
       !includeReplies &&
-      event.tags.some((entry) => entry[0] === "e" && entry[3] === "reply") &&
-      !event.tags.some((entry) => entry[0] === "broadcast" && entry[1] === "1")
-    )
-      continue;
+      event.tags.some((entry) => entry[0] === "e" && entry[3] === "reply");
+    const broadcast =
+      channelReply &&
+      event.tags.some(([name, value]) => name === "broadcast" && value === "1");
+    if (channelReply && !broadcast) continue;
     const aux = overlays.get(event.id) ?? [];
     if (deleted(event)) continue;
     if (event.kind === 48100 || event.kind === 48103) {
@@ -376,11 +517,11 @@ export function foldMessages(
             createdAtMs: eventMs(event),
             content: "",
             membership,
-            mentions: Object.freeze([]),
-            attachments: Object.freeze([]),
-            reactions: Object.freeze([]),
+            mentions: freezeArray([]),
+            attachments: freezeArray([]),
+            reactions: freezeArray([]),
             replyCount: 0,
-            participants: Object.freeze([]),
+            participants: freezeArray([]),
           }),
         );
       continue;
@@ -390,7 +531,7 @@ export function foldMessages(
         (item) =>
           item.kind === 40003 && byAuthor(item, event) && !deleted(item),
       )
-      .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id));
+      .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id));
     let content = edits[0]?.content ?? event.content;
     if (event.kind === 40002) {
       const body = objectBody(content);
@@ -400,16 +541,19 @@ export function foldMessages(
       edits.find((edit) => edit.tags.some(([name]) => name === "imeta")) ??
       event;
     const imetaUrls = imetaAttachmentUrls(attachmentEvent);
+    const forward = readForward({ ...event, content });
     // Every CommonMark image begins with `![`, and every attachment title link
     // needs an imeta URL match; avoid parsing ordinary messages.
     const projected =
       event.kind !== 40008 && (content.includes("![") || imetaUrls.size)
-        ? projectMarkdownAttachments(content, imetaUrls)
+        ? forward
+          ? projectForwardBody(forward, imetaUrls)
+          : projectMarkdownAttachments(content, imetaUrls)
         : {
             content,
-            seams: Object.freeze([] as number[]),
-            urls: Object.freeze([] as string[]),
-            names: Object.freeze([]),
+            seams: freezeArray([] as number[]),
+            urls: freezeArray([] as string[]),
+            names: freezeArray([]),
           };
     const attachmentNames = new Map<string, string>();
     for (const { url, name } of projected.names)
@@ -437,30 +581,19 @@ export function foldMessages(
         ? reply.pubkey
         : author;
     });
-    const forward = readForward({ ...event, content });
     const audience = messageAudience(event);
     const relayed = relayedFromClaim(event);
+    const thread = threadReference(event);
+    const teams = readTeamMentions(event.tags);
     rows.push(
       Object.freeze({
         id: event.id,
         channelId,
-        threadRootId: threadReference(event)?.rootId,
-        replyParentId: threadReference(event)?.parentId,
+        threadRootId: thread?.rootId,
+        replyParentId: thread?.parentId,
+        ...(broadcast && thread ? { channelBroadcast: true as const } : {}),
         ...(mediaTargetUrl ? { mediaTargetUrl } : {}),
-        sentFromThread: (() => {
-          const tag = event.tags.find(
-            ([name, id]) =>
-              name === "buzz:sent-from-thread" && id && HEX64.test(id),
-          );
-          return tag?.[1]
-            ? {
-                rootId: tag[1],
-                excerpt: tag[2]
-                  ? Array.from(tag[2]).slice(0, 64).join("")
-                  : undefined,
-              }
-            : undefined;
-        })(),
+        sentFromThread: sentFromThread(event),
         authorId,
         ...(authorId !== event.pubkey ? { signerId: event.pubkey } : {}),
         workflowOwnerId: workflowOwner(event, signingAuthority),
@@ -486,7 +619,14 @@ export function foldMessages(
               }),
             }
           : {}),
-        ...(threadTitleClaim(event) ? { threadTitle: true as const } : {}),
+        ...(() => {
+          const source = threadTitleSource(event, edits);
+          return source === "edit"
+            ? { threadTitle: true as const, threadTitleFromEdit: true as const }
+            : source
+              ? { threadTitle: true as const }
+              : {};
+        })(),
         ...(() => {
           // One exact id, or none: conflicting claims bind no request.
           const ids = new Set(
@@ -508,7 +648,28 @@ export function foldMessages(
         )
           ? { notice: "execution-failure" as const }
           : {}),
+        ...(() => {
+          // One exact model ID, or none.
+          const tags = event.tags.filter(
+            ([name]) => name === MODEL_UNAVAILABLE_TAG,
+          );
+          const model =
+            tags.length === 1 && tags[0]?.length === 2 ? tags[0][1] : undefined;
+          return model && model.length <= 200
+            ? { modelUnavailable: model }
+            : {};
+        })(),
         ...(pluginRequest ? { pluginRequest: { id: pluginRequest } } : {}),
+        ...(() => {
+          const source = edits[0] ?? event;
+          if (source.pubkey !== event.pubkey) return {};
+          const data = source.tags.filter(
+            (tag) => tag.length === 2 && tag[0] === "message-data",
+          );
+          return data.length === 1 && data[0]?.[1]
+            ? { messageData: data[0][1] }
+            : {};
+        })(),
         ...(event.kind === 40008
           ? {
               diff: Object.freeze({
@@ -524,9 +685,26 @@ export function foldMessages(
               }),
             }
           : {}),
-        ...(edits[0] ? { edited: true as const, editId: edits[0].id } : {}),
+        ...(edits.some((edit, index) => {
+          const shown = (item: EventData) => {
+            if (event.kind !== 40002) return item.content;
+            const body = objectBody(item.content)?.content;
+            return typeof body === "string" ? body : item.content;
+          };
+          const before = shown(edits[index + 1] ?? event);
+          const after = shown(edit);
+          // The author making or withdrawing a thread-title claim, with what
+          // the message shows unchanged, changes how it is laid out, not what
+          // it says.
+          if (after === before && titleDecisionOnly(event, edits, index))
+            return false;
+          return after === before || !onlyPreviewsRemoved(before, after);
+        })
+          ? { edited: true as const }
+          : {}),
+        ...(edits[0] ? { editId: edits[0].id } : {}),
         ...(projected.seams.length ? { attachmentSeams: projected.seams } : {}),
-        mentionReferences: Object.freeze([
+        mentionReferences: freezeArray([
           ...new Set(
             event.tags.flatMap((tag) =>
               tag.length === 2 &&
@@ -538,17 +716,18 @@ export function foldMessages(
             ),
           ),
         ]),
-        mentions: Object.freeze([
+        mentions: freezeArray([
           ...new Set(
             event.tags.flatMap(([name, value]) =>
               name === "p" && value && HEX64.test(value) ? [value] : [],
             ),
           ),
         ]),
+        ...(teams.length ? { teamMentions: freezeArray(teams) } : {}),
         ...(attachmentEvent !== event
           ? { attachmentSourceId: attachmentEvent.id }
           : {}),
-        attachments: Object.freeze(
+        attachments: freezeArray(
           parseAttachments(attachmentEvent, projected.urls, attachmentNames),
         ),
         emoji: emojiTags(
@@ -561,7 +740,7 @@ export function foldMessages(
         replyCount: summary.replyCount + pending.length,
         // Pending repliers lead, returning ones included, so they stay within
         // the visible avatar stack.
-        participants: Object.freeze([
+        participants: freezeArray([
           ...new Set([...repliers, ...summary.participants]),
         ]),
       }),
@@ -613,17 +792,15 @@ export function groupReactions(
       );
     groups.set(key, group);
   }
-  return Object.freeze(
+  return freezeArray(
     [...groups.values()]
       .filter((group) => group.events.length > 0)
-      .sort(
-        (a, b) => a.firstAt - b.firstAt || a.firstId.localeCompare(b.firstId),
-      )
+      .sort((a, b) => a.firstAt - b.firstAt || compareIds(a.firstId, b.firstId))
       .map(({ content, emoji, events }) =>
         Object.freeze({
           content,
           ...(emoji ? { emoji } : {}),
-          events: Object.freeze(events),
+          events: freezeArray(events),
         }),
       ),
   );

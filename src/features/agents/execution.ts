@@ -4,6 +4,7 @@ import type { HostProcess, HostProcessOptions } from "../host/service";
 import type { JsonValue } from "../navigation/targets";
 import { AGENT_KEY, type AgentKey } from "./membership";
 import type { AgentStore } from "./store";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export type AgentExecutionBinding = Readonly<{
   provider: string;
@@ -46,6 +47,10 @@ export type AgentExecutionProvider = Readonly<{
 export type AgentExecution = AgentExecutionTarget &
   Readonly<{
     signal: AbortSignal;
+    /** Keeps this session open until `done` settles when its provider's
+     * plugin updates. A session with no such work ends at the update, and
+     * the next open starts on the new revision. */
+    workingUntil(done: PromiseLike<unknown>): void;
   }>;
 
 const PREFIX = "buzz.agent.execution.v1:";
@@ -69,13 +74,26 @@ export function createAgentExecutions(root: Context, storage: AgentStore) {
     {
       harness: string;
       provider: string;
+      pluginId: string;
       revision: string;
+      /** Set when a newer revision of the provider's plugin takes new
+       * sessions: this one ends once `working` reaches zero. */
+      draining: boolean;
+      /** Work handed to `workingUntil` that has not settled. */
+      working: number;
       lifetime: AbortController;
       signal: AbortSignal;
       promise: Promise<AgentExecution>;
       execution: AgentExecution | undefined;
     }
   >();
+  type Entry = NonNullable<ReturnType<typeof opened.get>>;
+  const closeIfIdle = (entry: Entry) => {
+    if (entry.draining && !entry.working)
+      entry.lifetime.abort(
+        new Error("The agent execution provider was updated"),
+      );
+  };
   /** Each validated agent's last parsed binding with its text: name lookups
    * read every agent's binding per label, so unchanged text skips the parse. */
   const parsed = new Map<
@@ -131,6 +149,7 @@ export function createAgentExecutions(root: Context, storage: AgentStore) {
     providers.subscribe(() => {
       for (const entry of opened.values())
         if (
+          !entry.draining &&
           !providers
             .snapshot()
             .some(
@@ -152,7 +171,43 @@ export function createAgentExecutions(root: Context, storage: AgentStore) {
   return {
     read,
     bindingChanges: () => bindingChanges,
+    /** The plugins whose execution providers have open sessions. */
+    inUse: () => [
+      ...new Set(
+        [...opened.values()].map(({ provider }) =>
+          provider.slice(0, provider.indexOf("/")),
+        ),
+      ),
+    ],
     inspect,
+    /** Keeps plugin `id`'s sessions that have work running on their
+     * revision while a newer one takes new sessions; the rest end now. Each
+     * ends when its work settles, and the next open starts on the newer
+     * revision. Resolves once they all end, or returns nothing when none
+     * has work. The old revision must stay loaded until then; when it
+     * unloads, its sessions end with it. */
+    drain(id: string): Promise<void> | undefined {
+      const entries = [...opened.values()].filter(
+        (entry) =>
+          entry.pluginId === id && !entry.draining && !entry.signal.aborted,
+      );
+      for (const entry of entries) {
+        entry.draining = true;
+        closeIfIdle(entry);
+      }
+      const running = entries.filter((entry) => !entry.signal.aborted);
+      if (!running.length) return;
+      return Promise.all(
+        running.map(
+          (entry) =>
+            new Promise<void>((resolve) =>
+              entry.signal.addEventListener("abort", () => resolve(), {
+                once: true,
+              }),
+            ),
+        ),
+      ).then(() => undefined);
+    },
     register(ctx: Context, provider: AgentExecutionProvider) {
       if (
         !ID.test(provider.id) ||
@@ -165,9 +220,23 @@ export function createAgentExecutions(root: Context, storage: AgentStore) {
       for (const harness of provider.harnesses)
         if (!ctx.pluginOwner?.agentExecution?.includes(harness))
           throw new Error(`Declare host.agentExecution access for ${harness}`);
+      const owner = ctx.pluginOwner;
       providers.register(ctx, {
         ...provider,
-        harnesses: Object.freeze([...provider.harnesses]),
+        harnesses: freezeArray([...provider.harnesses]),
+      });
+      // A draining session outlives its provider's place in the snapshot,
+      // but not the plugin revision that serves it.
+      ctx.effect(() => () => {
+        for (const entry of [...opened.values()])
+          if (
+            entry.draining &&
+            entry.pluginId === owner?.id &&
+            entry.revision === owner.revision
+          )
+            entry.lifetime.abort(
+              new Error("The agent execution provider changed"),
+            );
       });
     },
     async bind(
@@ -228,7 +297,7 @@ export function createAgentExecutions(root: Context, storage: AgentStore) {
       if (bindingInFlight.has(agent))
         throw new Error("The execution binding is being saved");
       const key = JSON.stringify([agent, session.key]);
-      const join = (entry: NonNullable<ReturnType<typeof opened.get>>) => {
+      const join = (entry: Entry) => {
         if (entry.harness !== harness)
           throw new Error("The execution session belongs to another harness");
         if (session.signal) {
@@ -256,10 +325,13 @@ export function createAgentExecutions(root: Context, storage: AgentStore) {
       const signal = session.signal
         ? AbortSignal.any([lifetime.signal, session.signal])
         : lifetime.signal;
-      const entry = {
+      const entry: Entry = {
         harness,
         provider: provider.key,
+        pluginId: provider.pluginId,
         revision: provider.revision,
+        draining: false,
+        working: 0,
         lifetime,
         signal,
         promise: undefined as unknown as Promise<AgentExecution>,
@@ -335,7 +407,7 @@ export function createAgentExecutions(root: Context, storage: AgentStore) {
         const processes = new Set<HostProcess>();
         const check = () => {
           signal.throwIfAborted();
-          if (!providers.snapshot().includes(provider))
+          if (!entry.draining && !providers.snapshot().includes(provider))
             throw new Error("The agent execution provider changed");
         };
         let disposed: Promise<void> | undefined;
@@ -379,6 +451,17 @@ export function createAgentExecutions(root: Context, storage: AgentStore) {
             const directory = await target.resolveDirectory(path);
             check();
             return directory;
+          },
+          workingUntil: (done) => {
+            if (signal.aborted) return;
+            entry.working++;
+            const settled = () => {
+              entry.working--;
+              closeIfIdle(entry);
+            };
+            // Registered before the caller's own continuation, so a turn that
+            // ends closes a draining session before the next one can reuse it.
+            Promise.resolve(done).then(settled, settled);
           },
           dispose: () => {
             disposed ??= Promise.resolve()

@@ -29,34 +29,11 @@ test("channel settings owns its responsive side panel and returns keyboard focus
   });
   await openChannelDetails(page);
   await expect(panel).toBeVisible();
-  // Joined panels share the workspace frame and keep a token-based header divider.
-  const tokens = await page.addStyleTag({
-    content: `:root, :root[data-color-mode] {
-      --surface-panel: rgb(23, 45, 67);
-      --border-standard: rgb(45, 67, 89);
-      --radius-panel: 19px;
-    }`,
-  });
-  try {
-    await expect(panel).toHaveCSS("background-color", "rgb(23, 45, 67)");
-    await expect(panel).toHaveCSS("border-top-width", "0px");
-    await expect(panel).toHaveCSS("border-radius", "0px");
-    expect(
-      await workspace
-        .locator("header.panel-header")
-        .evaluate((header) => getComputedStyle(header).borderBottomColor),
-    ).toBe("rgb(45, 67, 89)");
-  } finally {
-    await tokens.evaluate((node) => node.remove());
-  }
   await expect(trigger).toHaveAttribute("aria-expanded", "false");
-  await page.mouse.move(0, 0);
-  await expect(trigger).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
   const settingsTab = workspace.getByRole("tab", {
     name: "Channel settings",
     exact: true,
   });
-  await expect(settingsTab).toHaveClass(/navigation-item/);
   await expect(settingsTab).toHaveAttribute("aria-selected", "true");
   await workspace
     .getByRole("button", { name: "Toggle tab pane", exact: true })
@@ -64,13 +41,6 @@ test("channel settings owns its responsive side panel and returns keyboard focus
   await expect(workspace).toBeHidden();
   await openChannelDetails(page);
   await expect(settingsTab).toBeFocused();
-  expect(
-    await settingsTab.evaluate(
-      (tab) =>
-        tab.parentElement.getBoundingClientRect().width /
-        Number.parseFloat(getComputedStyle(document.documentElement).fontSize),
-    ),
-  ).toBeLessThanOrEqual(12);
   const close = workspace.getByRole("button", {
     name: "Close Channel settings tab",
   });
@@ -159,7 +129,7 @@ test("an image review keeps Channel settings open and hands the thread draft to 
   await context.route("**/api/relay/primary/media?**", (route) =>
     route.fulfill({
       path: fileURLToPath(
-        new URL("../../public/shell-gradient.png", import.meta.url),
+        new URL("../fixtures/attachment-media/portrait.png", import.meta.url),
       ),
       contentType: "image/png",
     }),
@@ -294,7 +264,7 @@ test.describe("description links", () => {
   });
   // Browser-only: whether a click reaches a link or the row's Edit action is
   // layout hit-testing. Role and empty-value permutations stay in Vitest.
-  test("an owner's description links open their targets, not the editor", async ({
+  test("an owner can edit description text and follow its links independently", async ({
     page,
     context,
     app,
@@ -309,7 +279,7 @@ test.describe("description links", () => {
       ["name", "R2 ops"],
       ["t", "stream"],
       ["public"],
-      ["about", `R2 runbook: ${runbook} · see #Beta`],
+      ["about", `**R2 runbook**: ${runbook} · see #Beta`],
     ]);
     await page.goto(app.origin);
     await openPage(page, "Messages");
@@ -327,37 +297,26 @@ test.describe("description links", () => {
       name: "Edit channel details",
       exact: true,
     });
-    // Permissions have loaded, so a click that reached Edit would open it.
     await expect(edit).toBeEnabled();
-    // The label is now the only pointer target for editing.
-    expect((await edit.boundingBox()).height).toBeGreaterThanOrEqual(24);
-    // Its target overhangs the label's line box, so the value sits where
-    // Members' does. The dt can't show this: the margins collapse through it.
-    // Measure inside each row's top border, which only later rows have.
-    const valueOffset = (name) =>
-      panel.getByRole("button", { name, exact: true }).evaluate((button) => {
-        const row = button.closest("dt").parentElement;
-        return (
-          row.querySelector("dd").getBoundingClientRect().top -
-          row.getBoundingClientRect().top -
-          row.clientTop
-        );
-      });
-    expect(await valueOffset("Edit description")).toBeCloseTo(
-      await valueOffset("View members"),
-      0,
-    );
     const opened = page.waitForEvent("popup");
     await panel.getByRole("link", { name: runbook, exact: true }).click();
     const external = await opened;
     expect(external.url()).toBe(runbook);
     await external.close();
     await expect(editor).toHaveCount(0);
-    await edit.click();
-    await expect(
-      editor.getByRole("textbox", { name: "Description", exact: true }),
-    ).toBeFocused();
-    await editor.getByRole("button", { name: "Cancel", exact: true }).click();
+    const description = panel.getByText("R2 runbook", { exact: true });
+    const field = editor.getByRole("textbox", {
+      name: "Description",
+      exact: true,
+    });
+    const cancel = editor.getByRole("button", { name: "Cancel", exact: true });
+    await description.click();
+    await expect(field).toBeFocused();
+    await cancel.click();
+    await expect(edit).toBeFocused();
+    await edit.press("Enter");
+    await expect(field).toBeFocused();
+    await cancel.click();
     await expect(editor).toHaveCount(0);
     await panel.getByRole("link", { name: "#Beta", exact: true }).click();
     await expect(

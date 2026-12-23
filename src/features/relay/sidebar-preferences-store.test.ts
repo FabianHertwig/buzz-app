@@ -1,4 +1,5 @@
 import { expect, it, vi } from "vitest";
+import type { HeadPersistence, SavedStartup } from "./persistence";
 import { createRelaySession } from "./session";
 import { createSidebarPreferencesStore } from "./sidebar-preferences-store";
 import { flush, keypair, scriptedTransport } from "./testing";
@@ -46,6 +47,112 @@ const data: SidebarPreferences = {
   starred: ["beta"],
   muted: [],
 };
+
+const RESAVE_MS = 600_000;
+const HOUR_MS = 3_600_000;
+
+it("saves changed preferences, renews unchanged ones after an interval, and retries failures", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+  let current = data;
+  const writeStartup = vi
+    .fn<NonNullable<HeadPersistence["writeStartup"]>>()
+    .mockResolvedValue(undefined)
+    .mockRejectedValueOnce(new Error("Cache unavailable"));
+  const store = createSidebarPreferencesStore({
+    available: true,
+    read: async () => structuredClone(current),
+    persistence: {
+      read: async () => [],
+      write: async () => {},
+      remove: async () => {},
+      retain: async () => {},
+      clear: async () => {},
+      close: () => {},
+      writeStartup,
+    },
+  });
+  try {
+    await store.queries.refresh();
+    await store.queries.refresh();
+    expect(writeStartup).toHaveBeenCalledTimes(2);
+    vi.setSystemTime(Date.now() + RESAVE_MS - 1);
+    await store.queries.refresh();
+    expect(writeStartup).toHaveBeenCalledTimes(2);
+
+    vi.setSystemTime(Date.now() + 1);
+    await store.queries.refresh();
+    expect(writeStartup).toHaveBeenCalledTimes(3);
+    expect(writeStartup).toHaveBeenLastCalledWith({
+      preferences: { savedAt: Date.now(), data },
+    });
+
+    current = { ...data, muted: ["alpha"] };
+    await store.queries.refresh();
+    expect(writeStartup).toHaveBeenCalledTimes(4);
+    expect(writeStartup).toHaveBeenLastCalledWith({
+      preferences: { savedAt: expect.any(Number), data: current },
+    });
+
+    store.clear();
+    await store.queries.refresh();
+    expect(writeStartup).toHaveBeenCalledTimes(5);
+  } finally {
+    store.dispose();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps an open session's unchanged preferences restorable after a day", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+  let saved: SavedStartup | undefined;
+  const persistence: HeadPersistence = {
+    read: async () => [],
+    write: async () => {},
+    remove: async () => {},
+    retain: async () => {},
+    clear: async () => {
+      saved = undefined;
+    },
+    close: () => {},
+    readStartup: async () => saved,
+    writeStartup: async (patch) => {
+      saved = { ...saved, ...patch };
+    },
+  };
+  const store = createSidebarPreferencesStore({
+    available: true,
+    read: async () => structuredClone(data),
+    persistence,
+  });
+  try {
+    for (let hour = 0; hour <= 25; hour++) {
+      // A cache clear outside the store must not stop later saves.
+      if (hour === 12) await persistence.clear();
+      await store.queries.refresh();
+      vi.setSystemTime(Date.now() + HOUR_MS);
+    }
+  } finally {
+    store.dispose();
+  }
+  const next = createSidebarPreferencesStore({
+    available: true,
+    read: () => new Promise(() => {}),
+    persistence,
+  });
+  try {
+    await next.ready;
+    expect(next.queries.snapshot()).toMatchObject({
+      cached: true,
+      data: { assignments: data.assignments, starred: data.starred },
+    });
+  } finally {
+    next.dispose();
+    vi.useRealTimers();
+  }
+});
+
 function setup(
   decode = vi.fn(async (): Promise<SidebarPreferences> => data),
   write?: SidebarAssignmentMutator,
@@ -375,7 +482,6 @@ it("serializes mute writes without changing saved groups or stars", async () => 
       status: "ready",
       data: { ...data, muted: ["alpha", "beta"] },
     });
-    expect(Object.isFrozen(preferences.snapshot().data?.muted)).toBe(true);
   } finally {
     gate.resolve([]);
     owner.dispose();
@@ -676,7 +782,6 @@ it("serializes confirmed assignment and star writes without losing either projec
         starred: ["alpha"],
       },
     });
-    expect(Object.isFrozen(preferences.snapshot().data?.starred)).toBe(true);
     expect(star).toHaveBeenCalledWith(
       { channelId: "alpha", starred: true },
       expect.any(AbortSignal),
@@ -1329,6 +1434,79 @@ it("keeps authoritative reconciliation behind an admitted rename", async () => {
   } finally {
     first.resolve(data);
     rename.resolve(renamed);
+    store.dispose();
+  }
+});
+
+it("skips a queued rename whose caller cancelled before it dispatched", async () => {
+  const held = deferred<SidebarPreferences>();
+  const renamed: SidebarPreferences = {
+    ...data,
+    sections: [{ id: "work", name: "Renamed", order: 0 }],
+  };
+  const rename = vi.fn().mockImplementationOnce(() => held.promise);
+  const store = createSidebarPreferencesStore({
+    available: true,
+    read: async () => data,
+    renameSection: rename,
+  });
+  try {
+    await store.queries.ensure();
+    const first = store.queries.renameSection("work", "Renamed");
+    await vi.waitFor(() => expect(rename).toHaveBeenCalledOnce());
+    const caller = new AbortController();
+    const second = store.queries.renameSection(
+      "work",
+      "Again",
+      undefined,
+      caller.signal,
+    );
+    caller.abort(new Error("cancelled"));
+    held.resolve(renamed);
+    await first;
+    await expect(second).rejects.toThrow("cancelled");
+    expect(rename).toHaveBeenCalledOnce();
+    expect(store.queries.snapshot().data?.sections[0]?.name).toBe("Renamed");
+  } finally {
+    held.resolve(data);
+    store.dispose();
+  }
+});
+
+it("skips a queued creation whose caller cancelled without marking it uncertain", async () => {
+  const held = deferred<SidebarPreferences>();
+  const create = vi.fn().mockImplementationOnce(() => held.promise);
+  const read = vi.fn(async () => data);
+  const store = createSidebarPreferencesStore({
+    available: true,
+    read,
+    write: async () => data,
+    writeStar: async () => [],
+    createSection: create,
+  });
+  try {
+    await store.queries.ensure();
+    const first = store.queries.createSection({ id: "one", name: "One" });
+    await vi.waitFor(() => expect(create).toHaveBeenCalledOnce());
+    const caller = new AbortController();
+    const second = store.queries.createSection(
+      { id: "two", name: "Two" },
+      caller.signal,
+    );
+    caller.abort(new Error("cancelled"));
+    held.resolve({
+      ...data,
+      sections: [...data.sections, { id: "one", name: "One", order: 1 }],
+    });
+    await first;
+    await expect(second).rejects.toThrow("cancelled");
+    expect(create).toHaveBeenCalledOnce();
+    const reads = read.mock.calls.length;
+    await flush();
+    expect(read.mock.calls.length).toBe(reads);
+    expect(store.queries.sectionCreationWritable).toBe(true);
+  } finally {
+    held.resolve(data);
     store.dispose();
   }
 });

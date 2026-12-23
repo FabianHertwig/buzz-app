@@ -8,6 +8,7 @@ test("closing a menu keeps focus where the user moved it", async ({
   page,
   app,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await open(page, app);
   const exit = await holdMenuExit(page);
   const row = page

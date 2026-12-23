@@ -36,6 +36,7 @@ async function setup(
     agentJoined = true;
   const own = message(viewer, id, "Earlier message", time);
   const root = message(peer, id, "Announcement", time);
+  let reply: RelayEvent | undefined;
   const canvas = signed(peer, {
     kind: 40100,
     content: "Saved announcement notes",
@@ -78,6 +79,7 @@ async function setup(
     own,
     root,
     canvas,
+    ...(reply ? [reply] : []),
   ];
   const sign = vi.fn(async (event: EventTemplate) => signed(viewer, event));
   const publish = vi.fn(async (event: RelayEvent) => {
@@ -141,6 +143,25 @@ async function setup(
       time++;
       await owner.session.read([{ kinds: [39002], "#d": [id], limit: 1 }]);
     },
+    /** The peer replies under the root, and the session reads it. */
+    async reply() {
+      reply = signed(peer, {
+        kind: 9,
+        content: "Reply",
+        tags: [
+          ["h", id],
+          ["e", root.id, "", "reply"],
+        ],
+        created_at: ++time,
+      });
+      await owner.session.read([{ kinds: [9], "#h": [id], limit: 10 }]);
+      return reply.id;
+    },
+    async removeAgent() {
+      agentJoined = false;
+      time++;
+      await owner.session.read([{ kinds: [39002], "#d": [id], limit: 1 }]);
+    },
     async default(next: string) {
       joinRole = next;
       time++;
@@ -166,6 +187,37 @@ it("rejects a guest's direct message operations before signing and restores them
   await h.role("member");
   h.session.messages.send(id, "Now member");
   await vi.waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+});
+
+it("checks the agent's roster access and the exact thread address", async () => {
+  const h = await setup();
+  const access = h.session.agentMessageAccess;
+  const address = h.session.agentMessageAddress;
+  const agent = h.agent.pubkey;
+  expect(access(agent, { channel: id })).toBe("allowed");
+  expect(address({ channel: id, root: h.root.id })).toBe("verified");
+  const cold = { channel: id, root: "f".repeat(64) };
+  expect(access(agent, cold)).toBe("allowed");
+  expect(address(cold)).toBe("missing");
+  // A parent that is not a reply in that thread is refused.
+  expect(address({ channel: id, root: h.root.id, replyTo: h.own.id })).toBe(
+    "invalid",
+  );
+  // A reply is a parent in its thread, and never a thread root.
+  const reply = await h.reply();
+  expect(address({ channel: id, root: h.root.id, replyTo: reply })).toBe(
+    "verified",
+  );
+  expect(address({ channel: id, root: reply })).toBe("invalid");
+  expect(access(keypair().pubkey, { channel: id })).toBe("denied");
+  // A channel the session has not applied has no answer.
+  expect(
+    access(agent, { channel: "33333333-3333-4333-8333-333333333333" }),
+  ).toBe("unknown");
+  // The answer follows the applied roster: a removed agent is refused.
+  await h.removeAgent();
+  expect(access(agent, { channel: id })).toBe("denied");
+  expect(access(agent, { channel: id, root: h.root.id })).toBe("denied");
 });
 
 it.each([9, 7, 40003, 5, 40100, 30620, 46020])(
@@ -332,6 +384,30 @@ it("drops a departed Guest's role when a newer public preview permits rejoining 
   expect(h.session.channels.get?.(id)).toMatchObject({ viewerRole: "member" });
   h.session.messages.send(id, "Rejoined participant");
   await vi.waitFor(() => expect(h.publish).toHaveBeenCalledTimes(3));
+});
+
+it("ends a requested join once discovery lists the viewer, so a later removal offers Join again", async () => {
+  const h = await setup("guest");
+  await h.session.channelLifecycle.run("leave", id);
+  const lifecycle = h.session.channelLifecycle;
+  lifecycle.watchJoin(id);
+  // The channel's authority has yet to decide: the relay stores the join.
+  h.publish.mockImplementationOnce(
+    (async () =>
+      "pending: waiting for the membership authority") as unknown as Parameters<
+      typeof h.publish.mockImplementationOnce
+    >[0],
+  );
+  lifecycle.join(id);
+  await vi.waitFor(() =>
+    expect(lifecycle.joinState(id).status).toBe("requested"),
+  );
+  // Approved: the relay now lists the viewer, and the session reads it.
+  await h.publish(
+    signed(h.viewer, { kind: 9021, content: "", tags: [["h", id]] }),
+  );
+  await h.session.read([{ kinds: [39002], "#d": [id], limit: 1 }]);
+  await vi.waitFor(() => expect(lifecycle.joinState(id).status).toBe("idle"));
 });
 
 it("lets a Guest read canvas content and history without granting save access", async () => {

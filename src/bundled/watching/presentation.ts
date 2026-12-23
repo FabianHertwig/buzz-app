@@ -1,4 +1,6 @@
+import { describeCalendar } from "../../features/agents/calendar";
 import {
+  nextOccurrence,
   timerSpent,
   timerState,
   type TimerState,
@@ -47,8 +49,9 @@ export function describe(
     // run, an edit or a rearm, only it knows when the timer runs next.
     const state = timerState(watch, saved, now);
     const spent = timerSpent(watch, state, now);
-    const interval =
-      watch.interval_secs % 3600 === 0
+    const interval = watch.schedule
+      ? undefined
+      : watch.interval_secs % 3600 === 0
         ? `${watch.interval_secs / 3600}h`
         : watch.interval_secs % 60 === 0
           ? `${watch.interval_secs / 60}m`
@@ -72,14 +75,14 @@ export function describe(
     // A one-shot shows the runner's deadline until it runs, since an interval
     // edit keeps that deadline, then its configured time as a record.
     const once = spent
-      ? when(watch.armed_at + watch.interval_secs)
+      ? when(nextOccurrence(watch, watch.armed_at))
       : fires
         ? next
         : "expires before it runs";
     const schedule =
       watch.max_occurrences === 1
         ? `Once · ${once ?? "date out of range"}`
-        : `Every ${interval}${runs}${
+        : `${watch.schedule ? describeCalendar(watch.schedule) : `Every ${interval}`}${runs}${
             runnable && next ? ` · ${overdue ? next : `next ${next}`}` : ""
           }`;
     return { title: schedule, spent };

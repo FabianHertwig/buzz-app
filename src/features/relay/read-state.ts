@@ -33,6 +33,7 @@ import {
   contextId,
   channelContext,
   channelGroups,
+  ownValue,
   uint32,
   type ReadBlob,
   type ReadState,
@@ -53,11 +54,15 @@ import {
   type ReadStateStorage,
   type UnreadJournal,
 } from "./read-state-storage";
+import type { TimingSamples } from "./timing-samples";
 import {
   LARGE_READ_DEADLINE_MS,
   type Priority,
   type RelayReader,
 } from "./reader";
+import { ApiPaused } from "./http-admission";
+import { PublishNotSent } from "./outbox";
+import { RECOVERY_DELAYS_MS } from "./recovery";
 
 export type ReadSyncSnapshot = Readonly<{
   capability: "unsupported" | "read-only" | "frontier-sync";
@@ -175,14 +180,16 @@ const keptCovers = (
   localUnread: Readonly<Record<string, number>>,
 ) => {
   const kept = Object.entries(covers).filter(
-    ([key, [revision]]) => localUnread[key] === revision,
+    ([key, [revision]]) => ownValue(localUnread, key) === revision,
   );
   return kept.length ? Object.fromEntries(kept) : undefined;
 };
 /** A mark's saved cover, if it is the one saved with the mark's revision. */
 const coverOf = (journal: ReadJournal, key: string) => {
-  const cover = journal.localCovers?.[key];
-  return cover && journal.localUnread[key] === cover[0] ? cover : undefined;
+  const cover = ownValue(journal.localCovers, key);
+  return cover && ownValue(journal.localUnread, key) === cover[0]
+    ? cover
+    : undefined;
 };
 type CapturedValue<T> =
   | Readonly<{ present: false }>
@@ -240,7 +247,7 @@ function invalidateCapturedUndoVersions(
   if (!versions) return EMPTY_CAPTURED_UNDO_VERSIONS;
   const actions = new Set(
     [...keys].flatMap((key) =>
-      versions[key] ? [versions[key] as string] : [],
+      ownValue(versions, key) ? [ownValue(versions, key) as string] : [],
     ),
   );
   if (!actions.size) return versions;
@@ -283,12 +290,12 @@ const localState = (journal: ReadJournal, now: number): ReadState => {
     ...journal.state.frontiers,
   };
   for (const [key, value] of Object.entries(journal.own ?? {}))
-    frontiers[key] = Math.max(frontiers[key] ?? 0, value);
+    frontiers[key] = Math.max(ownValue(frontiers, key) ?? 0, value);
   return Object.freeze({
     frontiers: Object.freeze(frontiers),
     overrides: unreadGroups(
       journal.state.overrides,
-      (key) => frontiers[key],
+      (key) => ownValue(frontiers, key),
       unreadClock(journal, now),
     ),
   });
@@ -311,9 +318,9 @@ function settleUnread(journal: ReadJournal, now: number): ReadJournal {
       const verdict = unreadReceive(value, now);
       if (verdict === "defer") return true;
       // Its read position is not a stamp: it always merges.
-      frontiers[key] = Math.max(frontiers[key] ?? 0, frontier);
+      frontiers[key] = Math.max(ownValue(frontiers, key) ?? 0, frontier);
       if (verdict === "merge") {
-        const old = overrides[key];
+        const old = ownValue(overrides, key);
         overrides[key] = {
           set: Math.max(old?.set ?? 0, set),
           clear: Math.max(old?.clear ?? 0, clear),
@@ -333,7 +340,7 @@ function settleUnread(journal: ReadJournal, now: number): ReadJournal {
     frontiers: merged.frontiers,
     overrides: unreadGroups(
       merged.overrides,
-      (key) => visible.frontiers[key],
+      (key) => ownValue(visible.frontiers, key),
       clock,
     ),
   });
@@ -343,7 +350,7 @@ function settleUnread(journal: ReadJournal, now: number): ReadJournal {
     state.overrides,
     unreadGroups(
       merged.overrides,
-      (key) => visible.frontiers[key],
+      (key) => ownValue(visible.frontiers, key),
       unread.watermark,
     ),
   );
@@ -380,6 +387,7 @@ export function createReadState({
   debounceMs = 5000,
   broadcastName,
   floor = () => now() - READ_RETENTION_SECONDS,
+  publishTiming,
 }: {
   viewer: string;
   reader: RelayReader;
@@ -392,6 +400,9 @@ export function createReadState({
   broadcastName?: string | undefined;
   /** Every message at or before this time counts as read. */
   floor?: (() => number) | undefined;
+  /** Publish-to-readback durations of confirmed sends, for shadow
+   * diagnostics; local storage writes stay outside them. */
+  publishTiming?: TimingSamples | undefined;
 }) {
   let closed = false;
   const lifetime = new AbortController();
@@ -407,9 +418,15 @@ export function createReadState({
   let timer: ReturnType<typeof setTimeout> | undefined;
   let refreshing: Promise<void> | undefined;
   let publishing: Promise<void> | undefined;
-  // Loading a peer revision is not attempting it. Failed attempts wait for explicit retry.
+  // Loading a peer revision is not attempting it. Failed attempts wait for
+  // explicit retry, except a send the relay proved it did not take.
   let attemptedRevision = -1;
   let failedRevision: number | undefined;
+  /** Sends the relay proved it did not take since it last accepted one. */
+  let notSent = 0;
+  let resend: number | undefined;
+  /** `timer` is an automatic resend, which a stream drop cancels. */
+  let resending = false;
   let work: Promise<unknown> = Promise.resolve();
   let epoch = 0;
   let requested = false;
@@ -545,15 +562,15 @@ export function createReadState({
           keys.every((key) => {
             // A synced mark unread saved since the cut, by any window, is
             // newer intent too; it changes no local-unread revision.
-            const set = current.state.overrides[key]?.set ?? 0;
+            const set = ownValue(current.state.overrides, key)?.set ?? 0;
             if (
-              set > (captured.sets[key]?.set ?? 0) &&
+              set > (ownValue(captured.sets, key)?.set ?? 0) &&
               !older.some(
                 (attempt) => attempt.key === key && attempt.saved?.set === set,
               )
             )
               return false;
-            let revision = current.localUnread[key] ?? 0;
+            let revision = ownValue(current.localUnread, key) ?? 0;
             // An older queued save may overwrite a newer window's mark. Only
             // follow successful older saves back to the captured journal cut.
             while (revision > captured.revision) {
@@ -596,13 +613,13 @@ export function createReadState({
         (explicit || !key.startsWith("msg:")) &&
         value > floor()
       )
-        next[key] = Math.max(next[key] ?? 0, value);
+        next[key] = Math.max(ownValue(next, key) ?? 0, value);
     return next;
   };
   const homeLookup =
     (saved: Readonly<Record<string, string>> = {}) =>
     (id: string) =>
-      saved[id] ?? coverage?.home(id);
+      ownValue(saved, id) ?? coverage?.home(id);
   const coveredWith = (
     home: (id: string) => string | undefined,
   ): CoveredFrontier | undefined =>
@@ -637,6 +654,37 @@ export function createReadState({
       if (id !== undefined && contextId(channel)) homes[id] = channel;
     }
     return { ...kept, homes: Object.freeze(homes) };
+  }
+  /** Bumped when anything listeners read from the journal changes. Most saves
+   * of a publication pass (the signed envelope, its acknowledgement, the
+   * readback of this device's own markers) change none of it, so they notify
+   * no one. Health changes notify through `health` and leave it alone. */
+  let version = 0;
+  const shownBy = (saved: ReadJournal) => [
+    saved.state,
+    saved.localUnread,
+    saved.localCovers ?? {},
+    saved.homes ?? {},
+    saved.floor ?? 0,
+    saved.revision - (saved.quiet ?? 0),
+  ];
+  /** Takes a saved or loaded journal: true when listeners must hear of it. */
+  function install(saved: ReadJournal) {
+    const previous = journal;
+    const shown = localState(saved, now());
+    journal = saved;
+    blockedClear = saved.unread?.blockedClear;
+    blockedKeys = saved.unread?.blockedKeys ?? [];
+    capacityKeys = saved.unread?.capacityKeys ?? [];
+    if (
+      previous &&
+      same(shown, state) &&
+      same(shownBy(previous), shownBy(saved))
+    )
+      return false;
+    state = shown;
+    version++;
+    return true;
   }
   async function save(
     change: (current: ReadJournal) => ReadJournal,
@@ -695,7 +743,8 @@ export function createReadState({
       if (intentHistoryPruned || (intentHistoryMissing && !epochChanged)) {
         const activeVersions = Object.fromEntries(
           Object.entries(next.capturedUndoVersions ?? {}).filter(
-            ([key, action]) => before.capturedUndoVersions?.[key] !== action,
+            ([key, action]) =>
+              ownValue(before.capturedUndoVersions, key) !== action,
           ),
         );
         next = {
@@ -710,15 +759,11 @@ export function createReadState({
     });
     if (closed) return saved;
     if (!same(journal?.state.overrides, saved.state.overrides)) unreadEpoch++;
-    journal = saved;
-    blockedClear = saved.unread?.blockedClear;
-    blockedKeys = saved.unread?.blockedKeys ?? [];
-    capacityKeys = saved.unread?.capacityKeys ?? [];
-    state = localState(saved, now());
+    const changed = install(saved);
     armUpkeep();
     if (released) schedule();
     if (announce) broadcast?.postMessage("changed");
-    emit();
+    if (changed) emit();
     return saved;
   }
   /** A peer's save is already durable, so load it without writing it back.
@@ -727,13 +772,9 @@ export function createReadState({
     const current = await storage.read?.();
     if (!current) return save((current) => current, false);
     if (closed) return;
-    journal = current;
-    blockedClear = current.unread?.blockedClear;
-    blockedKeys = current.unread?.blockedKeys ?? [];
-    capacityKeys = current.unread?.capacityKeys ?? [];
-    state = localState(current, now());
+    const changed = install(current);
     armUpkeep();
-    emit();
+    if (changed) emit();
   }
   const ready = queue(async () => {
     try {
@@ -793,7 +834,8 @@ export function createReadState({
               (current.capturedReadUndo === captured.token &&
                 captured.keys.every(
                   (key) =>
-                    current.capturedUndoVersions?.[key] === captured.actionId,
+                    ownValue(current.capturedUndoVersions, key) ===
+                    captured.actionId,
                 ) &&
                 current.localUnreadIntent !== undefined &&
                 Object.entries(captured.intentVersions).every(([key, value]) =>
@@ -817,8 +859,8 @@ export function createReadState({
                 captured.scopes.every((scope) =>
                   scope.every(
                     ({ key, frontier, recent }) =>
-                      currentReadState.frontiers[key] === frontier &&
-                      current.recent?.[key] === recent,
+                      ownValue(currentReadState.frontiers, key) === frontier &&
+                      ownValue(current.recent, key) === recent,
                   ),
                 ));
             if (
@@ -828,7 +870,9 @@ export function createReadState({
               current.slot !== actionSlot ||
               (!captured && current.revision !== actionRevision) ||
               !capturedStillCurrent ||
-              cleared.some((key) => current.localUnread[key] !== undefined)
+              cleared.some(
+                (key) => ownValue(current.localUnread, key) !== undefined,
+              )
             )
               throw new ObservationExpired();
             const revision = current.revision + 1;
@@ -861,7 +905,7 @@ export function createReadState({
             // it undoes may have advanced past its old cover.
             const localCovers = { ...current.localCovers };
             for (const key of cleared) {
-              const cover = covers[key];
+              const cover = ownValue(covers, key);
               if (!cover) continue;
               const [, , channel, root] = cover;
               localCovers[key] = [
@@ -1019,11 +1063,14 @@ export function createReadState({
             value.set,
             value.clear,
             value.baseline,
-            Math.max(state.frontiers[key] ?? 0, mine[key] ?? 0),
+            Math.max(
+              ownValue(state.frontiers, key) ?? 0,
+              ownValue(mine, key) ?? 0,
+            ),
           ];
           // One group per (set, clear, baseline): a re-delivery after a local
           // read only raises its frontier, never adds a group.
-          const list = held[key] ?? [];
+          const list = ownValue(held, key) ?? [];
           const at = list.findIndex((other) =>
             same(other.slice(0, 3), group.slice(0, 3)),
           );
@@ -1088,7 +1135,7 @@ export function createReadState({
               .filter(
                 ([key, value]) =>
                   key.startsWith("msg:") &&
-                  previous?.parsed.state.frontiers[key] !== value,
+                  ownValue(previous?.parsed.state.frontiers, key) !== value,
               )
               .map(([key]) => key);
           }),
@@ -1251,7 +1298,7 @@ export function createReadState({
     if (capability !== "frontier-sync" || unread === undefined) return;
     const clock = unreadClock(current, now());
     const frontier = (state: ReadState, ctx: string) =>
-      localState({ ...current, state }, now()).frontiers[ctx];
+      ownValue(localState({ ...current, state }, now()).frontiers, ctx);
     const fits = (state: ReadState) =>
       unreadBlob(
         current.clientId,
@@ -1265,7 +1312,7 @@ export function createReadState({
       if (!channelContext(key) || snapshot.completeness !== "snapshot") return;
       // Held groups keep a new mark on this device, like an incomplete load.
       if (heldCount(current)) return;
-      const old = next.overrides[key];
+      const old = ownValue(next.overrides, key);
       const set = unreadStamp(old, now());
       if (set === null) throw new Error(UNREAD_CLOCK);
       next = {
@@ -1283,7 +1330,7 @@ export function createReadState({
       return next;
     }
     const active = (ctx: string) =>
-      unreadActive(next.overrides[ctx], frontier(next, ctx), clock);
+      unreadActive(ownValue(next.overrides, ctx), frontier(next, ctx), clock);
     // Each refused channel resolves on its own clear or inactivity.
     const settle = (resolved: readonly string[]) => {
       const open = (ctx: string) => !resolved.includes(ctx) && active(ctx);
@@ -1314,7 +1361,7 @@ export function createReadState({
     }
     const overrides = { ...next.overrides };
     for (const ctx of live) {
-      const old = overrides[ctx];
+      const old = ownValue(overrides, ctx);
       const clear = unreadStamp(old, now());
       if (!old || clear === null) {
         refuse(UNREAD_CLOCK);
@@ -1387,11 +1434,11 @@ export function createReadState({
                 );
           const localUnread = { ...current.localUnread };
           const localCovers = { ...current.localCovers };
-          previousLocalUnread = localUnread[key] ?? 0;
+          previousLocalUnread = ownValue(localUnread, key) ?? 0;
           // Automatic observations do not clear explicit local manual-unread intent.
           if (unread === false)
             for (const clearKey of new Set(clearLocalKeys)) {
-              const previous = localUnread[clearKey];
+              const previous = ownValue(localUnread, clearKey);
               if (undoOptions && previous !== undefined) {
                 clearedLocalUnread.push(clearKey);
                 const cover = coverOf(current, clearKey);
@@ -1474,7 +1521,7 @@ export function createReadState({
           localUnreadAttempt.saved = {
             revision: saved.revision,
             previous: previousLocalUnread,
-            set: saved.state.overrides[key]?.set,
+            set: ownValue(saved.state.overrides, key)?.set,
           };
         health({
           status: capability === "frontier-sync" ? "pending" : "local",
@@ -1511,6 +1558,7 @@ export function createReadState({
     if (timer) {
       clearTimeout(timer);
       timer = undefined;
+      resending = false;
     }
     let signal = budget(false);
     const sign = host.sign;
@@ -1586,7 +1634,7 @@ export function createReadState({
             unreadBlob(
               clientId,
               overrides,
-              (key) => merged.frontiers[key],
+              (key) => ownValue(merged.frontiers, key),
               clock,
             );
           // When the merged groups overfill the record, republish the last
@@ -1597,7 +1645,11 @@ export function createReadState({
           if (
             [...blockedKeys, ...capacityKeys].some(
               (key) =>
-                !unreadActive(overrides[key], merged.frontiers[key], clock),
+                !unreadActive(
+                  ownValue(overrides, key),
+                  ownValue(merged.frontiers, key),
+                  clock,
+                ),
             )
           )
             await save((current) => {
@@ -1606,8 +1658,8 @@ export function createReadState({
               const open = (keys: readonly string[] = []) =>
                 keys.filter((key) =>
                   unreadActive(
-                    current.state.overrides[key],
-                    at.frontiers[key],
+                    ownValue(current.state.overrides, key),
+                    ownValue(at.frontiers, key),
                     unreadClock(current, now()),
                   ),
                 );
@@ -1676,7 +1728,7 @@ export function createReadState({
           // home, so no frontier is ever off the relay.
           const drops = (index: number) =>
             Object.keys(seen[index]?.parsed.state.frontiers ?? {}).some(
-              (key) => !(key in (plan[index]?.frontiers ?? {})),
+              (key) => !Object.hasOwn(plan[index]?.frontiers ?? {}, key),
             );
           const changed: {
             coordinate: string;
@@ -1687,7 +1739,8 @@ export function createReadState({
             .filter(({ frontiers, index }) =>
               Object.entries(frontiers).some(
                 ([key, value]) =>
-                  (seen[index]?.parsed.state.frontiers[key] ?? -1) < value,
+                  (ownValue(seen[index]?.parsed.state.frontiers, key) ?? -1) <
+                  value,
               ),
             )
             .sort((a, b) => Number(drops(a.index)) - Number(drops(b.index)))
@@ -1780,6 +1833,19 @@ export function createReadState({
       } catch (error) {
         if (!closed) {
           health({ status: "error", error: errorText(error) });
+          // Proven non-delivery, such as while the relay reconnects or its
+          // quota pauses requests, is safe to send again, so it retries on
+          // its own with backoff, never before the pause ends.
+          if (
+            (error instanceof PublishNotSent || error instanceof ApiPaused) &&
+            !observationOwed
+          )
+            resend = Math.max(
+              RECOVERY_DELAYS_MS[
+                Math.min(notSent++, RECOVERY_DELAYS_MS.length - 1)
+              ] ?? 0,
+              error instanceof ApiPaused ? (error.retryAfterMs ?? 0) : 0,
+            );
           failedRevision =
             journal &&
             (journal.pending || journal.revision > journal.acceptedRevision)
@@ -1797,6 +1863,16 @@ export function createReadState({
       }
       // Peer intent may have arrived during signing/readback, ahead of its broadcast.
       reconcileJournal();
+      const delay = resend;
+      resend = undefined;
+      if (delay !== undefined && !closed && !timer) {
+        resending = true;
+        timer = setTimeout(() => {
+          timer = undefined;
+          resending = false;
+          void flush();
+        }, delay);
+      }
     });
     return publishing;
   }
@@ -1828,7 +1904,9 @@ export function createReadState({
         throw new Error(UNREAD_STALE);
       }
     }
-    health({ status: "pending", error: undefined });
+    // An automatic resend keeps showing the refusal until a send is accepted.
+    if (!notSent) health({ status: "pending", error: undefined });
+    const publishStartedAt = publishTiming?.start();
     let expired = false;
     try {
       await host.publish(pending.event, signal);
@@ -1846,7 +1924,8 @@ export function createReadState({
     signal.throwIfAborted();
     // Acknowledgement is not coordinate observation. An expired retry may also
     // have been stored before its original response was lost.
-    if (!expired) health({ status: "accepted" });
+    notSent = 0;
+    if (!expired) health({ status: "accepted", error: undefined });
     const coordinate = readCoordinate(pending.event);
     if (!coordinate) throw new Error("Read-state coordinate missing");
     const events = await reader.read(
@@ -1860,6 +1939,7 @@ export function createReadState({
       ],
       { signal, priority: "background", fresh: true },
     );
+    const publishMs = publishTiming?.since(publishStartedAt);
     await ingest(events, signal);
     const own = slots.get(coordinate);
     const payload = (await decode([pending.event], signal))[0]?.parsed;
@@ -1890,6 +1970,8 @@ export function createReadState({
       });
       return;
     }
+    // A refused retry found an earlier send: not this send's round trip.
+    if (!expired) publishTiming?.add(publishMs);
     const saved = await save((current) => {
       if (current.pending?.event.id !== pending.event.id) return current;
       const { pending: _pending, ...rest } = current;
@@ -1913,6 +1995,7 @@ export function createReadState({
     const shown = localState(journal, now());
     if (!same(shown.overrides, state.overrides)) {
       state = shown;
+      version++;
       emit();
     }
     const settled = settleUnread(journal, now());
@@ -1942,7 +2025,7 @@ export function createReadState({
     const clock = unreadClock(journal, at);
     const due: number[] = retry === undefined ? [] : [at + retry];
     for (const [key, value] of Object.entries(journal.state.overrides))
-      if (unreadActive(value, state.frontiers[key], clock))
+      if (unreadActive(value, ownValue(state.frontiers, key), clock))
         due.push(value.set + UNREAD_LIFETIME + 1);
     for (const groups of Object.values(journal.unread?.held ?? {}))
       for (const [set, clear] of groups)
@@ -1963,15 +2046,43 @@ export function createReadState({
     captureLocalUnread,
     captureLocalUnreadRevision,
     snapshot: () => snapshot,
+    /** Changes whenever the read state or local marks do, never for health. */
+    version: () => version,
     /** Markers may be missing: a snapshot read is still owed. */
     owed: () => observationOwed,
     state: () => state,
-    localUnread: (key: string) => journal?.localUnread[key],
+    /** Whether merged NIP-RS state holds a frontier for this scope from
+     * another installation that is strictly newer than any frontier this
+     * installation advanced (`journal.own` / `journal.reserve`). */
+    hasRemoteOnlyFrontier(channelId: string, rootId?: string): boolean {
+      const keys = rootId
+        ? [`thread:${rootId}`, `thread-activity:${rootId}`, channelId]
+        : [channelId, `activity:${channelId}`];
+      const maxOf = (
+        ...maps: readonly (Readonly<Record<string, number>> | undefined)[]
+      ) => {
+        let best: number | undefined;
+        for (const map of maps) {
+          for (const key of keys) {
+            const val = ownValue(map, key);
+            if (val !== undefined && (best === undefined || val > best))
+              best = val;
+          }
+        }
+        return best;
+      };
+      const merged = maxOf(state.frontiers);
+      if (merged === undefined) return false;
+      const mine = maxOf(journal?.own, journal?.reserve);
+      return mine === undefined || merged > mine;
+    },
+    localUnread: (key: string) => ownValue(journal?.localUnread, key),
     localUnreadKeys: () => Object.keys(journal?.localUnread ?? {}),
     /** A mark's saved covering context, while it is still the saved mark. */
     localCover: (key: string) => journal && coverOf(journal, key),
     /** A key's saved synced mark-unread stamp: a newer one fences reading. */
-    unreadSet: (key: string) => journal?.state.overrides[key]?.set ?? 0,
+    unreadSet: (key: string) =>
+      ownValue(journal?.state.overrides, key)?.set ?? 0,
     revision: () => journal?.revision ?? 0,
     /** `revision`, less quiet saves from any window: they change no unread
      * state, so a reader's entry evidence outlives them. */
@@ -1985,7 +2096,7 @@ export function createReadState({
       coverage = next;
     },
     /** The saved channel of a message that a kept mark names. */
-    home: (id: string) => journal?.homes?.[id],
+    home: (id: string) => ownValue(journal?.homes, id),
     /** Saves channels found for marked messages (from signed events) and
      * drops the marks that they show are covered. Like a synced update, this
      * changes no read, so it publishes nothing. */
@@ -2052,6 +2163,156 @@ export function createReadState({
       undoOptions?: LocalUnreadUndo,
     ) =>
       mutate(key, undefined, false, valid, keys, fence, undefined, undoOptions),
+    /** One save for an explicit read of several channels with nothing unread
+     * loaded here, each through its own `timestamp`. Like a single channel's
+     * read, it clears the reminders under each channel's `keys` (the channel
+     * and what is held of it), even where the read position stays put. A
+     * channel whose `valid` or fence fails inside the save is left out and
+     * named in `stale`. No `result` when nothing changed. */
+    readChannels: (
+      channels: readonly {
+        channelId: string;
+        timestamp: number;
+        keys: readonly string[];
+        valid: Validity;
+        fence: LocalUnreadFence;
+      }[],
+    ): Promise<{ result?: ReadMutationResult; stale: readonly string[] }> =>
+      queue(async () => {
+        await ready;
+        if (!journal)
+          throw new Error("Saved read state unavailable; retry storage first");
+        if (capability !== "frontier-sync")
+          throw new Error("Read-state sync unsupported by this host");
+        let stale: string[] = [];
+        let synced = false;
+        try {
+          const checked = await Promise.all(
+            channels.map(async ({ valid, fence, ...channel }) => ({
+              ...channel,
+              valid: await capturedValidity(valid, fence),
+            })),
+          );
+          const saved = await save((current) => {
+            const live = checked.filter(({ valid }) => valid(current));
+            stale = checked
+              .filter((channel) => !live.includes(channel))
+              .map(({ channelId }) => channelId);
+            if (
+              live.some(
+                ({ channelId, timestamp }) =>
+                  !contextId(channelId) || !uint32(timestamp),
+              )
+            )
+              throw new Error("Invalid read frontier");
+            const before = localState(current, now());
+            const frontiers: Record<string, number> = {};
+            for (const { channelId, timestamp } of live)
+              if (
+                (effectiveFrontier(before, channelId, channelId) ?? -1) <
+                timestamp
+              )
+                frontiers[channelId] = timestamp;
+            const advanced = Object.keys(frontiers);
+            const revision = current.revision + 1;
+            const recent = { ...current.recent };
+            for (const key of advanced) recent[key] = revision;
+            const kept = advanced.length
+              ? retainMarks(
+                  current,
+                  [current.state, { frontiers, overrides: {} }],
+                  recent,
+                )
+              : {
+                  state: current.state,
+                  recent,
+                  reserve: current.reserve ?? {},
+                  homes: current.homes ?? {},
+                  floor: current.floor ?? 0,
+                };
+            const localUnread = { ...current.localUnread };
+            let cleared = false;
+            for (const key of live.flatMap(({ keys }) => keys))
+              if (ownValue(localUnread, key) !== undefined) {
+                delete localUnread[key];
+                cleared = true;
+              }
+            const own = advanceOwn(current.own, frontiers, true);
+            // One computed state picks the channels still marked unread;
+            // their clears are stamped together.
+            const next = {
+              ...current,
+              state: kept.state,
+              reserve: kept.reserve,
+              own,
+            };
+            const after = advanced.length ? localState(next, now()) : before;
+            const clock = unreadClock(current, now());
+            const marked = live
+              .map(({ channelId }) => channelId)
+              .filter((id) =>
+                unreadActive(
+                  ownValue(kept.state.overrides, id),
+                  ownValue(after.frontiers, id),
+                  clock,
+                ),
+              );
+            if (!advanced.length && !cleared && !marked.length)
+              throw new ObservationExpired();
+            blockedClear = current.unread?.blockedClear;
+            blockedKeys = current.unread?.blockedKeys ?? [];
+            capacityKeys = current.unread?.capacityKeys ?? [];
+            const [first] = marked;
+            const groups =
+              first !== undefined && changeGroups(next, first, false, marked);
+            if (groups) kept.state = groups;
+            const unreadJournal =
+              current.unread &&
+              withBlockedClear(
+                current.unread,
+                blockedClear,
+                blockedKeys,
+                capacityKeys,
+              );
+            synced = advanced.length > 0 || !!groups;
+            return {
+              ...current,
+              revision,
+              state: kept.state,
+              recent: kept.recent,
+              reserve: kept.reserve,
+              homes: kept.homes,
+              floor: kept.floor,
+              own,
+              localUnread,
+              localCovers: keptCovers({ ...current.localCovers }, localUnread),
+              ...(unreadJournal ? { unread: unreadJournal } : {}),
+              capturedUndoVersions: invalidateCapturedUndoVersions(
+                current.capturedUndoVersions,
+                advanced,
+              ),
+              acceptedRevision:
+                !synced && current.acceptedRevision === current.revision
+                  ? revision
+                  : current.acceptedRevision,
+            };
+          });
+          health({ status: "pending", error: undefined });
+          if (synced) schedule();
+          return {
+            result: {
+              operationId: `${saved.slot}:${saved.revision}`,
+              durability: "saved" as const,
+              sync: synced ? ("pending" as const) : ("local-only" as const),
+            },
+            stale,
+          };
+        } catch (error) {
+          if (error instanceof ObservationExpired) return { stale };
+          health({ status: "error", error: errorText(error) });
+          throw error;
+        }
+      }),
     /** Atomic explicit subtree read; local-only hosts clear intent without
      * fabricating frontiers. A `quiet` save (a row's `seen:` marks) reads
      * nothing, so it is counted apart from unread intent (`intentRevision`). */
@@ -2155,11 +2416,14 @@ export function createReadState({
             for (const { key, timestamp } of messages) {
               if (capability === "frontier-sync") {
                 recent[key] = revision;
-                frontiers[key] = Math.max(frontiers[key] ?? 0, timestamp);
+                frontiers[key] = Math.max(
+                  ownValue(frontiers, key) ?? 0,
+                  timestamp,
+                );
               }
             }
             const clearLocalUnread = (key: string) => {
-              const previous = localUnread[key];
+              const previous = ownValue(localUnread, key);
               if (options.undo && previous !== undefined) {
                 clearedLocalUnread.add(key);
                 const cover = coverOf(current, key);
@@ -2210,11 +2474,13 @@ export function createReadState({
                   )
                     return false;
                   const cover = covered?.(key, (other) =>
-                    other === key ? timestamp : retainedFrontiers[other],
+                    other === key
+                      ? timestamp
+                      : ownValue(retainedFrontiers, other),
                   );
                   return (
                     cover === undefined ||
-                    (retainedFrontiers[cover] ?? -1) < timestamp
+                    (ownValue(retainedFrontiers, cover) ?? -1) < timestamp
                   );
                 })
               )
@@ -2271,8 +2537,8 @@ export function createReadState({
                     ]),
                   ].map((scopeKey) => ({
                     key: scopeKey,
-                    frontier: afterReadState.frontiers[scopeKey],
-                    recent: kept.recent[scopeKey],
+                    frontier: ownValue(afterReadState.frontiers, scopeKey),
+                    recent: ownValue(kept.recent, scopeKey),
                   })),
                 ),
               };
@@ -2402,6 +2668,13 @@ export function createReadState({
       // Capacity needs a fresh complete snapshot after a gap.
       snapshotSizes = undefined;
       observationOwed = true;
+      // Reconnecting reschedules a pending save; a resend waits for that.
+      if (resending && timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+      resending = false;
+      notSent = 0;
       health({ status: "stale", completeness: "unknown" });
     },
     /** The membership route resumed from its cursor and its replay ended

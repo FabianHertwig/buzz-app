@@ -1,9 +1,20 @@
 // @vitest-environment jsdom
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
-import { workspaceFixture, gate } from "./ui-testing";
-import { useDocsCollection } from "./collection";
-import { DOC_KIND, docTemplate, docUrl } from "./model";
+import { advance, workspaceFixture, gate } from "./ui-testing";
+import {
+  useDocBodyMatches,
+  useDocsCollection,
+  useTrashTitles,
+} from "./collection";
+import {
+  DOC_BODY_PAGE,
+  DOC_KIND,
+  DOC_PAGE,
+  docKey,
+  docTemplate,
+  docUrl,
+} from "./model";
 import { signed } from "../../features/relay/testing";
 import { eventDto } from "../../features/relay/events";
 
@@ -94,6 +105,11 @@ it("reconciles multiple changed catalogue heads in a single background read", as
       expect.objectContaining({ markdown: "Updated" }),
     ]),
   );
+  // Each head in turn moves to the front, so the batch's last one leads.
+  expect(view.result.current.collection.docs.map((doc) => doc.id)).toEqual([
+    second.id,
+    first.id,
+  ]);
   expect(reads).toHaveBeenCalledExactlyOnceWith(
     [
       expect.objectContaining({
@@ -245,4 +261,134 @@ it("discards a changed head whose fresh read finishes after revocation", async (
     f.mine.id,
     extra.id,
   ]);
+});
+
+it("keeps checked body matches visible and searches only new cards when Browse reopens", async () => {
+  const requested: string[][] = [];
+  const f = await workspaceFixture(
+    { artifactReadMode: "compact" },
+    (session) => ({
+      ...session,
+      artifactSummaries: (filter, signal, priority) => {
+        if (filter.bodyContains)
+          requested.push([...(filter.query["#d"] ?? [])]);
+        if (!session.artifactSummaries)
+          throw new Error("Missing fixture summaries");
+        return session.artifactSummaries(filter, signal, priority);
+      },
+    }),
+  );
+  const first = f.seed("Plan", "Bring a radio");
+  const second = f.seed("Checklist", "Pack the radio");
+  const { docs } = await f.workspace.list();
+  vi.useFakeTimers();
+  try {
+    const a = docs.filter((doc) => doc.id === first.id);
+    const view = renderHook(
+      ({ entries, browsing }) =>
+        useDocBodyMatches(f.workspace, entries, "radio", browsing),
+      { initialProps: { entries: a, browsing: true } },
+    );
+    await advance(201);
+    expect(view.result.current.keys).toEqual(new Set([docKey(first)]));
+    view.rerender({ entries: docs, browsing: false });
+    await advance(201);
+    expect(requested).toEqual([[first.id]]);
+    view.rerender({ entries: docs, browsing: true });
+    expect(view.result.current.keys).toEqual(new Set([docKey(first)]));
+    await advance(201);
+    expect(requested).toEqual([[first.id], [second.id]]);
+    expect(view.result.current.keys).toEqual(
+      new Set([docKey(first), docKey(second)]),
+    );
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("resumes body search after the collection changes without publishing partial results", async () => {
+  const f = await workspaceFixture({ artifactReadMode: "compact" });
+  f.seed("Checklist", "Bring a radio");
+  const {
+    docs: [card],
+  } = await f.workspace.list();
+  if (!card) throw new Error("Missing fixture card");
+  const entries = Array.from({ length: DOC_PAGE + 1 }, (_, index) => ({
+    ...card,
+    id: String(index),
+    revision: String(index),
+  }));
+  const interruptedBatch = gate();
+  const matchBodies = vi
+    .fn<NonNullable<typeof f.workspace.matchBodies>>()
+    .mockImplementation(async (batch) =>
+      entries.filter((doc) => batch.some((address) => address.id === doc.id)),
+    )
+    .mockImplementationOnce(async () => entries.slice(0, DOC_PAGE))
+    .mockImplementationOnce(async () => {
+      await interruptedBatch.promise;
+      return entries.slice(DOC_PAGE);
+    });
+  const workspace = { ...f.workspace, matchBodies };
+  vi.useFakeTimers();
+  try {
+    const view = renderHook(
+      ({ docs }) => useDocBodyMatches(workspace, docs, "radio", true),
+      { initialProps: { docs: entries } },
+    );
+    await advance(201);
+    expect(matchBodies).toHaveBeenCalledTimes(2);
+    expect(view.result.current.keys.size).toBe(0);
+    expect(view.result.current.loading).toBe(true);
+
+    view.rerender({ docs: entries.slice(0, DOC_PAGE) });
+    expect(view.result.current.keys.size).toBe(DOC_PAGE);
+    expect(view.result.current.loading).toBe(false);
+    await advance(201);
+    expect(matchBodies).toHaveBeenCalledTimes(2);
+  } finally {
+    interruptedBatch.release();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps completed Trash title batches when a live update restarts the read", async () => {
+  const f = await workspaceFixture();
+  for (let index = 0; index <= DOC_BODY_PAGE; index++) {
+    const doc = f.seed(`Retained title ${index}`, "Original body");
+    await f
+      .client(f.viewer)
+      .publish(
+        docTemplate(doc, { title: doc.title, markdown: "" }, doc, "delete"),
+      );
+  }
+  const { docs } = await f.workspace.list();
+  expect(docs).toHaveLength(DOC_BODY_PAGE + 1);
+
+  const paused = gate();
+  const read = vi
+    .fn<typeof f.workspace.read>()
+    .mockImplementation(f.workspace.read)
+    .mockImplementationOnce(f.workspace.read)
+    .mockImplementationOnce(async (filters, signal) => {
+      await paused.promise;
+      return f.workspace.read(filters, signal);
+    });
+  const workspace = { ...f.workspace, read };
+  const view = renderHook(
+    ({ entries }) => useTrashTitles(workspace, entries, true),
+    { initialProps: { entries: docs } },
+  );
+  try {
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(view.result.current.loading).toBe(true);
+    expect(view.result.current.titles.size).toBe(0);
+
+    view.rerender({ entries: docs.slice(0, DOC_BODY_PAGE) });
+    await waitFor(() => expect(view.result.current.loading).toBe(false));
+    expect(view.result.current.titles.size).toBe(DOC_BODY_PAGE);
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    paused.release();
+  }
 });

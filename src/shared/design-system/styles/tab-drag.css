@@ -21,10 +21,10 @@
     position: fixed;
     z-index: 1000;
     pointer-events: none;
-    width: calc(var(--space-1) / 2 + 1px);
+    width: var(--size-drop-line);
     transform: translateX(-50%);
     border-radius: var(--radius-pill);
-    background: var(--border-accent);
+    background: var(--border-drop-line);
   }
   .buzz-tab-drag-edge {
     position: fixed;
@@ -41,9 +41,15 @@
   }
 }
 @layer utilities {
-  html[data-tab-dragging],
-  html[data-tab-dragging] * {
+  html[data-tab-dragging] {
     cursor: grabbing;
     user-select: none;
+  }
+  html[data-tab-dragging]::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 2147483647;
+    cursor: grabbing;
   }
 }

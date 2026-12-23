@@ -1,0 +1,35 @@
+language js
+
+// JavaScriptCore stores a frozen array in sparse array storage, which makes
+// every read of it several times slower. Inside functions on relay and agent
+// paths, freeze arrays with freezeArray (shared/freeze-array.ts), which
+// freezes only outside production builds, or with publishStable for an array
+// that an identity cache reads. Arrays built once, at module scope,
+// are not flagged: freeze those with Object.freeze. This matches array
+// literals and the array-returning calls that build them; an array held in a
+// variable still needs review.
+or {
+  `Object.freeze([$...])`,
+  `Object.freeze($list.map($...))`,
+  `Object.freeze($list.filter($...))`,
+  `Object.freeze($list.flatMap($...))`,
+  `Object.freeze($list.slice($...))`,
+  `Object.freeze($list.sort($...))`
+} as $call where {
+  $call <: within or {
+    JsFunctionDeclaration(),
+    JsFunctionExpression(),
+    JsArrowFunctionExpression(),
+    JsMethodClassMember(),
+    JsMethodObjectMember(),
+    JsGetterClassMember(),
+    JsGetterObjectMember(),
+    JsSetterClassMember(),
+    JsSetterObjectMember(),
+    JsConstructorClassMember(),
+    JsPropertyClassMember(modifiers=$modifiers) where {
+      $modifiers <: not contains JsStaticModifier()
+    }
+  } ,
+  register_diagnostic(span=$call, message="Freeze arrays with freezeArray from shared/freeze-array.ts; Object.freeze makes them slow to read in JavaScriptCore.", severity="error")
+}

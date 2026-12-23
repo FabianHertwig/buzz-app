@@ -1,6 +1,5 @@
 import { forwardRef, useId } from "react";
 import claudeLogoUrl from "./claude.png?inline";
-import hermesLogoUrl from "./hermes.png?inline";
 import kimiLogoUrl from "./kimi.png?inline";
 import type { IconProps } from "./createDecorativeIcon";
 
@@ -63,25 +62,6 @@ export const ClaudeLogoArtwork = forwardRef<SVGSVGElement, IconProps>(
         {...props}
       >
         <image href={claudeLogoUrl} width="32" height="32" />
-      </svg>
-    );
-  },
-);
-
-/** Hermes's bundled brand mark, reused unchanged from old Buzz; see NOTICE.md. */
-export const HermesLogoArtwork = forwardRef<SVGSVGElement, IconProps>(
-  function HermesLogoArtwork({ size = "1em", ...props }, ref) {
-    return (
-      // biome-ignore lint/a11y/noSvgWithoutTitle: the public gateway supplies accessibility semantics.
-      <svg
-        ref={ref}
-        width={size}
-        height={size}
-        viewBox="0 0 32 32"
-        xmlns="http://www.w3.org/2000/svg"
-        {...props}
-      >
-        <image href={hermesLogoUrl} width="32" height="32" />
       </svg>
     );
   },

@@ -42,6 +42,7 @@ import { useChannelList } from "../../features/relay/react";
 import type { RelaySession } from "../../features/relay/session";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import { useRecoveryOwns } from "../../features/relay/RecoveryNotice";
+import { ComposerRecoveryNotice } from "../../features/messages/ComposerRecoveryNotice";
 import { rosterRecovering } from "../../features/relay/live-recovery";
 import type { Navigation } from "../../features/navigation/controller";
 import type { OpenTarget } from "../../features/navigation/targets";
@@ -303,7 +304,11 @@ export function SoloInventory({
   const current = () => !handoff || handoff.session === session;
   const newChat = (project?: string) => {
     if (!current()) return;
-    const destination = resumeSoloDraftTarget(scope, target, project);
+    const destination = resumeSoloDraftTarget(
+      scope,
+      target,
+      project ? { project } : {},
+    );
     const input = destination === target ? soloDraftInput() : null;
     if (input) {
       if (menuOpen) setDraftFocus(input);
@@ -407,9 +412,7 @@ export function SoloInventory({
           finalFocus={trigger}
           onCreated={async (id) => {
             if (!current() || !trigger.current?.isConnected) return;
-            if (await soloNavigationFor(session)?.openCreatedWorkspace(id))
-              return;
-            if (trigger.current?.isConnected) newChat(id);
+            await soloNavigationFor(session)?.openCreatedWorkspace(id);
           }}
         />
       )}
@@ -420,6 +423,7 @@ export function SoloInventory({
         compose={compose}
         renderChatMenu={renderChatMenu}
         navigator={navigator}
+        open={selected}
         drafts={listedDrafts.flatMap((destination) => {
           const route =
             destination.kind === "page"
@@ -490,11 +494,13 @@ export function SoloInventory({
       {list.status === "error" && !rosterRecovers && (
         <p role="alert">{list.error}</p>
       )}
+      {rosterRecovers && <ComposerRecoveryNotice recovery={session.recovery} />}
     </>
   );
   return (
     <nav
       className={styles.sidebarContents}
+      data-sidebar-card-group=""
       aria-label={`${regions.regions.find((region) => region.source && !region.hidden)?.title ?? "Solo"} conversations`}
     >
       {renderContents ? (

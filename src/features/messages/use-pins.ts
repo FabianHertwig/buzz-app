@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import {
+  createContext,
+  useCallback,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { ChannelMessage } from "../relay/contracts";
 import {
   LOADING_PINS,
@@ -7,6 +13,14 @@ import {
   type PinSnapshot,
   type PinSource,
 } from "../relay/pins";
+
+export const OpenPinnedMessagesContext = createContext<
+  | Readonly<{
+      channelId: string;
+      open(channelId: string, trigger: HTMLElement): void;
+    }>
+  | undefined
+>(undefined);
 
 const noSubscribe = () => () => {};
 

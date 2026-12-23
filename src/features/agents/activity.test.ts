@@ -7,6 +7,8 @@ import {
 } from "./activity";
 import type { LiveSnapshot } from "../relay/live";
 import { requestWork } from "./request-work";
+import { createLocalAgentActivity } from "./local-activity";
+import { isStableArray, publishStable } from "../../shared/freeze-array";
 const agent = "a".repeat(64);
 const connected: LiveSnapshot = {
   status: "connected",
@@ -64,7 +66,22 @@ function fixture(
     },
   };
 }
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
+it("publishes a channel's records and turns as stable arrays in a production build", () => {
+  vi.stubEnv("DEV", false);
+  const f = fixture();
+  f.send(f.item("turn_started"));
+  const channel = f.activity.queries.snapshot("a");
+  expect(channel.records).toHaveLength(1);
+  expect(channel.turns).toHaveLength(1);
+  expect(Object.isFrozen(channel.records)).toBe(false);
+  expect(isStableArray(channel.records)).toBe(true);
+  expect(isStableArray(channel.turns)).toBe(true);
+  f.activity.dispose();
+});
 it("does not settle an aggregate after its other linked lifecycle turn was evicted", () => {
   const f = fixture();
   const request = "1".repeat(64);
@@ -286,7 +303,6 @@ it("indexes every recognized channel in a raw batch without rewriting or assigni
   f.send(f.item("acp_read", "unscoped", { channelId: null }));
   expect(f.snapshot().records[0]?.channelIds).toEqual(["b", "a"]);
   expect(f.snapshot().records[0]?.plaintext).toBe(JSON.stringify(raw));
-  expect(Object.isFrozen(f.snapshot().records[0]?.channelIds)).toBe(true);
   expect(f.snapshot().records[1]?.channelIds).toEqual([]);
   const batch = f.snapshot().records[0];
   f.send(f.item("acp_read", "second"));
@@ -612,8 +628,19 @@ it("associates lifecycle with retained signed triggers and preserves it through 
     }),
   );
   expect(f.snapshot().turns[0]?.requests).toEqual([]);
+  // A late signed message can move the working cue into its thread.
+  const roots: string[] = [];
+  f.activity.queries.subscribe(
+    () => {
+      const known = f.snapshot("a").turns[0]?.requests?.[0];
+      if (known) roots.push(known.threadRootId);
+    },
+    "a",
+    "requests",
+  );
   retained = true;
   f.activity.messagesChanged([message]);
+  expect(roots).toEqual([root]);
   expect(f.snapshot().turns[0]?.requests).toEqual([
     { messageId: request, threadRootId: root },
   ]);
@@ -646,6 +673,78 @@ it("skips the snapshot comparison for channel traffic that changes no typing", (
     stringify.mockRestore();
     f.activity.dispose();
   }
+});
+it("keeps local tool steps live without invalidating history until a reply or outcome", () => {
+  const local = createLocalAgentActivity();
+  const f = fixture(undefined, { source: local.reader, scope: "test" });
+  const work = local.begin({
+    scope: "test",
+    channelId: "a",
+    agent,
+    messageId: "request",
+    threadRootId: "request",
+  });
+  work.started();
+  const snapshots: ReturnType<typeof f.snapshot>[] = [];
+  f.activity.queries.subscribe(
+    () => snapshots.push(f.snapshot("a")),
+    "a",
+    "requests",
+  );
+  work.action("tool-1");
+  work.step("Read", "notes.txt");
+  expect(f.snapshot("a").local?.[0]?.step?.target).toBe("notes.txt");
+  expect(snapshots).toHaveLength(0);
+  work.reply("reply");
+  expect(snapshots.at(-1)?.local?.[0]?.publishedMessageIds).toEqual(["reply"]);
+  work.finish({ ok: false, error: "Connection lost" });
+  expect(snapshots.at(-1)?.local?.[0]?.error).toBe("Connection lost");
+  f.activity.dispose();
+});
+it("keeps request subscribers current through streaming, expiry and uncertain outcomes", () => {
+  const f = fixture();
+  const request = "1".repeat(64);
+  const states: string[] = [];
+  f.activity.queries.subscribe(
+    () => {
+      const work = requestWork(f.snapshot("a"), "a", request);
+      states.push(work[0]?.state ?? "absent");
+    },
+    "a",
+    "requests",
+  );
+  f.send(
+    f.item("turn_started", "one", {
+      payload: { triggeringEventIds: [request] },
+    }),
+  );
+  f.send(f.item("acp_read", "one", { seq: 2 }));
+  f.send(
+    f.item("batch", "batch", {
+      payload: {
+        events: [
+          f.item("acp_write", "one", { seq: 3 }),
+          f.item("turn_completed", "other", { channelId: "b" }),
+        ],
+      },
+    }),
+  );
+  expect(states).toEqual(["working"]);
+  vi.advanceTimersByTime(31_000);
+  expect(states.at(-1)).toBe("unknown");
+  f.send(f.item("turn_liveness", "one", { seq: 4 }));
+  expect(states.at(-1)).toBe("working");
+  f.send(
+    f.item("turn_completed", "one", {
+      seq: 5,
+      payload: { outcome: "cancelled" },
+    }),
+  );
+  expect(states.at(-1)).toBe("stopped");
+  // Even progress can invalidate a displayed outcome by reusing a sequence.
+  f.send(f.item("acp_read", "one", { seq: 3 }));
+  expect(states.at(-1)).toBe("unknown");
+  f.activity.dispose();
 });
 it("adds a steered message to its running turn, so it works and ends with that turn", () => {
   const f = fixture();
@@ -897,3 +996,47 @@ it.each(["turn_liveness", "turn_steered"])(
     f.activity.dispose();
   },
 );
+
+it("picks a request's local run in snapshot order, among many runs", () => {
+  const run = (index: number, messageId: string, channelId = "a") => ({
+    scope: "scope",
+    agent: `agent-${index % 2}`,
+    channelId,
+    messageId,
+    threadRootId: messageId,
+    state: "waiting" as const,
+    startedAt: index,
+    detail: `run ${index}`,
+  });
+  const local = publishStable(
+    Array.from({ length: 900 }, (_, index) =>
+      run(index, `message-${index % 300}`, index % 7 === 0 ? "b" : "a"),
+    ),
+  );
+  const snapshot = {
+    status: "listening" as const,
+    records: [],
+    turns: [],
+    local,
+    typing: [],
+    trimmed: 0,
+  };
+  // The id set lists the later run's message first; the earlier run still wins.
+  const ids = ["message-251", "message-3", "message-251"];
+  const matching = local.filter(
+    (entry) => entry.channelId === "a" && ids.includes(entry.messageId),
+  );
+  // Asking again about the same snapshot must answer the same.
+  const asked = requestWork(snapshot, "a", ids);
+  const work = requestWork(snapshot, "a", ids);
+  expect(work).toEqual(asked);
+  expect(work.map((entry) => entry.agent)).toEqual(
+    [...new Set(matching.map((entry) => entry.agent))].sort(),
+  );
+  for (const entry of work)
+    expect(entry.detail).toBe(
+      matching.find((run) => run.agent === entry.agent)?.detail,
+    );
+  expect(requestWork(snapshot, "a", "message-900")).toEqual([]);
+  expect(requestWork(snapshot, "c", ids)).toEqual([]);
+});

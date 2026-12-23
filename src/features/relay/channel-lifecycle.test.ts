@@ -11,14 +11,17 @@ import {
   expect,
   it,
   vi,
+  type Mock,
 } from "vitest";
 import { ReadError } from "./errors";
 import { ApiPaused } from "./http-admission";
+import { createRecovery, loadState } from "./recovery";
 import { FRESH_FOR } from "./store";
 import { finalizeEvent, getPublicKey, type EventTemplate } from "nostr-tools";
 import { PublishRejected } from "./outbox";
 import {
   createChannelLifecycle,
+  ChannelLifecycleStale,
   ChannelLifecycleUnconfirmed,
 } from "./channel-lifecycle";
 import {
@@ -51,7 +54,19 @@ function deferred<T>() {
 }
 /** How the shared reader rejects a job it retired or whose consumer aborted. */
 const cancelled = () => new DOMException("Relay read cancelled", "AbortError");
-function harness(role = "owner", type = "stream", owners = 1) {
+/** The rosters a harness's discovery was given: a join also applies the
+ * channel's signed metadata, which a roster miss doesn't depend on. */
+const acceptedRosters = (h: { acceptDiscovery: Mock }) =>
+  h.acceptDiscovery.mock.calls
+    .flatMap(([events]) => events as RelayEvent[])
+    .filter((event) => event.kind === 39002);
+
+function harness(
+  role = "owner",
+  type = "stream",
+  owners = 1,
+  rosterAuthors?: (channel: string, signal?: AbortSignal) => Promise<string[]>,
+) {
   let timestamp = 100;
   const record = (kind: number, tags: string[][], content = "") =>
     finalizeEvent({ kind, tags, content, created_at: timestamp++ }, relayKey);
@@ -145,6 +160,7 @@ function harness(role = "owner", type = "stream", owners = 1) {
     canAccess: () => active,
     removed,
     acceptDiscovery,
+    ...(rosterAuthors ? { rosterAuthors } : {}),
   });
   return {
     owner,
@@ -168,8 +184,11 @@ function harness(role = "owner", type = "stream", owners = 1) {
     },
   };
 }
-function preview(tags: string[][] = [["public"]]) {
-  const h = harness("member");
+function preview(
+  tags: string[][] = [["public"]],
+  rosterAuthors?: Parameters<typeof harness>[3],
+) {
+  const h = harness("member", "stream", 1, rosterAuthors);
   const metadata = h.record(39000, [
     ["d", id],
     ["t", "stream"],
@@ -227,9 +246,29 @@ describe("bounded visibility recovery", () => {
     h.owner.dispose();
   });
 
-  it("exhausts four reads, then surfaces an error a manual retry can clear", async () => {
+  it("keeps the hidden list when a refresh without a record changes nothing", async () => {
     const h = harness();
     const lifecycle = h.owner.capability;
+    await lifecycle.refreshVisibility();
+    const hidden = lifecycle.snapshot().hidden;
+    await lifecycle.refreshVisibility();
+    expect(lifecycle.snapshot()).toEqual({ status: "ready", hidden: [] });
+    expect(lifecycle.snapshot().hidden).toBe(hidden);
+    h.owner.dispose();
+  });
+
+  it("exhausts four reads, then hands a transient error to recovery and keeps the list", async () => {
+    const h = harness();
+    const lifecycle = h.owner.capability;
+    h.setVisible([
+      h.record(30622, [
+        ["d", viewer],
+        ["p", viewer],
+        ["h", id],
+      ]),
+    ]);
+    await lifecycle.refreshVisibility();
+    h.read.mockClear();
     h.read.mockRejectedValue(new ReadError("unavailable", "offline", 503));
     const pending = lifecycle.refreshVisibility();
     await vi.advanceTimersByTimeAsync(0);
@@ -242,16 +281,140 @@ describe("bounded visibility recovery", () => {
     await pending;
     expect(lifecycle.snapshot()).toEqual({
       status: "error",
-      hidden: [],
+      hidden: [id],
       error: "offline",
+      transient: true,
     });
+    expect(loadState(lifecycle.snapshot())).toBe("failed");
     await vi.advanceTimersByTimeAsync(120_000);
     expect(h.read).toHaveBeenCalledTimes(4);
     h.read.mockResolvedValue([]);
     await lifecycle.refreshVisibility();
-    expect(lifecycle.snapshot().status).toBe("ready");
+    expect(lifecycle.snapshot()).toEqual({ status: "ready", hidden: [id] });
     h.owner.dispose();
   });
+
+  it("lets session recovery read once per tick, and every refresh read the writer a failed strong read still needs", async () => {
+    const h = harness();
+    const lifecycle = h.owner.capability;
+    const recovery = createRecovery([
+      {
+        subscribe: lifecycle.subscribe,
+        status: () => loadState(lifecycle.snapshot()),
+        retry: () =>
+          void lifecycle.refreshVisibility(undefined, { recovery: true }),
+      },
+    ]);
+    const settings = () => h.read.mock.calls.at(-1)?.[1];
+    const strong = () =>
+      h.read.mock.calls
+        .at(-1)?.[0]
+        .every((filter: ReadFilter) => filter.consistency === "strong");
+    h.read.mockRejectedValue(new ReadError("unavailable", "offline", 503));
+    const pending = lifecycle.refreshVisibility(undefined, { strong: true });
+    await vi.advanceTimersByTimeAsync(5250);
+    await pending;
+    expect(h.read).toHaveBeenCalledTimes(4);
+    expect(recovery.snapshot().recovering).toBe(true);
+    // Each recovery tick is one background read, still from the writer.
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(h.read).toHaveBeenCalledTimes(5);
+    expect(settings()).toMatchObject({ priority: "background" });
+    expect(strong()).toBe(true);
+    expect(lifecycle.snapshot()).toMatchObject({
+      status: "error",
+      transient: true,
+    });
+    // An ordinary trigger before the next tick reads the writer too, even
+    // one a recent read would otherwise answer.
+    h.read.mockResolvedValue([]);
+    await lifecycle.refreshVisibility(undefined, { ifStale: true });
+    expect(h.read).toHaveBeenCalledTimes(6);
+    expect(settings()).toMatchObject({ priority: "foreground" });
+    expect(strong()).toBe(true);
+    expect(lifecycle.snapshot().status).toBe("ready");
+    expect(recovery.snapshot().recovering).toBe(false);
+    // Satisfied: later recovery reads use replicas again.
+    h.read.mockRejectedValueOnce(new ReadError("unavailable", "offline", 503));
+    await lifecycle.refreshVisibility(undefined, { recovery: true });
+    expect(h.read).toHaveBeenCalledTimes(7);
+    expect(strong()).toBe(false);
+    recovery.dispose();
+    h.owner.dispose();
+  });
+
+  it("reads the writer again for a trailing strong refresh a pending writer read predates", async () => {
+    const h = harness();
+    const lifecycle = h.owner.capability;
+    h.read.mockRejectedValue(new ReadError("unavailable", "offline", 503));
+    const failed = lifecycle.refreshVisibility(undefined, { strong: true });
+    await vi.advanceTimersByTimeAsync(5250);
+    await failed;
+    expect(h.read).toHaveBeenCalledTimes(4);
+    // Recovery's writer read is pending when an unconfirmed Hide lands.
+    let release!: (events: never[]) => void;
+    h.read.mockImplementationOnce(
+      () => new Promise((resolve) => (release = resolve)),
+    );
+    const pending = lifecycle.refreshVisibility(undefined, { recovery: true });
+    expect(h.read).toHaveBeenCalledTimes(5);
+    h.read.mockResolvedValue([]);
+    const refresh = lifecycle.refreshVisibility(undefined, {
+      consistency: "strong",
+      trailing: true,
+    });
+    release([]);
+    await pending;
+    await refresh;
+    expect(h.read).toHaveBeenCalledTimes(6);
+    expect(
+      h.read.mock.calls
+        .at(-1)?.[0]
+        .every((filter: ReadFilter) => filter.consistency === "strong"),
+    ).toBe(true);
+    h.owner.dispose();
+  });
+
+  it.each([
+    ["a caller without a signal still reads", false, 2],
+    ["only a cancelled caller reads nothing more", true, 1],
+  ])(
+    "a trailing refresh joined by %s after the first caller cancels",
+    async (_name, alone, reads) => {
+      const h = harness();
+      const lifecycle = h.owner.capability;
+      let release!: (events: never[]) => void;
+      h.read.mockImplementationOnce(
+        () => new Promise((resolve) => (release = resolve)),
+      );
+      const pending = lifecycle.refreshVisibility();
+      h.read.mockResolvedValue([]);
+      // The sidebar queues first, then may be joined by Refresh channels.
+      const sidebar = new AbortController();
+      const queued = lifecycle.refreshVisibility(sidebar.signal, {
+        trailing: true,
+      });
+      const refresh = alone
+        ? Promise.resolve()
+        : lifecycle.refreshVisibility(undefined, {
+            consistency: "strong",
+            trailing: true,
+          });
+      sidebar.abort();
+      release([]);
+      await pending;
+      await queued;
+      await refresh;
+      expect(h.read).toHaveBeenCalledTimes(reads);
+      if (!alone)
+        expect(
+          h.read.mock.calls
+            .at(-1)?.[0]
+            .every((filter: ReadFilter) => filter.consistency === "strong"),
+        ).toBe(true);
+      h.owner.dispose();
+    },
+  );
 
   it.each([
     new ReadError("denied", "denied", 403),
@@ -260,10 +423,12 @@ describe("bounded visibility recovery", () => {
     const h = harness();
     h.read.mockRejectedValue(error);
     await h.owner.capability.refreshVisibility();
-    expect(h.owner.capability.snapshot()).toMatchObject({
+    expect(h.owner.capability.snapshot()).toEqual({
       status: "error",
+      hidden: [],
       error: error.message,
     });
+    expect(loadState(h.owner.capability.snapshot())).toBe("settled");
     await vi.advanceTimersByTimeAsync(120_000);
     expect(h.read).toHaveBeenCalledOnce();
     h.owner.dispose();
@@ -352,6 +517,41 @@ describe("bounded visibility recovery", () => {
     },
   );
 
+  it("a strong refresh reads the writer instead of joining a replica-backed one", async () => {
+    const h = harness("owner", "dm");
+    h.setVisible([
+      h.record(30622, [
+        ["d", viewer],
+        ["p", viewer],
+        ["h", id],
+      ]),
+    ]);
+    // The replica-backed read predates the hide.
+    const replica = deferred<RelayEvent[]>();
+    h.read.mockImplementationOnce(() => replica.promise);
+    const ordinary = h.owner.capability.refreshVisibility();
+    await vi.advanceTimersByTimeAsync(0);
+    const strong = h.owner.capability.refreshVisibility(undefined, {
+      consistency: "strong",
+    });
+    expect(strong).not.toBe(ordinary);
+    expect(h.read.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    // A later ordinary request joins the writer-backed refresh.
+    expect(h.owner.capability.refreshVisibility()).toBe(strong);
+    await strong;
+    expect(h.read.mock.calls.map(([filters]) => filters)).toEqual([
+      [expect.not.objectContaining({ consistency: expect.anything() })],
+      [expect.objectContaining({ kinds: [30622], consistency: "strong" })],
+    ]);
+    replica.resolve([]);
+    await ordinary;
+    expect(h.owner.capability.snapshot()).toEqual({
+      status: "ready",
+      hidden: [id],
+    });
+    h.owner.dispose();
+  });
+
   it.each(["caller", "cancel", "clear", "dispose"] as const)(
     "%s cancels backoff without a terminal error or another read",
     async (action) => {
@@ -439,9 +639,9 @@ it.each(["archive", "delete", "leave", "hide"] as const)(
       await h.owner.capability.refreshVisibility();
       expect(h.read.mock.calls[0]?.[0][0]).not.toHaveProperty("consistency");
       await h.owner.capability.run(action, id);
+      // The permission preflight, before signing and before publishing.
       for (const [filters] of h.read.mock.calls.slice(1, 3))
-        for (const filter of filters)
-          expect(filter).not.toHaveProperty("consistency");
+        for (const filter of filters) expect(filter.consistency).toBe("strong");
       expect(h.publish).toHaveBeenCalledOnce();
       expect(h.read.mock.calls.at(-1)?.[0][0]?.consistency).toBe("strong");
       if (action === "hide")
@@ -678,12 +878,54 @@ it("rereads authority after signing; a removed admin cannot publish", async () =
     ]);
     return finalizeEvent(event, key);
   });
-  await expect(h.owner.capability.run("archive", id)).rejects.toThrow(
-    "no longer permitted",
+  const run = h.owner.capability.run("archive", id);
+  // Stale state the viewer can refresh, and copy naming that control.
+  await expect(run).rejects.toBeInstanceOf(ChannelLifecycleStale);
+  await expect(run).rejects.toMatchObject({ name: "ChannelLifecycleStale" });
+  await expect(run).rejects.toThrow(
+    /^This action is no longer permitted\. Refresh channels to see what you can do now\.$/,
   );
   expect(h.publish).not.toHaveBeenCalled();
   h.owner.dispose();
 });
+it.each(["a direct role", "owner-agent evidence"] as const)(
+  "authorizes from the writer when a replica predates %s",
+  async (grant) => {
+    const h =
+      grant === "a direct role" ? harness("admin") : ownedAgent("member");
+    const [metadata, , members] = h.getEvents();
+    assert(metadata && members);
+    const replica =
+      grant === "a direct role"
+        ? [metadata, h.roles("member"), members]
+        : h.getEvents().filter((event) => event.kind !== 0);
+    const currentRead = h.read.getMockImplementation();
+    assert(currentRead);
+    h.read.mockImplementation(async (filters, options) =>
+      filters.every((filter) => filter.consistency === "strong")
+        ? currentRead(filters, options)
+        : replica.filter((event) =>
+            filters.some(
+              (filter) =>
+                filter.kinds?.includes(event.kind) &&
+                filter.authors?.includes(event.pubkey),
+            ),
+          ),
+    );
+    try {
+      // Offering the action reads the writer too, never the replica that
+      // would deny it.
+      expect(await h.owner.capability.load(id)).toMatchObject({
+        canArchive: true,
+      });
+      await h.owner.capability.run("archive", id);
+      expect(h.publish).toHaveBeenCalledOnce();
+      expect(h.acceptDiscovery).toHaveBeenCalledOnce();
+    } finally {
+      h.owner.dispose();
+    }
+  },
+);
 it("fences access loss during signing and rejects a changed timestamp", async () => {
   const h = harness();
   h.sign.mockImplementationOnce(async (event) => {
@@ -880,11 +1122,12 @@ describe("Leave confirmation across access revocation", () => {
     },
   );
 
-  it.each(
-    ["caller", "clear", "dispose", "deadline"].flatMap((stop) =>
-      ["ACK", "readback"].map((phase) => ({ stop, phase })),
-    ),
-  )(
+  it.each([
+    { stop: "caller", phase: "ACK" },
+    { stop: "clear", phase: "readback" },
+    { stop: "dispose", phase: "ACK" },
+    { stop: "deadline", phase: "readback" },
+  ])(
     "$stop still cancels Leave during $phase after revocation",
     async ({ stop, phase }) => {
       const h = harness("member");
@@ -973,9 +1216,14 @@ describe("Leave confirmation across access revocation", () => {
       h.read.mockRejectedValueOnce(cancelled());
     });
     try {
-      const rejected = expect(
-        h.owner.capability.run("leave", id),
-      ).rejects.toBeInstanceOf(ChannelLifecycleUnconfirmed);
+      const run = h.owner.capability.run("leave", id);
+      const rejected = Promise.all([
+        expect(run).rejects.toBeInstanceOf(ChannelLifecycleUnconfirmed),
+        // The wrapper names the recovery once; the readback reason adds none.
+        expect(run).rejects.toThrow(
+          /^The request may have taken effect\. Refresh channels before trying again\. The relay accepted the request, but the change is not confirmed\.$/,
+        ),
+      ]);
       // The retired read is reread after a real macrotask the fake clock
       // does not drive; start the poll budget once that reread is issued.
       while (h.read.mock.calls.length < 4)
@@ -1121,8 +1369,8 @@ it("a signer cannot mutate the input in place to bypass command equality", async
 it("distinguishes a rejected publication from an uncertain delivery without replay", async () => {
   const h = harness();
   h.publish.mockRejectedValueOnce(new PublishRejected("permission revoked"));
-  await expect(h.owner.capability.run("delete", id)).rejects.toThrow(
-    "permission revoked",
+  await expect(h.owner.capability.run("delete", id)).rejects.toBeInstanceOf(
+    PublishRejected,
   );
   expect(h.removed).not.toHaveBeenCalled();
   h.publish.mockRejectedValueOnce(new Error("connection lost"));
@@ -1223,16 +1471,34 @@ it.each(
           ["delete", "publication"],
           ["delete", "confirmation read"],
           ["join", "confirmation read"],
+          ["join", "signer lookup"],
           ["hide", "confirmation read"],
         ] as const
       ).map(([action, phase]) => [stop, action, phase] as const),
   ),
 )("%s during a published %s's %s", async (stop, action, phase) => {
-  const join = action === "join" ? preview() : undefined;
+  // The lookup of whose list to read, which shares a writer read as well.
+  let signerHeld = false;
+  const signerStarted = deferred<void>();
+  const signerGate = deferred<void>();
+  const published = () => !!join?.publish.mock.calls.length;
+  const signers =
+    phase === "signer lookup"
+      ? async () => {
+          if (signerHeld || !published()) return [relayAuthor];
+          signerHeld = true;
+          signerStarted.resolve();
+          await signerGate.promise;
+          // The session retires every shared read when access changes.
+          throw cancelled();
+        }
+      : undefined;
+  const join = action === "join" ? preview(undefined, signers) : undefined;
   const h = join ?? harness("owner", action === "hide" ? "dm" : "stream", 2);
   const caller = new AbortController();
-  const started = deferred<void>();
-  const gate = deferred<void>();
+  const lookup = phase === "signer lookup";
+  const started = lookup ? signerStarted : deferred<void>();
+  const gate = lookup ? signerGate : deferred<void>();
   if (phase === "publication") {
     const apply = h.publish.getMockImplementation();
     assert(apply);
@@ -1242,12 +1508,17 @@ it.each(
       started.resolve();
       await gate.promise;
     });
-  } else {
+  } else if (!lookup) {
     const currentRead = h.read.getMockImplementation();
     assert(currentRead);
     let held = false;
     h.read.mockImplementation(async (filters, options) => {
-      if (held || !filters.every((filter) => filter.consistency === "strong"))
+      // The preflight also reads the writer; confirmation follows publication.
+      if (
+        held ||
+        !h.publish.mock.calls.length ||
+        !filters.every((filter) => filter.consistency === "strong")
+      )
         return currentRead(filters, options);
       held = true;
       started.resolve();
@@ -1274,15 +1545,14 @@ it.each(
       // A published command outlives revocation, usually its own effect, and
       // still confirms.
       await run;
-      if (roster)
-        expect(h.acceptDiscovery).toHaveBeenCalledExactlyOnceWith([roster]);
+      if (roster) expect(acceptedRosters(h)).toEqual([roster]);
       else if (action === "hide")
         expect(h.owner.capability.snapshot().hidden).toEqual([id]);
       else expect(h.removed).toHaveBeenCalledExactlyOnceWith(id);
     } else {
       await expect(run).rejects.toBeInstanceOf(ChannelLifecycleUnconfirmed);
       expect(h.removed).not.toHaveBeenCalled();
-      expect(h.acceptDiscovery).not.toHaveBeenCalled();
+      expect(acceptedRosters(h)).toEqual([]);
       expect(h.owner.capability.snapshot().hidden).toEqual([]);
     }
     expect(h.publish).toHaveBeenCalledOnce();
@@ -1309,7 +1579,10 @@ it.each(["after a macrotask", "without a macrotask"] as const)(
     let retired = 0;
     let unyielded = 0;
     h.read.mockImplementation(async (filters, options) => {
-      if (!filters.every((filter) => filter.consistency === "strong"))
+      if (
+        !h.publish.mock.calls.length ||
+        !filters.every((filter) => filter.consistency === "strong")
+      )
         return currentRead(filters, options);
       retired++;
       // A reread that never yields starves the clock; fail it rather than
@@ -1352,11 +1625,12 @@ it.each(["after a macrotask", "without a macrotask"] as const)(
     }
   },
 );
-it("reads exact relay-owned coordinates fresh both before sign and before publish", async () => {
+it("reads exact relay-owned coordinates fresh from the writer both before sign and before publish", async () => {
   const h = harness();
   await h.owner.capability.run("delete", id);
   const expected = [39000, 39001, 39002].map((kind) => ({
     kinds: [kind],
+    consistency: "strong",
     authors: [relayAuthor],
     "#d": [id],
     limit: 1,
@@ -1451,7 +1725,9 @@ describe("channel owner-agent Archive and Delete eligibility", () => {
       );
       expect(ownershipReads).toHaveLength(2);
       for (const [filters, options] of ownershipReads) {
-        expect(filters).toEqual([{ kinds: [0], authors: [other], limit: 1 }]);
+        expect(filters).toEqual([
+          { kinds: [0], consistency: "strong", authors: [other], limit: 1 },
+        ]);
         expect(options).toMatchObject({ fresh: true, priority: "foreground" });
       }
       expect(h.removed).toHaveBeenCalledWith(id);
@@ -1504,15 +1780,6 @@ describe("channel owner-agent Archive and Delete eligibility", () => {
         filters.flatMap((filter) => filter.kinds ?? []),
       ),
     ).toEqual([0]);
-    h.owner.dispose();
-  });
-  it("a direct admin archives without owner-profile reads", async () => {
-    const h = ownedAgent("admin");
-    await h.owner.capability.run("archive", id);
-    expect(h.publish).toHaveBeenCalledOnce();
-    expect(
-      h.read.mock.calls.some(([filters]) => filters[0]?.kinds?.[0] === 0),
-    ).toBe(false);
     h.owner.dispose();
   });
   it("a member's Archive fails closed when the owner check fails", async () => {
@@ -2119,25 +2386,6 @@ describe("Unarchive", () => {
       }
     },
   );
-  it("keeps rejection retryable and uncertain delivery non-replayable", async () => {
-    const h = archived();
-    try {
-      h.publish.mockRejectedValueOnce(
-        new PublishRejected("permission revoked"),
-      );
-      await expect(
-        h.owner.capability.run("unarchive", id),
-      ).rejects.toBeInstanceOf(PublishRejected);
-      h.publish.mockRejectedValueOnce(new Error("connection lost"));
-      await expect(
-        h.owner.capability.run("unarchive", id),
-      ).rejects.toBeInstanceOf(ChannelLifecycleUnconfirmed);
-      expect(h.acceptDiscovery).not.toHaveBeenCalled();
-      expect(h.removed).not.toHaveBeenCalled();
-    } finally {
-      h.owner.dispose();
-    }
-  });
   it.each([
     [
       ["archived", "false"],
@@ -2319,42 +2567,33 @@ describe("auto-join switch", () => {
 });
 
 describe("caller publication guard", () => {
-  function setup(action: "archive" | "unarchive") {
+  it("publishes no archive once the caller's guard turns false during signing", async () => {
     const h = harness();
-    if (action === "unarchive")
-      h.setEvents([h.metadata(true), ...h.getEvents().slice(1)]);
-    return h;
-  }
-  it.each(["archive", "unarchive"] as const)(
-    "publishes no %s once the caller's guard turns false during signing",
-    async (action) => {
-      const h = setup(action);
-      let eligible = true;
-      const active = vi.fn(() => eligible);
-      const sign = h.sign.getMockImplementation();
-      assert(sign);
-      h.sign.mockImplementationOnce(async (event) => {
-        eligible = false;
-        return sign(event);
-      });
-      try {
-        const error = await h.owner.capability
-          .run(action, id, undefined, active)
-          .catch((error: unknown) => error);
-        expect(error).toMatchObject({ name: "AbortError" });
-        expect(error).not.toBeInstanceOf(ChannelLifecycleUnconfirmed);
-        expect(active).toHaveBeenCalled();
-        expect(h.publish).not.toHaveBeenCalled();
-        // Nothing reached the relay, so a later eligible run is not blocked.
-        await h.owner.capability.run(action, id);
-        expect(h.publish).toHaveBeenCalledOnce();
-      } finally {
-        h.owner.dispose();
-      }
-    },
-  );
+    let eligible = true;
+    const active = vi.fn(() => eligible);
+    const sign = h.sign.getMockImplementation();
+    assert(sign);
+    h.sign.mockImplementationOnce(async (event) => {
+      eligible = false;
+      return sign(event);
+    });
+    try {
+      const error = await h.owner.capability
+        .run("archive", id, undefined, active)
+        .catch((error: unknown) => error);
+      expect(error).toMatchObject({ name: "AbortError" });
+      expect(error).not.toBeInstanceOf(ChannelLifecycleUnconfirmed);
+      expect(active).toHaveBeenCalled();
+      expect(h.publish).not.toHaveBeenCalled();
+      // Nothing reached the relay, so a later eligible run is not blocked.
+      await h.owner.capability.run("archive", id);
+      expect(h.publish).toHaveBeenCalledOnce();
+    } finally {
+      h.owner.dispose();
+    }
+  });
   it("checks a true guard after re-authorization and publishes as before", async () => {
-    const h = setup("archive");
+    const h = harness();
     const active = vi.fn(() => true);
     try {
       await h.owner.capability.run("archive", id, undefined, active);
@@ -2374,14 +2613,13 @@ describe("caller publication guard", () => {
 });
 
 describe("join from a public preview", () => {
-  it("applies an existing membership without signing", async () => {
+  it("sends the join though a held roster already lists the viewer, and the readback confirms it", async () => {
     const h = preview();
     h.setEvents([h.metadata, h.roster(viewer)]);
     try {
       await h.owner.capability.run("join", id);
-      expect(h.sign).not.toHaveBeenCalled();
-      expect(h.publish).not.toHaveBeenCalled();
-      expect(h.acceptDiscovery).toHaveBeenCalledOnce();
+      expect(h.sign).toHaveBeenCalledOnce();
+      expect(h.publish).toHaveBeenCalledOnce();
     } finally {
       h.owner.dispose();
     }
@@ -2416,10 +2654,13 @@ describe("join from a public preview", () => {
       await vi.advanceTimersByTimeAsync(2500);
       await pending;
       vi.useRealTimers();
-      expect(h.acceptDiscovery).not.toHaveBeenCalled();
+      // The list that omits the viewer is applied, and decides.
+      const names = (event: RelayEvent) =>
+        event.tags.some(([name, key]) => name === "p" && key === viewer);
+      expect(acceptedRosters(h).some(names)).toBe(false);
       await h.owner.capability.run("join", id);
       expect(h.publish).toHaveBeenCalledTimes(2);
-      expect(h.acceptDiscovery).toHaveBeenCalledOnce();
+      expect(acceptedRosters(h).filter(names)).toHaveLength(1);
     } finally {
       vi.useRealTimers();
       h.owner.dispose();

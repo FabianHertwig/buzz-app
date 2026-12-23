@@ -121,16 +121,7 @@ it.skipIf(!binary)(
     const url = `http://127.0.0.1:${address.port}`;
     let stderr = "",
       stdout = "";
-    const nativeSpawn: Spawn = async (id, options = {}) => {
-      if (id === "platform") {
-        options.onStdout?.("Darwin arm64\n");
-        return {
-          write: async () => {},
-          end: async () => {},
-          kill: async () => {},
-          exited: Promise.resolve(0),
-        };
-      }
+    const nativeSpawn: Spawn = async (_id, options = {}) => {
       const env = { ...process.env };
       for (const [key, value] of Object.entries(options.env ?? {})) {
         if (value === null) delete env[key];
@@ -175,6 +166,7 @@ it.skipIf(!binary)(
     };
     let optionalHookCalls = 0;
     const launch = {
+      platform: async () => "Darwin arm64",
       hook: async () => {
         optionalHookCalls++;
         return {};

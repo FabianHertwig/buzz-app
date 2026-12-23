@@ -1,5 +1,6 @@
 import { hostComposerProvenance } from "../messages/mention-draft";
 import { ActivityIndicatorPresentation } from "./typing-presentation";
+import { conversationKindOf } from "./conversation-kind";
 import {
   createContext,
   useCallback,
@@ -25,9 +26,12 @@ import {
   MessageManagementStatus,
 } from "../messages/MessageManagement";
 import { MediaReviewViewer } from "../messages/MediaReviewViewer";
+import { ForwardMessageProvider } from "../messages/ForwardMessage";
 import { ThreadPanel, type ThreadPanelProps } from "../messages/ThreadPanel";
+import type { Navigation } from "../navigation/controller";
 import { ComposerScopeProvider } from "../messages/composer-overlay";
 import { useListedChannel } from "../relay/listed-channel";
+import type { ConversationKind } from "./contracts";
 import { ownSolo } from "../solo/labels";
 import { useSoloHasPeople } from "../solo/people";
 import {
@@ -45,6 +49,9 @@ type Conversation = Pick<
   ConversationInteractions & {
     soloConversation: boolean;
     ownSoloConversation: boolean;
+    /** For details policies, from the same relay-confirmed channel; unset
+     * until its type is known. */
+    conversationKind: ConversationKind | undefined;
   };
 type Shared = keyof Conversation;
 /** Pages supply only their own policy, and may relabel the channel. */
@@ -127,6 +134,10 @@ type ChannelProps = Pick<Conversation, "session" | "scope" | "extensions"> & {
 } & (
     | {
         interactions: ConversationInteractions;
+        /** Enables conversation-level message actions such as forwarding. */
+        navigation?: Navigation | undefined;
+        /** True for the page-level workspace that renders action dialogs. */
+        renderDialogs?: boolean | undefined;
         /** The page owns when a review opens and retires. */
         mediaReview?: MediaReview | undefined;
         host?: undefined;
@@ -136,14 +147,45 @@ type ChannelProps = Pick<Conversation, "session" | "scope" | "extensions"> & {
         host: ConversationHostServices;
         /** Overlays belong to one thread; recovery spans the channel. */
         threadId?: string | undefined;
+        navigation?: undefined;
+        renderDialogs?: undefined;
         interactions?: undefined;
         mediaReview?: undefined;
       }
   );
 
+/** Shared message-action providers for every conversation surface. Add new
+ * conversation-scoped menu action providers here so Channels, Activity, Bestie
+ * and embedded conversations stay in parity. */
+export function ConversationActionProviders({
+  session,
+  scope,
+  navigation,
+  extensions,
+  renderDialogs = false,
+  children,
+}: Pick<Conversation, "session" | "scope" | "extensions"> & {
+  navigation?: Navigation | undefined;
+  renderDialogs?: boolean | undefined;
+  children: ReactNode;
+}) {
+  return (
+    <ForwardMessageProvider
+      session={session}
+      scope={scope}
+      navigation={navigation}
+      extensions={extensions}
+      renderDialog={renderDialogs}
+    >
+      {children}
+    </ForwardMessageProvider>
+  );
+}
+
 /** One channel's editing recovery, visit and interactions for every reader in it. */
 export function ConversationChannel(props: ChannelProps) {
   const { session, scope, extensions, channel, active, children } = props;
+  const navigation = props.host ? props.host.navigation : props.navigation;
   const channelName = props.channelName ?? channel?.name ?? "";
   // While the channel is open the profile cache keeps room for its whole roster
   // on top of its base; leaving gives the room back after a short hold. A
@@ -176,7 +218,15 @@ export function ConversationChannel(props: ChannelProps) {
       interactions={interactions}
       shown={active !== false}
     >
-      {children}
+      <ConversationActionProviders
+        session={session}
+        scope={scope}
+        navigation={navigation}
+        extensions={extensions}
+        renderDialogs={props.renderDialogs}
+      >
+        {children}
+      </ConversationActionProviders>
       {review && <ConversationMediaReview {...review} />}
     </Provider>
   );
@@ -230,6 +280,7 @@ function Provider({
 }) {
   const id = channel?.id;
   const soloConversation = channel?.channelType === "solo";
+  const conversationKind = conversationKindOf(channel?.channelType);
   const ownSoloConversation = ownSolo(channel, session.viewer);
   const value = useMemo(
     () =>
@@ -242,6 +293,7 @@ function Provider({
             channelName,
             soloConversation,
             ownSoloConversation,
+            conversationKind,
             onOpenLink,
             canOpenLink,
             onOpenMediaReview,
@@ -255,6 +307,7 @@ function Provider({
       channelName,
       soloConversation,
       ownSoloConversation,
+      conversationKind,
       onOpenLink,
       canOpenLink,
       onOpenMediaReview,
@@ -314,7 +367,11 @@ export function ConversationTimeline(
 }
 
 export function ConversationComposer(props: Own<MessageComposerProps>) {
-  const { onOpenMediaReview: _, ...shared } = useConversation();
+  const {
+    onOpenMediaReview: _,
+    conversationKind: _kind,
+    ...shared
+  } = useConversation();
   // Alone, a Solo chat addresses agents; shared, it is a conversation.
   const withPeople = useSoloHasPeople(
     shared.session,

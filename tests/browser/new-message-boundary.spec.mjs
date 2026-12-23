@@ -164,7 +164,7 @@ async function snapshotRetry(page) {
 
 appTest(
   "keeps the first unread boundary stable through reading and live appends",
-  async ({ page, app }, testInfo) => {
+  async ({ page, app }) => {
     await holdReadingFocus(page);
     const releaseSnapshot = await unavailableSnapshot(page, app);
     await open(page, app);
@@ -219,12 +219,6 @@ appTest(
     await reachEdge(page, -1);
     await settle(page);
     await page.mouse.move(0, 0);
-    const beforePath = testInfo.outputPath("boundary-before.png");
-    await history(page).screenshot({ path: beforePath });
-    await testInfo.attach("boundary-before.png", {
-      path: beforePath,
-      contentType: "image/png",
-    });
     const boundaryId = app.histories.get("primary/alpha")[0].id;
     await history(page)
       .locator(`[data-message-id="${boundaryId}"] p`)
@@ -297,12 +291,6 @@ appTest(
       boundaryRow.locator("xpath=..").locator("[data-day]"),
     ).toHaveCount(1);
     await expect(boundaryRow).toHaveAttribute("data-stack-next", "true");
-    const boundaryPath = testInfo.outputPath("t001-boundary.png");
-    await history(page).screenshot({ path: boundaryPath });
-    await testInfo.attach("t001-boundary.png", {
-      path: boundaryPath,
-      contentType: "image/png",
-    });
     const entryMessageBounds = await history(page)
       .locator(`[data-message-id="${boundaryId}"] [data-bubble]`)
       .boundingBox();
@@ -348,12 +336,6 @@ appTest(
     await expect(
       history(page).getByRole("group", { name: "Message actions" }).first(),
     ).toHaveCSS("opacity", "0");
-    const afterPath = testInfo.outputPath("boundary-after.png");
-    await history(page).screenshot({ path: afterPath });
-    await testInfo.attach("boundary-after.png", {
-      path: afterPath,
-      contentType: "image/png",
-    });
 
     const targetId = await messageAfter(separator(page));
     expect(targetId).toBe(boundaryId);
@@ -421,12 +403,6 @@ appTest(
       labelBounds.y + labelBounds.height,
       "the boundary label clears the first unread message bubble",
     ).toBeLessThanOrEqual(messageBounds.y);
-    const revisitPath = testInfo.outputPath("boundary-revisit-grouped.png");
-    await history(page).screenshot({ path: revisitPath });
-    await testInfo.attach("boundary-revisit-grouped.png", {
-      path: revisitPath,
-      contentType: "image/png",
-    });
 
     await reachEdge(page, 1);
     await upper(page);
@@ -474,12 +450,6 @@ appTest(
     expect(bounds.y + bounds.height).toBeLessThanOrEqual(
       viewport.y + viewport.height,
     );
-    const narrowPath = testInfo.outputPath("boundary-narrow-dark.png");
-    await history(page).screenshot({ path: narrowPath });
-    await testInfo.attach("boundary-narrow-dark.png", {
-      path: narrowPath,
-      contentType: "image/png",
-    });
 
     await page.evaluate(() => {
       document.documentElement.dataset.colorMode = "light";
@@ -613,11 +583,7 @@ appTest.describe("history longer than one page", () => {
       // Read to the bottom: the channel catch-up read covers every seeded row.
       await reachEdge(page, 1);
       await composer(page).focus();
-      await expect
-        .poll(
-          async () => (await readJournal(page))?.state.frontiers["alpha"] ?? 0,
-        )
-        .toBeGreaterThanOrEqual(seeded.at(-1).created_at);
+      await readThrough(page, app, "alpha");
 
       await page.getByRole("button", { name: /^Beta/ }).click();
       await expect(
@@ -659,15 +625,10 @@ appTest.describe("history longer than one page", () => {
   appTest(
     "marks messages that arrive while the window is away from an open channel",
     async ({ page, app }) => {
-      const seeded = app.histories.get("primary/alpha");
       await open(page, app);
       await reachEdge(page, 1);
       await composer(page).focus();
-      await expect
-        .poll(
-          async () => (await readJournal(page))?.state.frontiers["alpha"] ?? 0,
-        )
-        .toBeGreaterThanOrEqual(seeded.at(-1).created_at);
+      await readThrough(page, app, "alpha");
       await expect(separator(page)).toHaveCount(0);
 
       // The app stays on Alpha while another app has the window's focus.
@@ -713,6 +674,14 @@ const fiveChannels = {
   channelNames: { gamma: "Gamma", delta: "Delta", epsilon: "Epsilon" },
   historyCounts: { alpha: 15, beta: 15, gamma: 5, delta: 5, epsilon: 5 },
 };
+// Wait until the channel's catch-up read frontier covers its newest row.
+const readThrough = async (page, app, channel) => {
+  await expect
+    .poll(async () => (await readJournal(page))?.state.frontiers[channel] ?? 0)
+    .toBeGreaterThanOrEqual(
+      app.histories.get(`primary/${channel}`).at(-1).created_at,
+    );
+};
 const go = async (page, name) => {
   await page.getByRole("button", { name: new RegExp(`^${name}`) }).click();
   await expect(
@@ -726,11 +695,18 @@ const read = async (page, app, name) => {
   await page
     .getByRole("textbox", { name: `Message #${name}`, exact: true })
     .focus();
-  await expect
-    .poll(async () => (await readJournal(page))?.state.frontiers[channel] ?? 0)
-    .toBeGreaterThanOrEqual(
-      app.histories.get(`primary/${channel}`).at(-1).created_at,
-    );
+  await readThrough(page, app, channel);
+};
+// Back to Alpha, and wait for Alpha's own catch-up read only. That read lands
+// after Alpha's dwell, and a visit settles with no line when any read intent
+// is saved after it begins. So a read still in flight when Beta is opened, or
+// one replayed after a reload, would settle Beta's visit early. Beta would
+// then be read before the boundary these tests wait for. This guards nothing
+// else: a later step that reads another channel needs its own wait.
+const returnToAlpha = async (page, app) => {
+  await go(page, "Alpha");
+  await settle(page);
+  await readThrough(page, app, "alpha");
 };
 const arrive = (app, channel, deliver) =>
   [1, 2, 3].map((index) =>
@@ -776,8 +752,7 @@ appTest.describe("a visit that begins before its first verified page", () => {
       await open(page, app);
       await go(page, "Beta");
       await read(page, app, "Beta");
-      await go(page, "Alpha");
-      await settle(page);
+      await returnToAlpha(page, app);
       // A full reload is a new app session: no window is loaded yet.
       await open(page, app);
       const arrivals = await arriveUnloaded(page, app);
@@ -826,15 +801,15 @@ appTest.describe("a visit that begins before its first verified page", () => {
 // callback runs after that frame's rendering, so a row moved by a later
 // measurement is seen where the reader saw it. Playwright's page clock fakes
 // the page's own requestAnimationFrame, so the journey keeps the native one.
-const startPaintLog = (page) =>
-  page.evaluate(() => {
+const startPaintLog = (page, channel) =>
+  page.evaluate((channelId) => {
     const log = { stop: false, frames: [] };
     const frame = () => {
       const channel = new MessageChannel();
       channel.port1.onmessage = () => {
         channel.port1.close();
         const scroller = document.querySelector(
-          '[aria-label="Channel message history"]',
+          `section[data-channel-timeline="${channelId}"]`,
         );
         if (!scroller) return;
         const bounds = scroller.getBoundingClientRect();
@@ -854,7 +829,7 @@ const startPaintLog = (page) =>
     };
     window.nativeFrame(frame);
     window.paintLog = log;
-  });
+  }, channel);
 const stopPaintLog = (page) =>
   page.evaluate(() => {
     window.paintLog.stop = true;
@@ -932,10 +907,9 @@ appTest.describe("a head read that outlasts the reading dwell", () => {
     await expect(separator(page)).toHaveCount(0);
   };
   // The hold ends with the read: the channel then reads itself as usual.
-  const expectRead = async (page, arrivals) => {
-    await expect
-      .poll(async () => (await readJournal(page))?.state.frontiers["beta"] ?? 0)
-      .toBeGreaterThanOrEqual(arrivals.at(-1).created_at);
+  const expectRead = async (page, app) => {
+    // Include any tail message delivered by the head read.
+    await readThrough(page, app, "beta");
     await expect(separator(page)).toHaveCount(1);
   };
 
@@ -951,8 +925,7 @@ appTest.describe("a head read that outlasts the reading dwell", () => {
     await open(page, app);
     await go(page, "Beta");
     await read(page, app, "Beta");
-    await go(page, "Alpha");
-    await settle(page);
+    await returnToAlpha(page, app);
     const arrivals = arrive(app, "beta", true);
     await expect
       .poll(() => unreadIn(page, "beta", arrivals))
@@ -964,7 +937,7 @@ appTest.describe("a head read that outlasts the reading dwell", () => {
       // Past the head's 60-second freshness lease. Only the wall clock
       // moves, and it returns before anything is signed with it.
       await page.clock.setSystemTime(Date.now() + 61_000);
-      await startPaintLog(page);
+      await startPaintLog(page, "beta");
       await go(page, "Beta");
       await head.reading;
       await page.clock.setSystemTime(Date.now());
@@ -978,7 +951,7 @@ appTest.describe("a head read that outlasts the reading dwell", () => {
       head.release();
     }
     await expectBoundaryAt(page, arrivals);
-    await expectRead(page, arrivals);
+    await expectRead(page, app);
     return arrivals;
   };
   const fromEnd = (page) =>
@@ -1058,8 +1031,7 @@ appTest.describe("a head read that outlasts the reading dwell", () => {
       await open(page, app);
       await go(page, "Beta");
       await read(page, app, "Beta");
-      await go(page, "Alpha");
-      await settle(page);
+      await returnToAlpha(page, app);
       // A full reload is a new app session: no window is loaded yet.
       await open(page, app);
       const arrivals = await arriveUnloaded(page, app);
@@ -1079,7 +1051,7 @@ appTest.describe("a head read that outlasts the reading dwell", () => {
         head.release();
       }
       await expectBoundaryAt(page, arrivals);
-      await expectRead(page, arrivals);
+      await expectRead(page, app);
     },
   );
 });

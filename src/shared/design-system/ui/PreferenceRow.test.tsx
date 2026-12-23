@@ -129,3 +129,57 @@ it("keeps a busy switch focusable without changing its value", async () => {
   expect(change).not.toHaveBeenCalled();
   expect(control).toBeChecked();
 });
+
+it("renders a whole-row action button when onClick is provided, including danger tone and loading state", async () => {
+  const user = userEvent.setup();
+  const click = vi.fn();
+  const { rerender } = render(
+    <PreferenceRow
+      icon={<svg role="img" aria-label="Trash" />}
+      title="Delete channel"
+      tone="danger"
+      onClick={click}
+    />,
+  );
+  const button = screen.getByRole("button", { name: "Delete channel" });
+  expect(button).toHaveAttribute("data-tone", "danger");
+  expect(screen.queryByRole("img")).not.toBeInTheDocument();
+  await user.click(button);
+  expect(click).toHaveBeenCalledTimes(1);
+
+  rerender(
+    <PreferenceRow
+      title="Duration"
+      aria-label="Edit duration"
+      loading
+      onClick={click}
+    />,
+  );
+  const loadingButton = screen.getByRole("button", { name: "Edit duration" });
+  expect(loadingButton).toBeDisabled();
+  expect(loadingButton).toHaveAttribute("aria-busy", "true");
+  await user.click(loadingButton);
+  expect(click).toHaveBeenCalledTimes(1);
+});
+
+it("merges SwitchPreferenceRow feedback into aria-describedby alongside description", () => {
+  render(
+    <SwitchPreferenceRow
+      label="Starter channel"
+      description="New members join automatically."
+      aria-describedby="starter-error"
+      feedback={
+        <p id="starter-error" role="alert">
+          Not sent.
+        </p>
+      }
+      checked={false}
+      onCheckedChange={() => {}}
+    />,
+  );
+  const control = screen.getByRole("switch", { name: "Starter channel" });
+  expect(control).toHaveAccessibleDescription(
+    "New members join automatically. Not sent.",
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent("Not sent.");
+});

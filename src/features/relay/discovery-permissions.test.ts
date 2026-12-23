@@ -70,7 +70,11 @@ it("keeps a guest joined and readable across admission-default changes until exp
   expect(state.canParticipate(id)).toBe(true);
   expect(state.canWrite(id)).toBe(false);
   expect(state.suspend(id)).toBe(false);
+  // Unchanged signed state reads as the same summary; new metadata does not.
+  const guest = state.get(id);
+  expect(state.get(id)).toBe(guest);
   state.accept(details("member", 20));
+  expect(state.get(id)).not.toBe(guest);
   expect(state.get(id)).toMatchObject({
     viewerRole: "guest",
     joinRole: "member",
@@ -131,7 +135,7 @@ it.each(["guest", "member"])(
     const fresh = eventDto(publicMetadata);
     expect(fresh).not.toBe(publicMetadata);
     expect(fresh.id).toBe(publicMetadata.id);
-    state.resume(id, fresh);
+    state.resumeAccepted(id, [fresh]);
     expect(state.canAccess(id)).toBe(true);
     expect(state.canParticipate(id)).toBe(false);
     expect(state.canWrite(id)).toBe(false);
@@ -141,21 +145,20 @@ it.each(["guest", "member"])(
       metadata(relay, id, "Private", 20, [["private"], ["t", "stream"]]),
     );
     expect(state.canAccess(id)).toBe(false);
-    state.resume(id, publicMetadata); // An older public snapshot cannot reopen it.
+    state.resumeAccepted(id, [publicMetadata]); // An older public snapshot cannot reopen it.
     expect(state.canAccess(id)).toBe(false);
-    state.resume(
-      id,
+    state.resumeAccepted(id, [
       metadata(viewer, id, "Forged", 30, [["public"], ["t", "stream"]]),
-    );
+    ]);
     expect(state.canAccess(id)).toBe(false);
     const reopened = details("guest", 30);
     state.accept(reopened);
-    state.resume(id, reopened);
+    state.resumeAccepted(id, [reopened]);
     expect(state.canAccess(id)).toBe(true);
     expect(state.canParticipate(id)).toBe(false);
     state.deny(id);
     expect(state.canAccess(id)).toBe(false);
-    state.resume(id, reopened);
+    state.resumeAccepted(id, [reopened]);
     state.denyAll();
     expect(state.canAccess(id)).toBe(false);
     state.accept(roster("member", 40));
@@ -181,7 +184,7 @@ it("does not grant writing through a contradictory duplicate guest entry", () =>
   expect(state.canWrite(id)).toBe(false);
 });
 
-it("reads a roster once across gets and afresh when it is replaced", () => {
+it("uses the newest signed roster for membership and roles", () => {
   const state = new DiscoveryState(viewer.pubkey, relay.pubkey);
   state.accept(details("member", 10));
   state.accept(roster("member", 10));
@@ -205,6 +208,28 @@ it("reads a roster once across gets and afresh when it is replaced", () => {
     members: [viewer.pubkey, other].sort(),
     viewerRole: "admin",
   });
+  expect(state.canWrite(id)).toBe(true);
+
+  state.accept(
+    signed(relay, {
+      kind: 39002,
+      content: "",
+      created_at: 30,
+      tags: [
+        ["d", id],
+        ["p", other, "", "member"],
+      ],
+    }),
+  );
+  state.accept(roster("member", 10));
+  expect(state.canAccess(id)).toBe(false);
+  expect(state.canParticipate(id)).toBe(false);
+  expect(state.canWrite(id)).toBe(false);
+  expect(state.get(id)).toBeUndefined();
+
+  state.accept(roster("member", 40));
+  expect(state.canWrite(id)).toBe(true);
+  expect(state.get(id)?.viewerMembership?.joined).toBe(true);
 });
 
 it("lists roster owners from the signed role hints", () => {

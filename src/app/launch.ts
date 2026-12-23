@@ -22,6 +22,8 @@ declare global {
     __buzzStartup?: Readonly<{
       failed(error: unknown, detail?: string): void;
       started(): void;
+      /** The web engine lacks an API Buzz needs; launch-init.js says so. */
+      unsupported: boolean;
     }>;
   }
 }
@@ -34,6 +36,10 @@ export function showStartupFailure(error: unknown, detail?: string) {
   console.error("Buzz could not start or continue", error);
   window.__buzzStartup?.failed(error, detail);
 }
+
+/** True when public/launch-init.js found the web engine too old for Buzz and
+ * shows that instead; the app must not start behind it. */
+export const startupUnsupported = () => !!window.__buzzStartup?.unsupported;
 
 /** React has the app: from here, its root reports what stops it, and other
  * uncaught errors leave the app running. */

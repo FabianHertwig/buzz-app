@@ -9,6 +9,7 @@ import {
   roster,
   scriptedTransport,
   signed,
+  verifyTestSignatures,
 } from "./testing";
 
 class Socket {
@@ -54,6 +55,7 @@ async function setup(singletons = false) {
         async (event) => signed(viewer, event),
         viewer.pubkey,
         callbacks,
+        verifyTestSignatures,
         () => socket as unknown as WebSocket,
       );
       // Cases asserting independent CLOSED scopes keep explicit singleton inputs;
@@ -396,6 +398,63 @@ it("purges a public nonmember after real CLOSED and omitted metadata, without a 
     h.owner.dispose();
   }
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("keeps a CLOSED public preview hidden when a lagging replica returns an older public version", async () => {
+  const h = await setup();
+  try {
+    const id = "open-one";
+    const version = (created_at: number) =>
+      signed(h.relay, {
+        kind: 39000,
+        content: "",
+        created_at,
+        tags: [["d", id], ["public"]],
+      });
+    const current = version(1700000200);
+    const older = version(1700000100);
+    const resolve = h.owner.session.channels.resolve?.([id]);
+    await settle();
+    h.wire.next().respond([current]);
+    await resolve;
+    h.owner.session.channels.ensure(id);
+    const route = h.socket
+      .requests()
+      .find(([, , filter]) => filter["#h"]?.includes(id));
+    await h.socket.receive([
+      "EVENT",
+      route?.[1],
+      message(h.viewer, id, "preview content", 1700000000),
+    ]);
+    await settle();
+    h.wire.next().respond([]);
+    await settle();
+    await h.socket.receive([
+      "CLOSED",
+      route?.[1],
+      "restricted: channel access revoked",
+    ]);
+    await settle();
+    // The recheck can't reach the relay: the preview is suspended.
+    for (const request of h.wire.pending.splice(0))
+      request.fail(new Error("metadata offline"));
+    await settle();
+    expect(h.owner.session.channels.get?.(id)).toBeUndefined();
+    h.owner.session.recovery?.retryNow();
+    await settle();
+    // A replica that lags behind the relay answers with a version older than
+    // the one held: it can't bring the preview back.
+    const retry = h.wire.pending.splice(0);
+    const preview = retry.find(({ filters }) =>
+      filters.some((filter) => filter["#d"]?.includes(id)),
+    );
+    expect(preview).toBeDefined();
+    preview?.respond([older]);
+    await settle();
+    expect(h.owner.session.channels.get?.(id)).toBeUndefined();
+  } finally {
+    h.owner.dispose();
+  }
 });
 
 it.each(["cancelled", "unavailable"])(

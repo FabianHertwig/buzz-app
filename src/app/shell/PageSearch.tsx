@@ -11,11 +11,20 @@ import {
 } from "react";
 import { MagnifyingGlassIcon } from "../../shared/design-system/icons/index";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
-import { activeModal } from "../../shared/design-system/overlayLayer";
+import {
+  activeModal,
+  modalState,
+} from "../../shared/design-system/overlayLayer";
 import { Button } from "../../shared/design-system/ui/Button";
-import type { RegisteredPage } from "../../features/pages/service";
+import type {
+  RegisteredPage,
+  RegisteredSearchSupplement,
+} from "../../features/pages/service";
 import { communityDestination } from "../../features/communities/destination";
-import { useChannelList, useRelayConnection } from "../../features/relay/react";
+import {
+  useChannelRoster,
+  useRelayConnection,
+} from "../../features/relay/react";
 import type { ChannelQueries } from "../../features/relay/contracts";
 import type { KeyBinding } from "../../features/shortcuts/bindings";
 import {
@@ -27,7 +36,7 @@ import type { ShortcutBindingsSnapshot } from "../../features/shortcuts/preferen
 import type { AppServices } from "../services";
 import { HOST_SHORTCUT_ORDER } from "../shortcuts";
 import { conversationFocusTarget } from "../focus-navigation";
-import { orderPages, shellPresentation } from "./presentation";
+import { orderSearchablePages, shellPresentation } from "./presentation";
 import { matchName } from "../../features/search/match";
 import {
   DEFAULT_SEARCH_STEPS,
@@ -50,8 +59,8 @@ import {
 import { attachmentDraftCount } from "../../features/messages/attachment-draft";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { usageScope } from "../../features/search/usage";
+import type { PageTarget } from "./useSearchSupplements";
 import { unreadFirstPreference } from "../../features/search/unread-first-preference";
-import { useDeviceSearchPreference } from "../../features/search/device-search-preference";
 import {
   type DeviceIndex,
   useDeviceIndex,
@@ -70,6 +79,8 @@ export type SearchServices = Pick<
       | "adminAccess"
       | "settingsCards"
       | "decisions"
+      | "commands"
+      | "pages"
     >
   >;
 const SEARCH_ID = "global-search";
@@ -82,6 +93,8 @@ const PREVIOUS_RESULT_ID = "search-previous-result";
 const NEXT_RESULT_ID = "search-next-result";
 const NO_OVERRIDES: ShortcutBindingsSnapshot = { overrides: {}, error: null };
 const noSubscribe = () => () => {};
+const NO_SUPPLEMENTS: readonly RegisteredSearchSupplement[] = [];
+const noSupplements = () => NO_SUPPLEMENTS;
 const noOverrides = () => NO_OVERRIDES;
 /** How long a closed search keeps its place for the next opening. */
 const SEARCH_MEMORY = 5 * 60_000;
@@ -97,10 +110,7 @@ export function PageSearch({
 }) {
   const pagePresentation = usePagePresentation();
   // The index fills while search is closed, from what the app receives.
-  const deviceIndex = useDeviceIndex(
-    services?.communities?.relay,
-    useDeviceSearchPreference().enabled,
-  );
+  const deviceIndex = useDeviceIndex(services?.communities?.relay);
   const [open, setOpen] = useState(false);
   const [contentPresent, setContentPresent] = useState(false);
   const [query, setQuery] = useState("");
@@ -120,9 +130,13 @@ export function PageSearch({
   const selectKept = useRef(false);
   const latest = useRef({ query, scopedChannelId });
   latest.current = { query, scopedChannelId };
-  const currentTarget = useSyncExternalStore(
+  const searchScope = useSyncExternalStore(
     services?.navigation?.subscribe ?? noSubscribe,
-    () => services?.navigation?.snapshot().entry.target ?? null,
+    () => {
+      const target = services?.navigation?.snapshot().entry.target;
+      if (target?.kind === "conversation") return `channel:${target.channelId}`;
+      return isBestiePage(target) ? "bestie" : undefined;
+    },
   );
   const relaySession = useSyncExternalStore(
     services?.communities?.relay.subscribe ?? noSubscribe,
@@ -131,10 +145,10 @@ export function PageSearch({
   const bestieChannelId = useBestieConversation(relaySession);
   // The Bestie page presents its promoted DM, so it searches like that DM.
   const currentChannelId =
-    currentTarget?.kind === "conversation"
-      ? currentTarget.channelId
-      : isBestiePage(currentTarget)
-        ? bestieChannelId
+    searchScope === "bestie"
+      ? bestieChannelId
+      : searchScope?.startsWith("channel:")
+        ? searchScope.slice("channel:".length)
         : undefined;
   const input = useRef<HTMLElement>(null);
   const returnFocus = useRef<HTMLElement>(null);
@@ -205,34 +219,60 @@ export function PageSearch({
     setScopedChannelId(currentChannelId);
     setSearchOpen(true);
   }, [currentChannelId, setSearchOpen]);
-  useEffect(
-    () =>
-      services?.shortcuts.registerHost({
-        id: SEARCH_ID,
-        title: "Search Buzz",
-        binding: SEARCH_BINDINGS,
-        order: HOST_SHORTCUT_ORDER.search,
-        allowInEditable: true,
-        run: begin,
-      }),
-    [services, begin],
-  );
-  useEffect(
-    () =>
-      services?.shortcuts.registerHost({
-        id: CONVERSATION_SEARCH_ID,
-        title: "Search this conversation",
-        binding: CONVERSATION_SEARCH_BINDING,
-        order: HOST_SHORTCUT_ORDER.search + 1,
-        allowInEditable: true,
-        // Search's own dialog, but no other.
-        allowInModal: true,
-        when: () =>
-          !!currentChannelId && (openRef.current || !activeModal(document)),
-        run: beginScoped,
-      }),
-    [services, currentChannelId, beginScoped],
-  );
+  useEffect(() => {
+    const removeShortcut = services?.shortcuts.registerHost({
+      id: SEARCH_ID,
+      title: "Search Buzz",
+      binding: SEARCH_BINDINGS,
+      order: HOST_SHORTCUT_ORDER.search,
+      allowInEditable: true,
+      run: begin,
+    });
+    const removeCommand = services?.commands?.registerHost({
+      id: "search.global",
+      title: "Search Buzz",
+      forPlugins: true,
+      run: begin,
+    });
+    return () => {
+      removeShortcut?.();
+      removeCommand?.();
+    };
+  }, [services, begin]);
+  useEffect(() => {
+    // Search's own dialog, but no other: closed, under the shared modal gate
+    // (a dialog animating closed still counts); open, only while Search is
+    // the topmost modal.
+    const canSearchConversation = () => {
+      if (!currentChannelId) return false;
+      if (!openRef.current) return !modalState(document);
+      const field = input.current;
+      return !!field && !!activeModal(document)?.contains(field);
+    };
+    const removeShortcut = services?.shortcuts.registerHost({
+      id: CONVERSATION_SEARCH_ID,
+      title: "Search this conversation",
+      binding: CONVERSATION_SEARCH_BINDING,
+      order: HOST_SHORTCUT_ORDER.search + 1,
+      allowInEditable: true,
+      // Search's own dialog, but no other.
+      allowInModal: true,
+      when: canSearchConversation,
+      run: beginScoped,
+    });
+    const removeCommand = services?.commands?.registerHost({
+      id: "search.conversation",
+      title: "Search this conversation",
+      forPlugins: true,
+      allowInModal: true,
+      when: canSearchConversation,
+      run: beginScoped,
+    });
+    return () => {
+      removeShortcut?.();
+      removeCommand?.();
+    };
+  }, [services, currentChannelId, beginScoped]);
   // The search field matches these itself: Base UI dialogs stop Up and Down
   // before they reach the window dispatcher. Registering them lists them in
   // Settings and saves rebinds; as local rows they never reserve or run.
@@ -281,7 +321,7 @@ export function PageSearch({
   const needle = query.trim().toLowerCase();
   const searchPages: (Omit<SearchDestination, "run"> & { open: () => void })[] =
     [
-      ...orderPages(pages).map((page) => ({
+      ...orderSearchablePages(pages).map((page) => ({
         key: page.key,
         ...pagePresentation(page),
         open: () => onSelect(page.key),
@@ -397,6 +437,12 @@ export function PageSearch({
               place={place.current}
               services={services}
               pages={destinations}
+              pagePresentation={(target) => {
+                const page = pages.find(
+                  (page) => page.key === `${target.pluginId}/${target.pageId}`,
+                );
+                return page && pagePresentation(page);
+              }}
               query={query}
               onQueryChange={setQuery}
               input={input}
@@ -457,11 +503,16 @@ function CommunitySearch({
   close,
   openSection,
   deviceIndex,
+  pagePresentation,
 }: {
   /** Where the results were, kept for the next opening. */
   place: SearchPlace;
   services: SearchServices;
   pages: readonly SearchDestination[];
+  /** How search shows a registered page, or undefined when it isn't one. */
+  pagePresentation: (
+    target: PageTarget,
+  ) => Pick<SearchDestination, "icon" | "image"> | undefined;
   enabled: boolean;
   scopedChannelId?: string | undefined;
   currentChannelId?: string | undefined;
@@ -490,6 +541,11 @@ function CommunitySearch({
   const client = useSyncExternalStore(
     services.communities.subscribe,
     services.communities.snapshot,
+  );
+  const supplementReader = services.pages?.searchSupplements;
+  const supplements = useSyncExternalStore(
+    supplementReader?.subscribe ?? noSubscribe,
+    supplementReader?.snapshot ?? noSupplements,
   );
   const connection = useRelayConnection(services.communities.relay);
   const notify = useToastNotification();
@@ -601,14 +657,19 @@ function CommunitySearch({
   ) => {
     if (!current() || !connection.session.channels.get?.(channelId)) return;
     close(messageId ? undefined : channelId);
-    void services.navigation.open({
+    const target = {
       version: 1,
       kind: "conversation",
       scope,
       channelId,
       ...(messageId ? { messageId } : {}),
-      ...(threadRootId ? { threadRootId } : {}),
-    });
+      // A page may claim the thread, as it may a link to it.
+      ...(messageId && threadRootId
+        ? { threadRootId, messageLink: "thread" as const }
+        : {}),
+    } as const;
+    if (messageId) void services.navigation.open(target, { focus: "composer" });
+    else void services.navigation.open(target);
   };
   const views =
     !scopedChannelId && !saved && connection.session.channels.readDirectory
@@ -641,6 +702,26 @@ function CommunitySearch({
         views={views}
         offline={saved ? offline : undefined}
         openConversation={openConversation}
+        supplements={
+          supplements.length
+            ? {
+                entries: supplements,
+                scope,
+                pagePresentation,
+                open: (entry, target) => {
+                  // A disabled or replaced plugin's rows never open.
+                  if (
+                    !current() ||
+                    !supplementReader?.snapshot().includes(entry) ||
+                    !pagePresentation(target)
+                  )
+                    return;
+                  close();
+                  void services.navigation.open(target);
+                },
+              }
+            : undefined
+        }
         openNewMessage={(pubkey) => {
           if (!current()) return;
           close();
@@ -727,7 +808,7 @@ function CommunitySearch({
  * tab usually has it by the time it's chosen. The store shares one read, and
  * leaving search lets it finish for next time. */
 function PreloadDirectory({ channels }: { channels: ChannelQueries }) {
-  const ready = useChannelList(channels).status === "ready";
+  const ready = useChannelRoster(channels).status === "ready";
   useEffect(() => {
     if (ready) channels.readDirectory?.().catch(() => {});
   }, [ready, channels]);

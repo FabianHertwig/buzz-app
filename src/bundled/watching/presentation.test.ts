@@ -8,7 +8,7 @@ const at = (month: number, day: number, hour: number, minute = 0) =>
   new Date(2026, month, day, hour, minute).getTime() / 1_000;
 const NOW = at(10, 13, 12); // Fri Nov 13 2026, 12:00 PM local
 const DAY = 86_400;
-type Timer = Extract<Watch, { type: "timer" }>;
+type Timer = Extract<Watch, { type: "timer"; interval_secs: number }>;
 const timer = (
   armed_at: number,
   interval_secs: number,

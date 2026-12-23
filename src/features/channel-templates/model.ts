@@ -1,4 +1,3 @@
-import { npubEncode } from "nostr-tools/nip19";
 import {
   parseTeamManifest,
   parseTeamPayload,
@@ -72,11 +71,6 @@ export type KitEntry = {
   record: KitRecord;
   eventId: string;
   createdAt: number;
-};
-export type AgentChoice = {
-  pubkey: string;
-  name: string;
-  avatar?: string | undefined;
 };
 export const emptyLineup = (): Lineup => ({
   teamIds: [],
@@ -230,36 +224,6 @@ export function coordinate(record: KitRecord) {
 
 export const legacyWorkspaceRecipeCoordinate = (community: string) =>
   `${ME_KIT_TAG}:${encodeURIComponent(community)}:groups:me`;
-export function resolveLineup(
-  lineup: Lineup,
-  entries: readonly KitEntry[],
-  agents: readonly AgentChoice[],
-) {
-  const selected = new Set(lineup.agents);
-  for (const teamId of lineup.teamIds) {
-    const entry = entries.find(
-      (e) => e.record.value.type === "team" && e.record.value.id === teamId,
-    );
-    if (!entry || entry.record.deleted || entry.record.value.type !== "team")
-      throw new Error(
-        `A selected team is unavailable (${teamId}); remove or replace it`,
-      );
-    entry.record.value.agents.forEach((key) => {
-      selected.add(key);
-    });
-  }
-  if (selected.size > 200)
-    throw new Error("Choose at most 200 distinct agents");
-  const available = new Map(agents.map((a) => [a.pubkey, a]));
-  return [...selected].map((pubkey) => {
-    const agent = available.get(pubkey);
-    if (!agent)
-      throw new Error(
-        `Agent ${npubEncode(pubkey)} is unavailable in this community; remove or replace it`,
-      );
-    return agent;
-  });
-}
 
 export function parsePayloadRecord(
   raw: unknown,

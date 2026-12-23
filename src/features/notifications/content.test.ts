@@ -1,10 +1,18 @@
-import { expect, it } from "vitest";
+import { fromMarkdown } from "mdast-util-from-markdown";
+import { expect, it, vi } from "vitest";
+import { plainText, spoilerText } from "../markdown/plain-text";
+import { scanMarkdown } from "../relay/message-content";
 import {
   messageNotificationText,
   messagePreview,
-  plainText,
   pluginNotificationText,
 } from "./content";
+
+vi.mock("mdast-util-from-markdown", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("mdast-util-from-markdown")>();
+  return { ...actual, fromMarkdown: vi.fn(actual.fromMarkdown) };
+});
 
 it.each([
   ["The answer is ||Rosebud||", "The answer is [Spoiler]"],
@@ -22,7 +30,10 @@ it.each([
   ["\uE000 ||Rosebud||", "\uE000 [Spoiler]"],
   ["||&#xE000; Rosebud||", "[Spoiler]"],
   ["||&#57344; Rosebud||", "[Spoiler]"],
-  ["||&lt;&#xE000;&gt; Rosebud||", "[Spoiler]"],
+  [
+    "&lt;&#xE000;0000&gt; <\uE0000001> ||Rosebud||",
+    "<\uE0000000> <\uE0000001> [Spoiler]",
+  ],
   ["||Rosebud*||*", "[Spoiler]*"],
   ["*||*Rosebud||", "*[Spoiler]"],
   [`before ||${"secret ".repeat(700)}||`, "before [Spoiler]"],
@@ -110,6 +121,13 @@ it("reads a wrapped link as its conversation renders it", () => {
     "see docs now",
   );
 });
+
+it("keeps GFM thumbnail text out of the notification preview cache", () => {
+  const markdown = "- [ ] Ship ~~v1~~ v2";
+  expect(messagePreview(markdown)).toBe("[ ] Ship ~~v1~~ v2");
+  expect(plainText(markdown, { gfm: true })).toBe("Ship v1 v2");
+  expect(messagePreview(markdown)).toBe("[ ] Ship ~~v1~~ v2");
+});
 it("bounds source, Unicode output and nesting, with a nonempty fallback", () => {
   expect(messagePreview("😀".repeat(400))).toBe(`${"😀".repeat(199)}…`);
   expect(messagePreview(`${" ".repeat(4096)}not parsed`)).toBe("New message");
@@ -190,4 +208,34 @@ it("replaces lone surrogates already in the text and keeps valid pairs", () => {
   expect(pluginNotificationText({ title: "t \ud83d" }, "Reminders").title).toBe(
     "t \uFFFD",
   );
+});
+
+it("skips Markdown parsing for plain CommonMark prose and caches flattened text across limits", () => {
+  vi.mocked(fromMarkdown).mockClear();
+  expect(
+    plainText(
+      "Agent update 42: @alice build passed at https://example.com | ok",
+    ),
+  ).toBe("Agent update 42: @alice build passed at https://example.com | ok");
+  expect(fromMarkdown).toHaveBeenCalledTimes(0);
+
+  const formatted = `**Summary** of [deploy](https://example.com/d) with ${"word ".repeat(60)}`;
+  vi.mocked(fromMarkdown).mockClear();
+  const short = plainText(formatted, { limit: 40 });
+  const wide = plainText(formatted, { limit: 4000 });
+  expect(short.length).toBe(40);
+  expect(wide.startsWith(short.slice(0, -1))).toBe(true);
+  expect(fromMarkdown).toHaveBeenCalledTimes(1);
+
+  // Content edits invalidate the cached preview.
+  expect(plainText(`${formatted} edited`, { limit: 4000 })).toContain("edited");
+  expect(fromMarkdown).toHaveBeenCalledTimes(2);
+});
+
+it("keeps shared scanMarkdown trees immutable when spoilerText redacts spoilers", () => {
+  const source = "Before <\uE000>secret<\uE000> after";
+  const before = JSON.stringify(scanMarkdown(source).tree);
+  expect(spoilerText(source, "<\uE000>")).toBe("Before [Spoiler] after");
+  expect(spoilerText(source, "<\uE000>")).toBe("Before [Spoiler] after");
+  expect(JSON.stringify(scanMarkdown(source).tree)).toBe(before);
 });

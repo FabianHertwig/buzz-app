@@ -1,10 +1,12 @@
 import {
   useContext,
   useEffect,
+  useMemo,
   useSyncExternalStore,
   type ReactNode,
 } from "react";
 import { agentAvatars } from "../../features/agents/avatar-packs";
+import { identityPicture } from "../../shared/avatar-source";
 import { bestieChat } from "../../bundled/bestie/chat";
 import { UnreadBadge } from "../../bundled/channels/UnreadBadge";
 import channelStyles from "../../bundled/channels/Channels.module.css";
@@ -59,14 +61,10 @@ export function BestieNavigationProvider({
     (agent || choices.status !== "ready" || !choices.complete)
       ? saved
       : undefined;
-  const channels = useSyncExternalStore(
+  const channelId = useSyncExternalStore(
     session.channels.subscribeList,
-    session.channels.list,
+    () => bestieChat(session.channels.list().channels, viewer, promoted)?.id,
   );
-  const channel = bestieChat(channels.channels, viewer, promoted);
-  // The published profile wins, as in DM rows and message avatars, including a
-  // profile without a picture (initials). The agent definition's art covers
-  // only the wait for that profile, or an agent that never published one.
   const bestie = agent?.pubkey;
   const generation = useProfileGeneration(session.profiles);
   // Evictions also count cancelled background reads, so a cache shrink while
@@ -86,7 +84,7 @@ export function BestieNavigationProvider({
   const profile = useSyncExternalStore(session.profiles.subscribe, () =>
     bestie ? session.profiles.snapshot().get(bestie) : undefined,
   );
-  const picture = profile ? profile.picture : agent?.avatar;
+  const picture = identityPicture(profile, agent?.avatar);
   const pack = agentAvatars.find((item) => item.url === picture);
   const preview = useAvatarPreview(
     pack ? "" : (picture ?? ""),
@@ -95,31 +93,41 @@ export function BestieNavigationProvider({
     session.media,
   );
   const avatar = pack?.preview ?? preview;
-  const mark: BestieMark | undefined = agent
-    ? {
-        label: agent.managedName ?? agent.name,
-        detail: "Bestie",
-        avatar: { src: avatar, shape: "squircle" },
-      }
-    : active &&
-        savedState.read &&
-        !savedState.error &&
-        !saved &&
-        choices.complete &&
-        ["ready", "unavailable"].includes(choices.archives.status) &&
-        !choices.archives.error &&
-        !choices.error
-      ? {
-          label: "Create an agent",
-          detail: "Bestie",
-          placeholder: true,
-        }
-      : undefined;
+  const label = agent ? (agent.managedName ?? agent.name) : undefined;
+  const placeholder =
+    !agent &&
+    active &&
+    savedState.read &&
+    !savedState.error &&
+    !saved &&
+    choices.complete &&
+    ["ready", "unavailable"].includes(choices.archives.status) &&
+    !choices.archives.error &&
+    !choices.error;
+  const mark: BestieMark | undefined = useMemo(
+    () =>
+      label !== undefined
+        ? {
+            label,
+            detail: "Bestie",
+            avatar: { src: avatar, shape: "squircle" },
+          }
+        : placeholder
+          ? {
+              label: "Create an agent",
+              detail: "Bestie",
+              placeholder: true,
+            }
+          : undefined,
+    [label, avatar, placeholder],
+  );
+  const conversation = useMemo(
+    () => (channelId ? { session, channelId } : undefined),
+    [session, channelId],
+  );
   return (
     <BestieNavigationContext value={mark}>
-      <BestieConversationContext
-        value={channel ? { session, channelId: channel.id } : undefined}
-      >
+      <BestieConversationContext value={conversation}>
         {children}
       </BestieConversationContext>
     </BestieNavigationContext>

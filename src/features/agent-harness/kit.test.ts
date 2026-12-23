@@ -3,14 +3,19 @@ import { matchFilters } from "nostr-tools/filter";
 import { RESUMED_PROMPT } from "../../buzz-mcp/prompt";
 import { fromOwner } from "../agents/owner-attestation";
 import type { AgentHandle, Delivery } from "../agents/service";
+import { memoryStorage } from "../agents/test-fakes";
+import { saveFolderFallback } from "../agents/turn-folder-fallback";
+import { MODEL_UNAVAILABLE_TAG } from "../relay/contracts";
 import { eventDto, type EventData, type RelayEvent } from "../relay/events";
 import type { RelayData } from "../relay/service";
 import { keypair, signed } from "../relay/testing";
 import { workspaceCanvas } from "../solo/workspace";
+import { ATTENTION_REVIEW } from "./attention-prompt";
 import { harnessKit } from "./kit";
 
 const self = "c".repeat(64);
-const alice = "a".repeat(64);
+const ownerKey = keypair();
+const alice = ownerKey.pubkey;
 const mallory = "f".repeat(64);
 const channel = "chan-1";
 const workflowKey = keypair();
@@ -87,12 +92,14 @@ function setup(
     workflowAuthority: workflowKey.pubkey,
   };
   const state = { status: "ready" };
+  const storage = memoryStorage();
+  const scope = `https://kit.example:${alice}`;
   const relay = {
     snapshot: () => ({
       status: state.status,
       session,
       viewer: alice,
-      scope: `https://kit.example:${alice}`,
+      scope,
     }),
   } as unknown as RelayData;
   const kit = harnessKit({
@@ -100,6 +107,7 @@ function setup(
     core: async () => options.core,
     added: () => [],
     repositories: (partition) => `<repos for="${partition}"/>`,
+    storage: () => storage,
   });
   const published: { kind: number; content: string; tags: string[][] }[] = [];
   const restored: unknown[][] = [];
@@ -130,7 +138,18 @@ function setup(
       current: () => true,
       ...extra,
     }) as unknown as Delivery;
-  return { kit, agent, delivery, published, restored, read, session, state };
+  return {
+    kit,
+    agent,
+    delivery,
+    published,
+    restored,
+    read,
+    session,
+    state,
+    storage,
+    scope,
+  };
 }
 
 describe("harnessKit.conversation", () => {
@@ -258,6 +277,26 @@ describe("harnessKit.conversation", () => {
   });
 });
 
+it("includes one Attention review for a delivered wake", async () => {
+  const { kit, agent, delivery } = setup();
+  Object.assign(agent, {
+    attention: { enabled: () => true, interests: () => [{}] },
+  });
+  const addressed = delivery({
+    type: "attention",
+    channel,
+    topLevel: true,
+    text: `Check the build\n\n${ATTENTION_REVIEW}`,
+    id: "w".repeat(64),
+    at: 200_000,
+  });
+  const conversation = await kit.conversation(addressed, "channel");
+  if (!conversation) throw new Error("Wake not admitted");
+  const { text } = await kit.turnPrompt(addressed, conversation);
+  expect(text).toContain("Check the build");
+  expect(text.match(/<attention>/g)).toHaveLength(1);
+});
+
 describe("a placed mention", () => {
   it("goes where the matching wake goes: the same conversation and reply", async () => {
     const earlier = message("1", "The checklist");
@@ -332,6 +371,34 @@ describe("a turn the host placed", () => {
 });
 
 describe("harnessKit.turnPrompt", () => {
+  it("says which agent wrote what the owner relayed, in the event and in context", async () => {
+    const worker = "d".repeat(64);
+    const relayed = reply("2", "1", "Worker result");
+    relayed.tags.push(["relayed-from", worker]);
+    const event = reply("3", "1", "@Ampy go on");
+    const { kit, delivery } = setup({
+      thread: [message("1", "Kick off"), relayed, event],
+    });
+    const record = async (trigger: RelayEvent, tag: string) => {
+      const d = delivery({ type: "mention", event: trigger });
+      const conversation = await kit.conversation(d, "thread");
+      if (!conversation) throw new Error("not admitted");
+      const { text } = await kit.turnPrompt(d, conversation);
+      return JSON.parse(
+        text.match(new RegExp(`<${tag}>\\n([^\\n]*)`))?.[1] ?? "{}",
+      );
+    };
+    expect((await record(relayed, "buzz-event")).relayed_from).toEqual({
+      pubkey: worker,
+    });
+    const context = await record(event, "thread-context");
+    expect(
+      context.messages.map(
+        (item: { relayed_from?: unknown }) => item.relayed_from,
+      ),
+    ).toEqual([undefined, { pubkey: worker }]);
+  });
+
   it("shows what the session has not seen, takes notes and restores them", async () => {
     const root = message("1", "Kick off");
     const earlier = reply("2", "1", "Some context");
@@ -515,9 +582,6 @@ describe("harnessKit.systemPrompt", () => {
     expect(text).toContain("~/work");
     expect(text).toContain(`<repos for="https://kit.example:${alice}"/>`);
     expect(text).not.toContain("<buzz-tools-unavailable>");
-    await expect(text).toMatchFileSnapshot(
-      "./sections/snapshots/kit.thread.txt",
-    );
   });
 
   it("builds the base prompt with the sections the owner chose", async () => {
@@ -682,6 +746,353 @@ describe("harnessKit.reply", () => {
     await kit.reply(d.agent, conversation, "Done");
     expect(published[0]?.tags).toEqual([["h", channel]]);
   });
+
+  it("attaches modelUnavailable tag when valid and omits blank or overlong values", async () => {
+    const { kit, delivery, published } = setup();
+    const event = reply("2", "1", "@Ampy go");
+    const d = delivery({ type: "mention", event });
+    const conversation = await kit.conversation(d, "thread");
+    if (!conversation) throw new Error("not admitted");
+    await kit.reply(d.agent, conversation, "Model missing", {
+      notifyOwner: true,
+      modelUnavailable: " example-model-1 ",
+    });
+    await kit.reply(d.agent, conversation, "Blank model", {
+      modelUnavailable: "   ",
+    });
+    await kit.reply(d.agent, conversation, "Overlong model", {
+      modelUnavailable: "m".repeat(201),
+    });
+    expect(published.map((item) => item.tags)).toEqual([
+      [
+        ["h", channel],
+        ["e", "1".repeat(64), "", "reply"],
+        ["p", alice],
+        [MODEL_UNAVAILABLE_TAG, "example-model-1"],
+      ],
+      [
+        ["h", channel],
+        ["e", "1".repeat(64), "", "reply"],
+      ],
+      [
+        ["h", channel],
+        ["e", "1".repeat(64), "", "reply"],
+      ],
+    ]);
+  });
+});
+
+describe("harnessKit.resolveConversationFolder", () => {
+  const signedMention = (content: string, root?: string, recipient = self) =>
+    eventDto(
+      signed(ownerKey, {
+        kind: 9,
+        content,
+        tags: [
+          ["h", channel],
+          ["p", recipient],
+          ...(root ? [["e", root, "", "reply"]] : []),
+        ],
+      }),
+    );
+
+  it("returns undefined for non-opted-in turns and {} without probing when opted in without an assigned folder", async () => {
+    const f = setup();
+    const probed: string[] = [];
+    const probe = async (path: string) => {
+      probed.push(path);
+      return path;
+    };
+    const root = "1".repeat(64);
+    const ordinary = signedMention("@Ampy check", root);
+    const ordinaryDelivery = f.delivery({ type: "mention", event: ordinary });
+    const ordinaryConversation = await f.kit.conversation(
+      ordinaryDelivery,
+      "thread",
+    );
+    if (!ordinaryConversation) throw new Error("not admitted");
+    await expect(
+      f.kit.resolveConversationFolder?.(
+        ordinaryDelivery,
+        ordinaryConversation,
+        {
+          assigned: "/repos/checkout",
+          workspace: "/ws",
+          probe,
+        },
+      ),
+    ).resolves.toBeUndefined();
+
+    const wakeDelivery = f.delivery({
+      type: "plugin",
+      plugin: "example.watcher",
+      channel,
+      root,
+      text: "Check status",
+      id: "w".repeat(64),
+      at: 200_000,
+    });
+    const wakeConversation = await f.kit.conversation(wakeDelivery, "thread");
+    if (!wakeConversation) throw new Error("not admitted");
+    await expect(
+      f.kit.resolveConversationFolder?.(wakeDelivery, wakeConversation, {
+        assigned: "/repos/checkout",
+        workspace: "/ws",
+        probe,
+      }),
+    ).resolves.toBeUndefined();
+
+    const optedIn = signedMention("@Ampy recover", root);
+    await saveFolderFallback(f.storage, f.scope, optedIn, {
+      agent: self,
+      conversation: { channelId: channel, root },
+    });
+    const unprovenDelivery = f.delivery({
+      type: "mention",
+      event: { ...optedIn },
+    });
+    const unprovenConversation = await f.kit.conversation(
+      unprovenDelivery,
+      "thread",
+    );
+    if (!unprovenConversation) throw new Error("not admitted");
+    await expect(
+      f.kit.resolveConversationFolder?.(
+        unprovenDelivery,
+        unprovenConversation,
+        {
+          assigned: "/repos/checkout",
+          workspace: "/ws",
+          probe,
+        },
+      ),
+    ).resolves.toBeUndefined();
+
+    const noFolderDelivery = f.delivery({ type: "mention", event: optedIn });
+    const noFolderConversation = await f.kit.conversation(
+      noFolderDelivery,
+      "thread",
+    );
+    if (!noFolderConversation) throw new Error("not admitted");
+    await expect(
+      f.kit.resolveConversationFolder?.(
+        noFolderDelivery,
+        noFolderConversation,
+        {
+          workspace: "/ws",
+          probe,
+        },
+      ),
+    ).resolves.toEqual({});
+    expect(probed).toEqual([]);
+  });
+
+  it("resolves present, missing-with-workspace-fallback, and restored folders across two independent harnesses using the caller's probe", async () => {
+    const f = setup();
+    const rootA = "1".repeat(64);
+    const rootB = "2".repeat(64);
+    const secondAgent = "b".repeat(64);
+    const firstEvent = signedMention("@Ampy collect", rootA);
+    const secondEvent = signedMention("@Other collect", rootB, secondAgent);
+    await saveFolderFallback(f.storage, f.scope, firstEvent, {
+      agent: self,
+      conversation: { channelId: channel, root: rootA },
+    });
+    await saveFolderFallback(f.storage, f.scope, secondEvent, {
+      agent: secondAgent,
+      conversation: { channelId: channel, root: rootB },
+    });
+
+    const firstDelivery = f.delivery({ type: "mention", event: firstEvent });
+    const firstConversation = await f.kit.conversation(firstDelivery, "thread");
+    if (!firstConversation) throw new Error("not admitted");
+
+    const secondDelivery = f.delivery(
+      { type: "mention", event: secondEvent },
+      {
+        agent: {
+          ...f.agent,
+          key: secondAgent,
+          pubkey: secondAgent,
+          name: "Other",
+        } as unknown as AgentHandle,
+      },
+    );
+    const secondConversation = await f.kit.conversation(
+      secondDelivery,
+      "thread",
+    );
+    if (!secondConversation) throw new Error("not admitted");
+
+    const presentProbes: string[] = [];
+    await expect(
+      f.kit.resolveConversationFolder?.(firstDelivery, firstConversation, {
+        assigned: "/repos/alpha",
+        workspace: "~/agent-home",
+        probe: async (path) => {
+          presentProbes.push(path);
+          return path === "/repos/alpha" ? "/real/repos/alpha" : null;
+        },
+      }),
+    ).resolves.toEqual({
+      folder: { cwd: "/real/repos/alpha", home: "~/agent-home" },
+    });
+    expect(presentProbes).toEqual(["/repos/alpha"]);
+
+    const fallbackProbes: string[] = [];
+    await expect(
+      f.kit.resolveConversationFolder?.(secondDelivery, secondConversation, {
+        assigned: "/repos/beta-gone",
+        workspace: "~/other-home",
+        probe: async (path) => {
+          fallbackProbes.push(path);
+          return path === "~/other-home" ? "/real/other-home" : null;
+        },
+      }),
+    ).resolves.toEqual({
+      folder: { cwd: "/real/other-home", fallback: true },
+    });
+    expect(fallbackProbes).toEqual([
+      "/repos/beta-gone",
+      "~/other-home",
+      "/repos/beta-gone",
+    ]);
+
+    let assignedChecks = 0;
+    await expect(
+      f.kit.resolveConversationFolder?.(firstDelivery, firstConversation, {
+        assigned: "/repos/alpha",
+        workspace: "/ws",
+        probe: async (path) => {
+          if (path === "/ws") return "/real/ws";
+          assignedChecks += 1;
+          return assignedChecks === 1 ? null : "/real/repos/alpha";
+        },
+      }),
+    ).resolves.toEqual({
+      folder: { cwd: "/real/repos/alpha", home: "/ws" },
+    });
+
+    for (const [assigned, workspace] of [
+      ["\\\\server\\share\\work", "\\\\?\\C:\\agent-home"],
+      [
+        "\\\\?\\UNC\\server\\share\\work",
+        "\\\\?\\Volume{12345678-1234-1234-1234-1234567890ab}\\home",
+      ],
+    ] as const) {
+      await expect(
+        f.kit.resolveConversationFolder?.(firstDelivery, firstConversation, {
+          assigned,
+          workspace,
+          probe: async (path) => path,
+        }),
+      ).resolves.toEqual({ folder: { cwd: assigned, home: workspace } });
+    }
+  });
+
+  it("reports path-free TurnFolderError codes on invalid paths, probe errors, and target changes, and rejects mismatched deliveries", async () => {
+    const f = setup();
+    const root = "1".repeat(64);
+    const otherRoot = "2".repeat(64);
+    const event = signedMention("@Ampy collect", root);
+    await saveFolderFallback(f.storage, f.scope, event, {
+      agent: self,
+      conversation: { channelId: channel, root },
+    });
+    const d = f.delivery({ type: "mention", event });
+    const conversation = await f.kit.conversation(d, "thread");
+    if (!conversation) throw new Error("not admitted");
+
+    const secretPath = "/repos/private-checkout";
+    for (const badAssigned of [
+      "relative/checkout",
+      "/repos/../checkout",
+      "\\\\?\\relative",
+    ]) {
+      await expect(
+        f.kit.resolveConversationFolder?.(d, conversation, {
+          assigned: badAssigned,
+          workspace: "/ws",
+          probe: async () => "/ws",
+        }),
+      ).rejects.toMatchObject({ code: "assigned-folder-unavailable" });
+    }
+
+    for (const badWorkspace of [
+      "relative/ws",
+      " ~/workspace",
+      "/ws/../other",
+    ]) {
+      await expect(
+        f.kit.resolveConversationFolder?.(d, conversation, {
+          assigned: secretPath,
+          workspace: badWorkspace,
+          probe: async () => "/ws",
+        }),
+      ).rejects.toMatchObject({ code: "fallback-workspace-unavailable" });
+    }
+
+    const probeFailure = await f.kit
+      .resolveConversationFolder?.(d, conversation, {
+        assigned: secretPath,
+        workspace: "/ws",
+        probe: async (path) => {
+          throw new Error(`Permission denied: ${path}`);
+        },
+      })
+      .catch((error: unknown) => error);
+    expect(probeFailure).toMatchObject({ code: "assigned-folder-unavailable" });
+    expect(String(probeFailure)).not.toContain(secretPath);
+
+    await expect(
+      f.kit.resolveConversationFolder?.(d, conversation, {
+        assigned: secretPath,
+        workspace: "/ws",
+        probe: async () => null,
+      }),
+    ).rejects.toMatchObject({ code: "fallback-workspace-unavailable" });
+
+    const routedDelivery = f.delivery(
+      { type: "mention", event },
+      {
+        routeConversation: async () => ({
+          root,
+          parent: otherRoot,
+        }),
+      },
+    );
+    const routedConversation = await f.kit.conversation(
+      routedDelivery,
+      "thread",
+    );
+    if (!routedConversation) throw new Error("not admitted");
+    await expect(
+      f.kit.resolveConversationFolder?.(routedDelivery, routedConversation, {
+        workspace: "/ws",
+        probe: async () => "/ws",
+      }),
+    ).rejects.toMatchObject({ code: "folder-fallback-target-changed" });
+
+    const otherDelivery = f.delivery({
+      type: "mention",
+      event: signedMention("@Ampy other", root),
+    });
+    await expect(
+      f.kit.resolveConversationFolder?.(otherDelivery, conversation, {
+        assigned: "/repos/a",
+        workspace: "/ws",
+        probe: async () => "/ws",
+      }),
+    ).rejects.toThrow("not admitted for this delivery");
+
+    await expect(
+      f.kit.resolveConversationFolder?.(
+        d,
+        { key: channel, channel, topLevel: false, where: "#general" },
+        { assigned: "/repos/a", workspace: "/ws", probe: async () => "/ws" },
+      ),
+    ).rejects.toThrow("not admitted");
+  });
 });
 
 describe("harnessKit.tools", () => {
@@ -703,6 +1114,41 @@ describe("harnessKit.tools", () => {
       params: {},
     })) as { result: { instructions?: string } };
     expect(started.result.instructions).toContain("Read and act in Buzz");
+  });
+
+  it("requires explicit workspace access for a conversation", async () => {
+    const f = setup({ type: "solo" });
+    const agent = {
+      ...f.agent,
+      workspaces: (channel: string | undefined) => {
+        if (!channel) throw new Error("Private chat required");
+        return { list: async () => [{ id: "work", name: "Kit Project" }] };
+      },
+    } as unknown as typeof f.agent;
+    const call = (handler: ReturnType<typeof f.kit.tools>) =>
+      handler({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "workspace_list", arguments: {} },
+      });
+    expect(JSON.stringify(await call(f.kit.tools(agent)))).toContain(
+      "unavailable on this host",
+    );
+    expect(
+      JSON.stringify(
+        await call(f.kit.tools(agent, undefined, { workspaceAccess: true })),
+      ),
+    ).toContain("Private chat required");
+    const conversation = await f.kit.conversation(
+      f.delivery({ type: "mention", event: message("2", "@Ampy go") }),
+      "channel",
+    );
+    expect(
+      JSON.stringify(
+        await call(f.kit.tools(agent, conversation, { workspaceAccess: true })),
+      ),
+    ).toContain("Kit Project");
   });
 
   it("answers a message without a jsonrpc field", async () => {

@@ -25,6 +25,7 @@ import { createRelaySession } from "../../features/relay/session";
 import type { ChannelList } from "../../features/relay/contracts";
 import type { RelaySnapshot } from "../../features/relay/service";
 import {
+  cachedRoster,
   keypair,
   metadata,
   profile,
@@ -382,11 +383,22 @@ it("opens conversation-scoped search with Command F and returns to overall searc
   try {
     render(<PageSearch pages={[]} onSelect={vi.fn()} services={services} />);
     const apple = isApplePlatform(navigator.platform);
-    fireEvent.keyDown(window, {
-      key: "f",
-      metaKey: apple,
-      ctrlKey: !apple,
-    });
+    const commandF = () =>
+      fireEvent.keyDown(window, {
+        key: "f",
+        metaKey: apple,
+        ctrlKey: !apple,
+      });
+    // Another dialog, even one animating closed, keeps Command F.
+    const other = document.createElement("div");
+    other.setAttribute("role", "alertdialog");
+    other.setAttribute("aria-modal", "true");
+    other.setAttribute("data-ending-style", "");
+    document.body.append(other);
+    commandF();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    other.remove();
+    commandF();
     const scoped = await screen.findByRole("dialog", {
       name: "Search this conversation",
     });
@@ -406,6 +418,16 @@ it("opens conversation-scoped search with Command F and returns to overall searc
       }),
     );
     expect(screen.getByRole("dialog", { name: "Search Buzz" })).toBeVisible();
+    // Search narrows from its own dialog, but not from under a higher one.
+    other.removeAttribute("data-ending-style");
+    document.body.append(other);
+    commandF();
+    expect(screen.getByRole("dialog", { name: "Search Buzz" })).toBeVisible();
+    other.remove();
+    commandF();
+    expect(
+      await screen.findByRole("dialog", { name: "Search this conversation" }),
+    ).toBeVisible();
   } finally {
     cleanup();
     bindings.dispose();
@@ -835,11 +857,11 @@ it("ranks pages by match when no community is connected", async () => {
     await user.click(screen.getByRole("button", { name: "Search Buzz" }));
     const input = await screen.findByRole("combobox", { name: "Search Buzz" });
     // "ses" starts Sessions and appears inside Processes. Settings only holds
-    // its letters scattered, so it does not match.
+    // its letters in order, so it comes last.
     await user.type(input, "ses");
     expect(
       screen.getAllByRole("option").map((option) => option.textContent),
-    ).toEqual(["Sessions", "Processes"]);
+    ).toEqual(["Sessions", "Processes", "Settings"]);
     await user.keyboard("{Enter}");
     expect(select).toHaveBeenCalledExactlyOnceWith("test/sessions");
   } finally {
@@ -890,6 +912,15 @@ it("shows a plugin page's declared icon on its search row", async () => {
     <PageSearch
       pages={[
         {
+          key: "example.archive/detail",
+          pluginId: "example.archive",
+          id: "detail",
+          title: "Archived Detail",
+          revision: "one",
+          searchable: false,
+          component: () => null,
+        },
+        {
           key: "example.plugin/main",
           pluginId: "example.plugin",
           id: "main",
@@ -912,6 +943,9 @@ it("shows a plugin page's declared icon on its search row", async () => {
   );
   await user.click(screen.getByRole("button", { name: "Search Buzz" }));
   const dialog = await screen.findByRole("dialog", { name: "Search Buzz" });
+  expect(
+    within(dialog).queryByRole("option", { name: "Archived Detail" }),
+  ).toBeNull();
   const beacon = within(dialog).getByRole("option", { name: "Beacon" });
   const plain = within(dialog).getByRole("option", { name: "Plain" });
   const image = beacon.querySelector("img");
@@ -1044,18 +1078,12 @@ it("finds and opens saved conversations while the community is unreachable or st
       cachedOnly: true,
       prepared: true,
       persistence: {
-        readStartup: async () => ({
-          discovery: {
-            savedAt: Date.now(),
-            relayAuthor: relay.pubkey,
-            events: [
-              roster(relay, "alpha", [viewer.pubkey]),
-              metadata(relay, "alpha", "Alpha", 1_700_000_000),
-              roster(relay, "beta", [viewer.pubkey]),
-              metadata(relay, "beta", "Beta", 1_700_000_100),
-            ],
-          },
-        }),
+        roster: cachedRoster(relay.pubkey, [
+          roster(relay, "alpha", [viewer.pubkey]),
+          metadata(relay, "alpha", "Alpha", 1_700_000_000),
+          roster(relay, "beta", [viewer.pubkey]),
+          metadata(relay, "beta", "Beta", 1_700_000_100),
+        ]),
         read: async () => [],
         write: async () => {},
         remove: async () => {},
@@ -1156,6 +1184,10 @@ it("finds and opens saved conversations while the community is unreachable or st
       ).toBeVisible();
     }
     expect(query).not.toHaveBeenCalled();
+    // The finished `in:beta` became its chip.
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Remove channel Beta" }),
+    );
     fireEvent.change(field, { target: { value: "beta" } });
     await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
     expect(within(dialog).getByRole("option", { name: /^Beta/ })).toBeVisible();

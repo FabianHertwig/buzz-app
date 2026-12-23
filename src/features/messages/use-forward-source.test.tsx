@@ -9,7 +9,7 @@ function Reader({ session, id }: { session: RelaySession; id: string }) {
   const source = useForwardSource(session, "source", id);
   return (
     <span>
-      {source.row
+      {source.found
         ? `Ready ${id}`
         : source.unavailable
           ? "Unavailable"
@@ -76,7 +76,48 @@ it("bounds simultaneous card source checks and releases readers after completion
   expect(active).toBe(0);
   view.unmount();
   expect(active).toBe(0);
+  // A revisited card draws its settled source at once, so it never grows.
+  render(<Reader id="0" session={session} />);
+  expect(screen.getByText("Ready 0")).toBeTruthy();
+  await waitFor(() => expect(thread).toHaveBeenCalledTimes(71));
+  expect(screen.getByText("Ready 0")).toBeTruthy();
 });
+it("remembers neither a failed read nor another session's answer", async () => {
+  const sessionWith = (status: "error" | "ready" | "loading") =>
+    ({
+      thread: (_channel: string, id: string) => ({
+        snapshot: () => ({
+          status,
+          targetStatus: status,
+          target: status === "ready" ? { id } : undefined,
+          replies: [],
+          canLoadMore: false,
+          error: status === "error" ? "offline" : undefined,
+        }),
+        subscribe: () => () => {},
+        refresh: async () => {},
+        dispose: () => {},
+      }),
+      channels: {
+        list: () => ({ status: "ready" }),
+        subscribeList: () => () => {},
+        describe: () => ({ state: "found", name: "Source", readable: true }),
+      },
+    }) as unknown as RelaySession;
+  const failing = sessionWith("error");
+  const first = render(<Reader id="failed" session={failing} />);
+  await screen.findByText("Unavailable");
+  first.unmount();
+  render(<Reader id="failed" session={failing} />);
+  expect(screen.getByText("Loading")).toBeTruthy();
+  cleanup();
+
+  const view = render(<Reader id="handoff" session={sessionWith("ready")} />);
+  await screen.findByText("Ready handoff");
+  view.rerender(<Reader id="handoff" session={sessionWith("loading")} />);
+  expect(screen.getByText("Loading")).toBeTruthy();
+});
+
 it("renders without requesting a private source the viewer cannot read", async () => {
   const thread = vi.fn();
   const session = {

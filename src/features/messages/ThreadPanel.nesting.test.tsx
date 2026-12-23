@@ -1,25 +1,15 @@
 // @vitest-environment jsdom
-const emptyTyping: never[] = [];
-const emptyProfiles = new Map();
 import "@testing-library/jest-dom/vitest";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-  within,
-} from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createAgentLibrary } from "../agents/library";
+import type { ReactNode } from "react";
+import { expect, it, vi } from "vitest";
 import type { ChannelMessage } from "../relay/contracts";
-import type { RelaySession } from "../relay/session";
-import type { ThreadSnapshot } from "../relay/threads";
 import type { MessageComposerProps } from "./MessageComposer";
 import type { MessageRowProps } from "./MessageRow";
 import { DayDivider } from "./MessageTimestamp";
 import { ThreadPanel } from "./ThreadPanel";
+import { row, stubThreadLayout, threadSession } from "./thread-panel-testing";
 
 vi.mock("./use-reading", () => ({
   Reading: () => null,
@@ -41,7 +31,8 @@ vi.mock("./MessageRow", () => ({
     repliedAgents,
     stoppedRequest,
     recordedActivity,
-  }: MessageRowProps) => (
+    branchSummary,
+  }: MessageRowProps & { branchSummary?: ReactNode }) => (
     <article
       data-message-id={row.id}
       data-request={recordedActivity?.requestId}
@@ -58,6 +49,7 @@ vi.mock("./MessageRow", () => ({
       <button type="button" onClick={() => onReply?.(row.id)}>
         Reply to {row.content}
       </button>
+      {branchSummary}
     </article>
   ),
 }));
@@ -81,37 +73,7 @@ vi.mock("./MessageComposer", () => ({
     </section>
   ),
 }));
-// jsdom has no layout observer; browser resize behavior is covered in Playwright.
-vi.stubGlobal(
-  "ResizeObserver",
-  class {
-    observe() {}
-    disconnect() {}
-  },
-);
-
-beforeEach(() => {
-  HTMLElement.prototype.scrollIntoView = vi.fn();
-});
-afterEach(() => {
-  cleanup();
-  delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
-});
-function row(id: string, replyParentId?: string): ChannelMessage {
-  return {
-    id,
-    replyParentId,
-    channelId: "c",
-    authorId: "a".repeat(64),
-    content: id,
-    createdAt: 1,
-    mentions: [],
-    attachments: [],
-    reactions: [],
-    participants: [],
-    replyCount: 0,
-  };
-}
+stubThreadLayout();
 /** The top-level branch panel a displayed reply sits in. */
 function branchOf(text: string) {
   const branch = screen
@@ -121,50 +83,14 @@ function branchOf(text: string) {
   return branch;
 }
 function setup(messageId = "root") {
-  let snapshot: ThreadSnapshot = {
-    root: row("root"),
-    replies: [
-      row("parent", "root"),
-      row("child", "parent"),
-      row("grandchild", "child"),
-    ],
-    status: "ready",
-    error: undefined,
-    canLoadMore: false,
-    limited: false,
-  };
-  const listeners = new Set<() => void>();
-  const view = {
-    snapshot: () => snapshot,
-    subscribe: (fn: () => void) => {
-      listeners.add(fn);
-      return () => listeners.delete(fn);
-    },
-    refresh: async () => {},
-    loadMore: async () => {},
-    dispose: () => {},
-  };
-  const session = {
-    thread: () => view,
-    profiles: {
-      ensure: async () => {},
-      subscribe: () => () => {},
-      snapshot: () => emptyProfiles,
-    },
-    typing: { subscribe: () => () => {}, snapshot: () => emptyTyping },
-    agentChoices: createAgentLibrary(undefined).queries,
-    messages: { retry: () => {} },
-    media: () => undefined,
-    unread: {
-      subscribe: () => () => {},
-      snapshot: () => undefined,
-      attention: () => ({ unread: false }),
-      threadReadThrough: () => -1,
-    },
-  } as unknown as RelaySession;
+  const thread = threadSession([
+    row("parent", "root"),
+    row("child", "parent"),
+    row("grandchild", "child"),
+  ]);
   render(
     <ThreadPanel
-      session={session}
+      session={thread.session}
       scope="test"
       channelName="C"
       channelId="c"
@@ -173,20 +99,7 @@ function setup(messageId = "root") {
       onOpenLink={() => false}
     />,
   );
-  return {
-    setRoot(root: ChannelMessage | undefined) {
-      act(() => {
-        snapshot = { ...snapshot, root };
-        for (const fn of listeners) fn();
-      });
-    },
-    update(replies: ChannelMessage[], patch: Partial<ThreadSnapshot> = {}) {
-      act(() => {
-        snapshot = { ...snapshot, ...patch, replies };
-        for (const fn of listeners) fn();
-      });
-    },
-  };
+  return thread;
 }
 it("binds a flattened update to the request it claims in another reply level", () => {
   const h = setup();
@@ -413,28 +326,13 @@ it("retains expansion and parent identity through live zero-to-one child transit
   ).not.toBeInTheDocument();
 });
 it.each([
-  { childDay: 20, peerDay: 20, closedDays: [], openDays: [] },
-  {
-    childDay: 20,
-    peerDay: 21,
-    closedDays: ["2026-10-21"],
-    openDays: ["2026-10-21"],
-  },
-  {
-    childDay: 21,
-    peerDay: 20,
-    closedDays: [],
-    openDays: ["2026-10-21", "2026-10-20"],
-  },
-  {
-    childDay: 21,
-    peerDay: 21,
-    closedDays: ["2026-10-21"],
-    openDays: ["2026-10-21"],
-  },
+  { childDay: 20, peerDay: 20, days: [] },
+  { childDay: 20, peerDay: 21, days: ["2026-10-21"] },
+  { childDay: 21, peerDay: 20, days: [] },
+  { childDay: 21, peerDay: 21, days: ["2026-10-21"] },
 ])(
-  "uses visible message dates around a reply branch (child $childDay, peer $peerDay)",
-  async ({ childDay, peerDay, closedDays, openDays }) => {
+  "marks days only between top-level replies (child $childDay, peer $peerDay)",
+  async ({ childDay, peerDay, days }) => {
     const h = setup();
     const at = (day: number, minute: number) =>
       new Date(2026, 9, day, 13, minute).getTime() / 1000;
@@ -444,12 +342,12 @@ it.each([
       { ...row("child", "parent"), createdAt: at(childDay, 29) },
       { ...row("peer", "root"), createdAt: at(peerDay, 30) },
     ]);
-    const days = () =>
+    const shown = () =>
       Array.from(document.querySelectorAll("[data-day]"), (divider) =>
         divider.getAttribute("data-day"),
       );
     expect(screen.queryByText("child")).not.toBeInTheDocument();
-    expect(days()).toEqual(closedDays);
+    expect(shown()).toEqual(days);
     // A reply summary still separates bubble groups, even within the same day.
     expect(screen.getByText("peer").closest("article")).toHaveAttribute(
       "data-layout",
@@ -459,7 +357,8 @@ it.each([
     expand.focus();
     await userEvent.setup().keyboard("{Enter}");
     expect(screen.getByText("child").closest("article")).toHaveFocus();
-    expect(days()).toEqual(openDays);
+    // Opening the branch neither adds a divider inside it nor moves one.
+    expect(shown()).toEqual(days);
   },
 );
 it("targets a child, cancels on repeated Reply, resets after send and reveals the own branch", () => {
@@ -852,4 +751,65 @@ it("does not steal focus moved after removal but before queued recovery", async 
   send.focus();
   await act(async () => {});
   expect(send).toHaveFocus();
+});
+
+it("marks only stacked continuations with data-reply-continuation so trailing non-bubble replies keep their spine", () => {
+  const h = setup("first");
+  const agent = "b".repeat(64);
+  const reply = (
+    id: string,
+    extra: Partial<ChannelMessage> = {},
+  ): ChannelMessage => ({
+    ...row(id, "parent"),
+    threadRootId: "root",
+    ...extra,
+  });
+
+  // Same-author public continuation stacks onto the first reply; a trailing
+  // agents-audience reply or relayed reply keeps its own spine target.
+  h.update([
+    row("parent", "root"),
+    reply("first", { createdAt: 10 }),
+    reply("stacked", { createdAt: 11 }),
+    reply("trailing-agent", {
+      authorId: agent,
+      audience: "agents",
+      createdAt: 12,
+    }),
+    reply("trailing-relayed", {
+      createdAt: 13,
+      relayedFrom: {
+        agent,
+        channelId: "other",
+        verified: true,
+        notice: "Relayed",
+      },
+    }),
+  ]);
+  const item = (text: string) => {
+    const li = screen.getByText(text).closest("li");
+    if (!li) throw new Error(`Missing list item for ${text}`);
+    return li;
+  };
+  expect(item("first")).not.toHaveAttribute("data-reply-continuation");
+  expect(item("stacked")).toHaveAttribute("data-reply-continuation", "true");
+  expect(item("trailing-agent")).not.toHaveAttribute("data-reply-continuation");
+  expect(item("trailing-relayed")).not.toHaveAttribute(
+    "data-reply-continuation",
+  );
+
+  // A trailing collapsed activity group (multiple agents-audience steps) also
+  // stays non-continuation so the branch spine connects down to it.
+  h.update([
+    row("parent", "root"),
+    reply("first", { createdAt: 10 }),
+    reply("step-1", { authorId: agent, audience: "agents", createdAt: 11 }),
+    reply("step-2", { authorId: agent, audience: "agents", createdAt: 12 }),
+  ]);
+  const groupButton = screen.getByRole("button", {
+    name: /^Show activity history:/,
+  });
+  expect(groupButton.closest("li")).not.toHaveAttribute(
+    "data-reply-continuation",
+  );
 });

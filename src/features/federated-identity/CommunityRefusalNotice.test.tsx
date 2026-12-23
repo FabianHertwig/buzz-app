@@ -2,7 +2,9 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -12,8 +14,19 @@ import userEvent from "@testing-library/user-event";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import type { CommunityRefusal } from "../relay/http-admission";
 import { federatedFixture } from "./testing";
-import { CommunityRefusalNotice } from "./CommunitySignIn";
-afterEach(cleanup);
+import {
+  createRecovery,
+  RECOVERY_NOTICE_DELAY_MS,
+  type RecoverySource,
+} from "../relay/recovery";
+import {
+  CommunityRecoveryNotice,
+  CommunityRefusalNotice,
+} from "./CommunitySignIn";
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 
 function mount(
   refusal: CommunityRefusal,
@@ -71,18 +84,76 @@ it("asks an expired sign-in the same way, and a sign-in in progress can be cance
 
 // The relay rejected evidence from a session Buzz still holds: signing in
 // again means signing out of that server first, whatever its status says.
-it("signs in again when the refused session still looks signed in", async () => {
+it("checks a saved sign-in once before signing in again", async () => {
   const h = federatedFixture();
   h.publish({ status: "signed-in", email: "a@example.com" });
   const retry = mount("sign-in", h.service);
   const dialog = await notice("Sign in to open this community");
   expect(buttons(dialog)).toEqual(["Sign in again"]);
-  await userEvent
-    .setup()
-    .click(screen.getByRole("button", { name: "Sign in again" }));
+  const user = userEvent.setup();
+  // The refusal may be a request sent without the saved sign-in: ask the
+  // server again and retry, without signing out or opening the browser.
+  await user.click(screen.getByRole("button", { name: "Sign in again" }));
   await waitFor(() => expect(retry).toHaveBeenCalledOnce());
+  expect(h.service.askAgain).toHaveBeenCalledWith("wss://relay.example");
+  expect(h.service.signOut).not.toHaveBeenCalled();
+  expect(h.service.signIn).not.toHaveBeenCalled();
+  // Refused again with the same session: now it signs out and in.
+  cleanup();
+  mount("sign-in", h.service);
+  await user.click(
+    within(await notice("Sign in to open this community")).getByRole("button", {
+      name: "Sign in again",
+    }),
+  );
+  await waitFor(() => expect(h.service.signIn).toHaveBeenCalledOnce());
   expect(h.service.signOut).toHaveBeenCalledOnce();
-  expect(h.service.signIn).toHaveBeenCalledOnce();
+  expect(h.service.askAgain).toHaveBeenCalledOnce();
+});
+
+it("never signs out on a second click before the check's retry is refused", async () => {
+  const h = federatedFixture();
+  h.publish({ status: "signed-in", email: "a@example.com", revision: "held" });
+  let answer = () => {};
+  vi.mocked(h.service.askAgain).mockImplementation(
+    () => new Promise<void>((resolve) => (answer = resolve)),
+  );
+  const retry = vi.fn();
+  const notice = (attempt: number) => (
+    <ToastProvider>
+      <CommunityRefusalNotice
+        refusal="sign-in"
+        identity={h.service}
+        retry={retry}
+        relay="wss://relay.example"
+        attempt={attempt}
+      />
+    </ToastProvider>
+  );
+  const view = render(notice(1));
+  const user = userEvent.setup();
+  await user.click(
+    await screen.findByRole("button", { name: "Sign in again" }),
+  );
+  // A fast second click lands on a button that waits for the check.
+  const waiting = screen.getByRole("button", {
+    name: "Checking your sign-in…",
+  });
+  expect(waiting).toBeDisabled();
+  fireEvent.click(waiting);
+  fireEvent.click(waiting);
+  answer();
+  await waitFor(() => expect(retry).toHaveBeenCalledOnce());
+  // The retry has not been refused yet: still waiting, still signed in.
+  expect(
+    screen.getByRole("button", { name: "Checking your sign-in…" }),
+  ).toBeDisabled();
+  expect(h.service.signOut).not.toHaveBeenCalled();
+  // A fresh refusal of the retried attempt offers the sign-out.
+  view.rerender(notice(2));
+  await user.click(screen.getByRole("button", { name: "Sign in again" }));
+  await waitFor(() => expect(h.service.signOut).toHaveBeenCalledOnce());
+  expect(h.service.askAgain).toHaveBeenCalledOnce();
 });
 
 it("says plainly when this device has no sign-in for the community", async () => {
@@ -245,3 +316,43 @@ it.each(["access", "sign-in"] as const)(
     }
   },
 );
+
+// A saved sign-in that secure storage or the clock keeps from being checked
+// is retried on its own, but only the person can fix the cause.
+it("says when secure storage or the clock holds up a connected community's saved sign-in", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const h = federatedFixture();
+  const source: RecoverySource = {
+    status: () => "failed",
+    subscribe: () => () => {},
+    retry() {},
+  };
+  const recovery = createRecovery([source]);
+  render(<CommunityRecoveryNotice recovery={recovery} identity={h.service} />);
+  act(() => {
+    h.publish({ status: "unavailable", failure: "storage-unavailable" });
+  });
+  // Quiet until the recovery line shows.
+  expect(screen.queryByText(/credential permissions/)).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).toBeEmptyDOMElement();
+  await act(() => vi.advanceTimersByTimeAsync(RECOVERY_NOTICE_DELAY_MS + 100));
+  // One live region, mounted before the trouble, says the cause and the
+  // retry; the visible cause is not a second one.
+  const announced = () => screen.getByRole("status");
+  expect(announced()).toHaveTextContent(
+    /credential permissions.*Retrying automatically\.$/,
+  );
+  expect(screen.getAllByText(/credential permissions/)).toHaveLength(2);
+  // The network comes back by itself: only the retry is mentioned.
+  act(() => {
+    h.publish({ status: "unavailable", failure: "network-unavailable" });
+  });
+  expect(announced()).toHaveTextContent(
+    /^Buzz is having trouble connecting\. Retrying automatically\.$/,
+  );
+  act(() => {
+    h.publish({ status: "unavailable", failure: "clock-unavailable" });
+  });
+  expect(announced()).toHaveTextContent(/date and time settings/);
+  recovery.dispose();
+});

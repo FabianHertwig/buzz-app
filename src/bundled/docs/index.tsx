@@ -7,6 +7,9 @@ import { WorkingDocPanel, WorkingDocsPage } from "./WorkingDocsPage";
 import { DocsUiProvider } from "./ui";
 import { workingRoute } from "./working-route";
 import { DocLink } from "./DocLink";
+import { DocsSettings } from "./DocsSettings";
+import { createImagePreference } from "./image-preference";
+import { NoteIcon } from "../../shared/design-system/icons";
 import styles from "../../shared/InlineReference.module.css";
 
 export const inject = [
@@ -16,16 +19,32 @@ export const inject = [
   "panels",
   "agents",
   "conversation",
+  "settingsCards",
+  "communityReader",
 ];
 export const apply: PluginModule["apply"] = (ctx) => {
   const relay = ctx.relay;
-  const ui = { conversation: ctx.conversation.ui, panels: ctx.panels };
+  const imagePreference = createImagePreference();
+  const lifetime = new AbortController();
+  const settingsId = "settings";
+  const ui = {
+    conversation: ctx.conversation.ui,
+    panels: ctx.panels,
+    imagePreference,
+    openImageSettings() {
+      if (lifetime.signal.aborted) return;
+      void ctx.navigation.open({
+        version: 1,
+        kind: "settings",
+        section: `${ctx.pluginOwner?.id ?? "buzz.docs"}/${settingsId}`,
+      });
+    },
+  };
   ctx.agents.addInstructions({
     id: "docs",
     text: "For document deliverables, prefer a live Doc to a .md attachment unless the person requests a file. Call doc_help for the create/verify/link/update workflow. Update the same Doc on follow-ups; never broaden sharing automatically. Docs, Canvas and published notes use separate tools.",
   });
   const workspaces = new Map<RelaySession, DocsWorkspace>();
-  const lifetime = new AbortController();
   const getWorkspace = (session: RelaySession) => {
     session.lifetimeSignal.throwIfAborted();
     let workspace = workspaces.get(session);
@@ -46,8 +65,18 @@ export const apply: PluginModule["apply"] = (ctx) => {
   };
   ctx.effect(() => () => {
     lifetime.abort();
+    imagePreference.dispose();
     for (const workspace of workspaces.values()) workspace.dispose();
     workspaces.clear();
+  });
+  ctx.settingsCards.register({
+    id: settingsId,
+    title: "Docs",
+    group: "Plugins",
+    icon: NoteIcon,
+    component: ({ active }) => (
+      <DocsSettings preference={imagePreference} active={active} />
+    ),
   });
   for (const tool of docTools((client) => {
     const connection =
@@ -98,6 +127,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
       <DocsUiProvider value={ui}>
         <WorkingDocsPage
           {...props}
+          communities={ctx.communityReader}
           relay={relay}
           getWorkspace={getWorkspace}
           navigator={ctx.navigation}

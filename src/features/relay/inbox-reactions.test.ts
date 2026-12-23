@@ -85,6 +85,7 @@ function setup() {
     query,
     owner,
     react,
+    live: () => live,
     emit(batch: RelayEvent[], phase: "live" | "replay" = "live") {
       events.push(...batch);
       live.receive(batch, { phase, channelId: "room" });
@@ -252,6 +253,43 @@ it("withholds failed settlement, retries, and purges revoked data and pending hy
   await h.feed.ensure();
   expect(h.feed.snapshot().items).toEqual([]);
   expect(arrival).not.toHaveBeenCalled();
+});
+
+it("reads reactions again after a stream drop cancels their read", async () => {
+  const h = setup();
+  // Reconnecting reads the roster again.
+  h.events.push(
+    roster(h.relay, "room", [h.viewer.pubkey, h.alice.pubkey, h.bob.pubkey], 1),
+    metadata(h.relay, "room", "Room", 1),
+  );
+  h.live().state({ status: "connected", routes: [] });
+  h.live().established();
+  await h.feed.ensure();
+  h.events.push(h.react());
+  const release = h.hold();
+  const loading = h.feed.refresh();
+  await vi.waitFor(() =>
+    expect(
+      h.query.mock.calls.some(([filters]) =>
+        filters.some((filter) => filter.ids?.includes(h.target.id)),
+      ),
+    ).toBe(true),
+  );
+  h.live().state({ status: "retrying", routes: [] });
+  await loading;
+  expect(h.feed.snapshot()).toMatchObject({ status: "idle", error: undefined });
+  // Activity asks for it while the stream is down: it waits for reconnect.
+  await h.feed.ensure();
+  expect(h.feed.snapshot().status).toBe("idle");
+  release();
+  h.live().state({ status: "connected", routes: [] });
+  h.live().established();
+  await vi.waitFor(() =>
+    expect(h.feed.snapshot()).toMatchObject({
+      status: "ready",
+      items: [{ id: `reaction:${h.target.id}` }],
+    }),
+  );
 });
 
 it("withholds previews when a deletion references an unloaded second target", async () => {

@@ -41,6 +41,23 @@
   margin-inline: calc(var(--space-1) * -1);
 }
 
+/* A button cannot shrink away like text, so it takes its width and wraps
+   to the next line instead of clipping past the panel edge. */
+.refreshSlot:has(.refreshIndicator) {
+  flex: 0 0 auto;
+  width: auto;
+}
+
+.refreshIndicator {
+  padding-inline-start: var(--space-3);
+}
+
+@media (hover: none) {
+  .refreshSlot:has([role="alert"]) {
+    max-width: 100%;
+  }
+}
+
 .refreshStatus {
   min-width: 0;
   padding-inline-start: var(--space-3);
@@ -65,6 +82,7 @@
   min-height: 0;
   min-width: 0;
   overflow: auto;
+  padding-bottom: var(--space-panel-inset);
 }
 
 .toolbar {
@@ -100,11 +118,17 @@
 .list {
   list-style: none;
   margin: 0;
-  padding: 0 var(--space-row-gap) var(--space-panel-inset);
+  padding: 0;
 }
 
 .row {
   min-width: 0;
+}
+
+.rowBody {
+  box-sizing: border-box;
+  min-width: 0;
+  padding-inline: var(--space-row-gap);
 }
 
 .rowSurface {
@@ -127,7 +151,8 @@
 }
 
 @media (max-width: 600px) {
-  .row {
+  /* Placed inside the <li> so Virtua's contentRect.height includes the gap. */
+  .rowBody {
     padding-bottom: var(--space-3);
   }
 }
@@ -155,7 +180,6 @@
 }
 
 .reactionPreview {
-  max-inline-size: 64ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

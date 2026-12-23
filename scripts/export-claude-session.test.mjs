@@ -28,7 +28,7 @@ it("shows the request of an exact-record event, in a turn or a steer", () => {
   ])
     expect(
       shown(
-        `<context>\nChannel: dev\n</context>\n\n<${tag}>\n${eventBody(event, "fix <it>")}\n</${tag}>`,
+        `<context>\nChannel: dev\n</context>\n\n<${tag}>\n${eventBody({ ...event, content: "fix <it>" })}\n</${tag}>`,
       ),
     ).toBe("fix <it>");
 });
@@ -36,8 +36,18 @@ it("shows the request of an exact-record event, in a turn or a steer", () => {
 it("shows a request holding a line or paragraph separator", () => {
   for (const request of ["a\u2028b", "a\u2029b"])
     expect(
-      shown(`<buzz-event>\n${eventBody(event, request)}\n</buzz-event>`),
+      shown(
+        `<buzz-event>\n${eventBody({ ...event, content: request })}\n</buzz-event>`,
+      ),
     ).toBe(request);
+});
+
+it("shows an earlier exact-record event by its Request line", () => {
+  expect(
+    shown(
+      `<buzz-event>\n${JSON.stringify(event)}\nRequest: "fix"\n</buzz-event>`,
+    ),
+  ).toBe("fix");
 });
 
 it("shows older events by their content", () => {

@@ -2,10 +2,13 @@
 import type { ComponentType, ReactElement, ReactNode, Ref } from "react";
 import type { Contribution, MatchOrder } from "../../plugins/contributions";
 import type { VoiceRecording } from "../relay/voice-media";
+import type { MediaSize } from "../relay/transport";
 import type { Attachment, ChannelMessage } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
+import type { PageNavigation } from "../navigation/service";
 import type { ComposerSession } from "../messages/composer-session";
 import type { OutgoingMessage } from "../messages/outgoing-message";
+import type { Panels } from "../panels/service";
 
 /**
  * Opens a target, such as a plugin panel URL, where the conversation host
@@ -55,11 +58,18 @@ export type ComposerToolProps = Readonly<{
   insertText(text: string): boolean;
   /** Atomically insert display text and explicit notification intent at the caret.
    * Prose never resolves to identities. Membership is checked by session delivery.
-   * Like insertText, this command is revoked with the tool/destination lifetime. */
-  insertMention(recipient: Readonly<{ pubkey: string; name: string }>): boolean;
+   * Like insertText, this command is revoked with the tool/destination lifetime.
+   * `agent` says the chooser offered the recipient as an agent. */
+  insertMention(
+    recipient: Readonly<{ pubkey: string; name: string; agent?: true }>,
+  ): boolean;
   /** All-or-nothing insertion of a saved selection as individual mentions. */
   insertMentions(
-    recipients: readonly Readonly<{ pubkey: string; name: string }>[],
+    recipients: readonly Readonly<{
+      pubkey: string;
+      name: string;
+      agent?: true;
+    }>[],
   ): boolean;
   /** Replace all selected mentions in one undoable edit, preserving prose and focus.
    * An empty selection clears mentions. Rejected while editing a sent message. */
@@ -91,14 +101,50 @@ export type FileCardProps = Readonly<{
   onOpenLink(url: string): boolean;
   onPreview?: (() => void) | undefined;
   typeLabel?: string | undefined;
+  /** One more button on a card with `onPreview`, before Download, drawn
+   * like it, such as Copy or Show files. The renderer decides when it shows
+   * and what it does. Hosts without `FileCardComponent.supportsAction`
+   * leave it out. */
+  action?: FileCardAction | undefined;
 }>;
+export type FileCardAction = Readonly<{
+  /** The button's accessible name and tooltip. It never changes. */
+  label: string;
+  icon: ReactElement;
+}> &
+  (
+    | Readonly<{ onClick(): void; copy?: undefined }>
+    | Readonly<{
+        /** The text to copy. The host writes it and confirms it, as every
+         * host copy button does: a check and a "Copied" announcement for
+         * 1.5 seconds, or an error toast when this rejects, resolves to
+         * anything but a string, or the write fails. The button stays
+         * disabled until the promise settles, so one that never settles
+         * leaves it that way. A copy that finishes after the card is gone,
+         * after any newer copy in Buzz, or after Buzz lost focus, is dropped. */
+        copy(): string | Promise<string>;
+        onClick?: undefined;
+      }>
+  );
+/** The host's file card, as attachment renderers receive it. */
+export type FileCardComponent = ComponentType<FileCardProps> &
+  Readonly<{
+    /** Draws `FileCardProps.action`. Older hosts lack it and ignore the
+     * prop, so a renderer checks it before relying on its action. */
+    supportsAction?: true;
+  }>;
 export type AttachmentRendererProps = Readonly<{
   attachment: Attachment;
   source: string;
   placement?: "message" | "composer";
   message?: ChannelMessage | undefined;
-  FileCard?: ComponentType<FileCardProps> | undefined;
+  FileCard?: FileCardComponent | undefined;
   onRemove?: (() => void) | undefined;
+  /** The slot the host draws the card in, present only when the card sits in
+   * a message's preview rail, as `LinkPreviewProps.size` is: `large` only when
+   * its `sizes` declared it.
+   * Buzz 1.0.16 and later; `large` with `AttachmentRenderer.sizes`. */
+  size?: "small" | "large" | undefined;
 }> &
   TargetOpener;
 export type AttachmentRenderer = Readonly<{
@@ -107,6 +153,23 @@ export type AttachmentRenderer = Readonly<{
   matches(attachment: Attachment): boolean;
   /** Claim strength when several renderers match an attachment; see `MatchOrder`. */
   order?: MatchOrder<Attachment> | undefined;
+  /** @deprecated Every file or audio card is drawn in the message's preview
+   * rail, as `LinkPreviewRenderer.rail` once opted in, so this does nothing.
+   * Videos and images stay out of the rail, except, from Buzz 1.0.21, an image
+   * some attachment renderer claims. */
+  rail?: true | undefined;
+  /** The sizes this renderer can draw an attachment's card at, with the rules
+   * of `LinkPreviewRenderer.sizes`: asked once per attachment, with only what
+   * the message says about it before anything loads, so it must be
+   * synchronous and side-effect free. Undefined means small only. A large
+   * card goes in the message's rail of large cards, ahead of its large link
+   * cards. The composer's row has no large slot: a draft's card that can be
+   * small draws small, and one that can only be large is replaced by the
+   * host's fallback. Hosts that honour it set `conversation.attachmentSizes`;
+   * older ones ignore it. */
+  sizes?:
+    | ((attachment: AttachmentSummary) => CardSizes | undefined)
+    | undefined;
   component: ComponentType<AttachmentRendererProps>;
 }>;
 export type ReactionToolProps = Readonly<{
@@ -123,6 +186,12 @@ export type ComposerTool = Readonly<{
   title: string;
   /** Lower values appear first; defaults to zero. Equal values sort by contribution key. */
   order?: number;
+  /** `send` puts the tool just before the Send button, as a compact control,
+   * instead of in the tool row. The host shows it only while composing a new
+   * message, not while editing a sent one. Hosts that support it set
+   * `conversation.sendTools`; older hosts ignore it and show the tool in the
+   * row. */
+  placement?: "send" | undefined;
   component: ComponentType<ComposerToolProps>;
   /** Optional emoji-only chooser for the message reaction row. */
   reactionComponent?: ComponentType<ReactionToolProps>;
@@ -142,11 +211,17 @@ export type InlineRenderer = Readonly<{
     TargetOpener & {
       text: string;
       content: InlineContent;
-      media(url: string): string | undefined;
+      /** `size` asks a relay image for a smaller variant (see `MediaSize`). */
+      media(url: string, size?: MediaSize): string | undefined;
     }
   >;
 }>;
-/** Link presentation only. The host retains the anchor, destination and activation. */
+/** How a link appeared in the message source. */
+export type LinkWritten = "bare" | "angle" | "labeled";
+
+/** Link presentation only. The host retains the anchor, destination and activation.
+ * A `buzz://plugin?id=<id>` link goes only to plugin `<id>`'s renderers, then
+ * the host's, whatever another plugin's `order`. */
 export type LinkRenderer = Readonly<{
   id: string;
   title: string;
@@ -154,7 +229,19 @@ export type LinkRenderer = Readonly<{
   /** Claim strength when several renderers match a URL; see `MatchOrder`. */
   order?: MatchOrder | undefined;
   className?: string | undefined;
-  component: ComponentType<{ url: string }>;
+  /** `written` is how the author wrote the link: bare, in angle brackets, or
+   * with a label. Angle brackets mean no preview was asked for, so draw the link
+   * inline with no card. `messageId` names the message holding the link, absent
+   * outside one. `interactive` is false for a composer decoration or preview.
+   * `dismiss` is present only when the viewer may edit that message and the
+   * link can be rewritten to angle brackets; it publishes that single edit. */
+  component: ComponentType<{
+    url: string;
+    written: LinkWritten;
+    messageId?: string | undefined;
+    interactive: boolean;
+    dismiss?: (() => Promise<void>) | undefined;
+  }>;
 }>;
 export type LinkPreviewProps = Readonly<{
   url: string;
@@ -166,20 +253,80 @@ export type LinkPreviewProps = Readonly<{
   /** The message's `TargetOpener`, for targets other than `url`, such as the
    * plugin's own panel. Absent on hosts that predate it. */
   opener?: TargetOpener | undefined;
+  /** Tells the host what the card has to show. Among a message's cards the
+   * host hides the empty ones, keeping only the first when every card is
+   * empty. A card that never reports counts as `found`. Absent on hosts that
+   * predate it. */
+  report?: ((content: LinkPreviewContent) => void) | undefined;
+  /** Present only when the viewer may edit the message and the link that
+   * earned this card can be rewritten without losing anything the author wrote.
+   * Publishes one edit that rewrites that link to `<url>`, which asks for no
+   * preview, and rejects with an `Error` if the message has changed so that the
+   * link is no longer there as drawn. */
+  dismiss?: (() => Promise<void>) | undefined;
+  /** The slot the host draws the card in: only a size the renderer's `sizes`
+   * declared for the link, and `small` without them. `small` is 58px tall at
+   * the default text size, scaling with it, and at most 24rem wide, narrowing
+   * with the column: an optional 40px tile, a one-line title and one caption
+   * line, as `ui.SmallCard` draws them.
+   * `large` is 15rem tall and as wide as the declared aspect, narrowed to
+   * the column.
+   * In a sent message, a card alone in its row widens up to 40rem, narrowed
+   * the same way, at the same height: a `ui.SmallCard` to fit its text, so
+   * its width can change as the text loads, and a large card to the full
+   * 40rem, so fill it, cropping rather than letterboxing. A small card that
+   * draws itself keeps the 24rem slot. Drafts in the composer keep these
+   * sizes. Absent on hosts that predate it. */
+  size?: "small" | "large" | undefined;
 }>;
+/** What `AttachmentRenderer.sizes` is told about an attachment. */
+export type AttachmentSummary = Readonly<{
+  url: string;
+  name?: string | undefined;
+  mime?: string | undefined;
+  size?: number | undefined;
+}>;
+/** What a link's or attachment's card can draw, from `LinkPreviewRenderer.sizes`
+ * or `AttachmentRenderer.sizes`. */
+export type CardSizes = Readonly<{
+  /** Can draw the host's small card. */
+  small?: true | undefined;
+  /** Can draw large, at this shape: `aspect` is width over height, held
+   * between 0.6 and 2. */
+  large?: Readonly<{ aspect: number }> | undefined;
+  /** A hint; the host decides. Default `small`. */
+  prefer?: "small" | "large" | undefined;
+}>;
+/** What a link preview has to show: `empty` when it adds nothing the link
+ * doesn't already say, `loading` until it knows. */
+export type LinkPreviewContent = "loading" | "found" | "empty";
+/** What a renderer that sets `drafts` gets: `messageId` is absent while the
+ * card previews a link in the composer's draft, which no message holds yet. */
+export type DraftLinkPreviewProps = Omit<LinkPreviewProps, "messageId"> &
+  Readonly<{ messageId?: string | undefined }>;
 /** Whether a link preview renderer can draw its cards. */
 export type LinkPreviewStatus = "checking" | "ready" | "needs-setup";
 /** A card below a message for one of its links. The lowest `order` among
  * matches draws it, so a plugin can claim its own URLs ahead of the default
- * web card; a component that renders nothing leaves the link without a card.
- * Links written `<url>`, in code, or naming an attachment get no card. */
+ * web card; a component that renders nothing, or only hidden elements, leaves
+ * the link without a card: the card is hidden and takes no space in the rail,
+ * though its link still counts toward the five a message previews. Draw a
+ * placeholder while loading, so a card keeps its place.
+ * Links written `<url>`, in code, or naming an attachment get no card.
+ *
+ * With `drafts`, the card also previews the link while it is still in the
+ * composer, so the author can remove it before sending. A card for a link
+ * whose winning renderer doesn't set it waits until the message is sent.
+ *
+ * Besides HTTPS links, a renderer is offered `buzz://plugin?id=<id>` links,
+ * the same way as a `LinkRenderer`: only plugin `<id>` may claim them. Hosts
+ * that predate this offer only HTTPS links. */
 export type LinkPreviewRenderer = Readonly<{
   id: string;
   title: string;
   matches(url: string): boolean;
   /** Claim strength when several renderers match a URL; see `MatchOrder`. */
   order?: MatchOrder | undefined;
-  component: ComponentType<LinkPreviewProps>;
   /** Side-effect free, like a decision provider's `status()`. While it is
    * `checking` the link has no card; while it is `needs-setup` the host draws
    * a card that opens `settings`. Absent means always `ready`. Needs
@@ -189,9 +336,45 @@ export type LinkPreviewRenderer = Readonly<{
   subscribe?: ((listener: () => void) => () => void) | undefined;
   /** The id of a Settings card this plugin registers, where setup happens. */
   settings?: string | undefined;
-}>;
+  /** @deprecated Every card is drawn in the message's preview rail now, so
+   * this does nothing. The host gives each card the same fixed slot, clips
+   * whatever draws past it and passes `size`. The card should fill the slot
+   * (`width: 100%; height: 100%`), be its final size on the first frame, keep
+   * one line of title and one of caption, and leave the top-right 28px square
+   * to the remove control when `dismiss` is present; `ui.SmallCard` does all
+   * of this. */
+  rail?: true | undefined;
+  /** The sizes this renderer can draw `url`'s card at. The host calls it
+   * only for links this renderer claimed, where `matches` returned true and
+   * it won on `order`, once per link before the card renders, so it must be
+   * synchronous and side-effect free. Undefined means small only. A card
+   * draws large when it can only be large or prefers large, and small
+   * otherwise, whatever the cards beside it draw.
+   * Large cards get a rail of their own apart from the small ones, the
+   * host's file and audio cards included. The composer follows the same
+   * rules. The host passes only a size the card declared, and ignores keys
+   * it doesn't know, so later sizes and hints won't change what an existing
+   * renderer gets. A card that can only be large, where a surface can't fit
+   * large, gets the host's own small link card instead. Buzz 1.0.16 and
+   * later; set `minBuzzVersion` rather than checking. */
+  sizes?: ((url: string) => CardSizes | undefined) | undefined;
+}> &
+  (
+    | Readonly<{
+        drafts?: false | undefined;
+        component: ComponentType<LinkPreviewProps>;
+      }>
+    | Readonly<{
+        drafts: true;
+        component: ComponentType<DraftLinkPreviewProps>;
+      }>
+  );
 /** Presentation for a fenced code block, chosen by its info-string language.
  * The host retains the frame and copy action; failure or removal restores the code. */
+/** Renders a language-tagged fenced code block in conversations. To also reject
+ * invalid blocks before `buzz-mcp` publishes them, pair with a
+ * `CodeBlockValidator` (`src/features/markdown/code-fences.ts`) and register it
+ * in `src/buzz-mcp/code-blocks.ts`. */
 export type CodeBlockRenderer = Readonly<{
   id: string;
   title: string;
@@ -223,10 +406,27 @@ export type ComposerAccessoryProps = Readonly<{
   /** Agents with a later public reply to this request; their outcome captions
    * follow that reply instead of this message. */
   repliedAgents?: readonly string[] | undefined;
+  /** Agents with a later public message in this message's conversation,
+   * whatever it answers. A host passes one of these two lists, by where it
+   * shows their work still running.
+   *
+   * `followingAgents`: in the conversation's own activity cue, at its end.
+   * The work stays under this message until that cue shows it. */
+  followingAgents?: readonly string[] | undefined;
+  /** `anchoredAgents`: under a later message of the agent's, which the host
+   * names with `useWorkPlaces` and marks with `anchorsWork`. The work stays
+   * under this message while the host names none or its row is not mounted,
+   * and never goes to the conversation's cue. A host may pass every row the
+   * same list, of agents with a later message anywhere in the conversation:
+   * the places it names say which follow this message. */
+  anchoredAgents?: readonly string[] | undefined;
+  /** This row is where its host places its author's work still running on an
+   * earlier message. */
+  anchorsWork?: boolean | undefined;
   /** The request this row is its author's latest public reply to; that
    * author's outcome caption follows this row. */
   stoppedRequest?: ChannelMessage | undefined;
-  /** Host geometry for response-side accessories. */
+  /** Host geometry for response- and summary-placed accessories. */
   messageLayout?: "timeline" | "thread" | "continuation" | undefined;
   /** A single selected decorator may wrap the host summary with its preview.
    * Render without activity when idle; the host owns reply counts/navigation. */
@@ -247,8 +447,12 @@ export type ComposerAccessoryProps = Readonly<{
 }>;
 export type ComposerAccessory = Readonly<{
   /** Defaults to the composer. Message accessories sit beside reactions;
-   * response accessories occupy an incoming row after the triggering message. */
-  placement?: "composer" | "message" | "response";
+   * response accessories occupy an incoming row after the triggering message.
+   * Summary accessories sit inline after a message's reply summary, on the
+   * host's summary line, only while that summary shows; every matching one
+   * renders. Hosts that support it set `conversation.summaryAccessories`;
+   * older hosts refuse the placement. */
+  placement?: "composer" | "message" | "response" | "summary";
   /** Opt into decorating the message summary; only the first ordered owner wins. */
   decoratesMessageSummary?: boolean;
   id: string;
@@ -256,6 +460,43 @@ export type ComposerAccessory = Readonly<{
   order?: number;
   component: ComponentType<ComposerAccessoryProps>;
 }>;
+/** Where the host is drawing a message. A thread supplies its loaded root
+ * for first-level replies only. This conveys no change to the signed message. */
+export type MinimizedMessageContext = Readonly<{
+  layout: "timeline" | "thread";
+  threadRoot?: ChannelMessage | undefined;
+}>;
+
+/** Optional single-line presentation of the first matching renderer.
+ * The host controls placement, grouping and inline disclosure. */
+export type MinimizedMessagePresentation = Readonly<{
+  /** Pure, synchronous. Defaults to !!message.threadTitle. A throw declines. */
+  eligible?(message: ChannelMessage, context: MinimizedMessageContext): boolean;
+  /** Plain text. Missing, blank or throwing uses the host's message title. */
+  title?(message: ChannelMessage): string;
+  /** Missing or failed badges fall back to the matching gutter mark, then the host. */
+  badge?: ComponentType<{ message: ChannelMessage; className?: string }>;
+  /** Only true consumes activation. Otherwise the host opens the card inline. */
+  open?(message: ChannelMessage): boolean;
+  /** Notify when eligibility or title may have changed. */
+  subscribe?(listener: () => void): () => void;
+}>;
+
+/** Synchronous, local presentation only. In contribution-key order, the first
+ * true keeps the message full size. Throws are logged and count as false.
+ * Cannot make a message eligible or grant access to it. */
+export type MinimizationPolicy = Readonly<{
+  id: string;
+  keepExpanded(
+    context: MinimizedMessageContext &
+      Readonly<{
+        message: ChannelMessage;
+        viewer: string | undefined;
+      }>,
+  ): boolean;
+  subscribe(listener: () => void): () => void;
+}>;
+
 /** A whole message body, not an inline Markdown segment. No data or delivery ownership. */
 export type MessageRenderer = Readonly<{
   id: string;
@@ -270,24 +511,95 @@ export type MessageRenderer = Readonly<{
     attachment: ChannelMessage["attachments"][number],
   ): boolean;
   component: ComponentType<TargetOpener & { message: ChannelMessage }>;
+  /** True when the component is the whole message and draws its own surface:
+   * the host leaves out the message bubble's padding and fill, as it does for
+   * a diff. The bubble returns if the component fails and the text shows. */
+  ownsSurface?: boolean;
+  minimized?: MinimizedMessagePresentation;
 }>;
+/** The message menu groups a message action can join. */
+export type MessageActionGroup = "primary" | "share" | "more";
 /** A message action. The host owns placement, focus and row lifetime. */
 export type MessageAction = Readonly<{
   id: string;
   title: string;
-  icon?: ComponentType;
+  /** Gets `pressed` when the action is a toggle, to draw its on state. */
+  icon?: ComponentType<{ pressed?: boolean | undefined }>;
   matches(message: ChannelMessage, session: RelaySession): boolean;
+  /** Makes the action a toggle, such as Save: the host shows its toolbar
+   * button pressed and its menu entry checked while this answers true, keeps
+   * `title` as the name, and reads it again on `subscribe`. */
+  pressed?: (message: ChannelMessage, session: RelaySession) => boolean;
+  /** Notifies rendered rows when `matches` may give a different answer for an
+   * already visible message, such as after an asynchronous check settles. */
+  subscribe?: (listener: () => void) => () => void;
   /** `menu` mounts inside the menu. `toolbar` uses a host icon button.
+   * `open` takes over the tap on a message row that opens its thread, such as
+   * a one-line thread title: the host mounts the component instead of
+   * opening the thread, and keeps Reply and the reply count opening the
+   * thread. The first matching `open` action by `order`, then contribution
+   * key, wins; it shows in no menu or toolbar there. Elsewhere it shows only
+   * at `openFallback`. Hosts that support it set
+   * `conversation.messageOpenActions`; older hosts list it in the menu.
    * Without a placement, the host adds a menu entry that opens the component. */
-  placement?: "menu" | "toolbar";
-  /** Mounted on activation, or inside the menu for `menu`; call close() to dismiss. */
+  placement?: "menu" | "toolbar" | "open";
+  /** Where an `open` action shows on rows whose tap it does not claim, such
+   * as a title shown in full in its thread, a reply, or a title row another
+   * `open` action claims. `toolbar` uses a host icon button; `menuItem` adds
+   * a menu entry that opens the component, as an action without a placement
+   * does. Without it, the action shows nowhere on those rows. */
+  openFallback?: "toolbar" | "menuItem";
+  /** Where the action sits in the message menu, beside the host's items:
+   * `primary`, the first and most prominent group (mark as unread), `share`
+   * (reply, forward, copy) or `more` (follow thread, pin, view activity),
+   * shown in that order, with the host's edit and delete items between
+   * `share` and `more`. Defaults to `more`, as does a group the host does
+   * not know. */
+  group?: MessageActionGroup;
+  /** Sorts the action among the other plugin actions of its group, and among
+   * toolbar actions; lower first, then by contribution key. Defaults to 0. */
+  order?: number;
+  /** Mounted on activation, or inside the menu for `menu`; call close() to
+   * dismiss. A `menu` component of an action with `popover` also gets
+   * `openPopover`. */
   component: ComponentType<
     TargetOpener & {
       message: ChannelMessage;
       session: RelaySession;
       close(): void;
+      /** Shows this action's `popover` beside `from`, the menu item that
+       * asked, once the menu has closed. Ignored once the menu is gone or
+       * when `from` isn't on the page. Absent on older hosts, outside the
+       * message menu, and on actions without `popover`. */
+      openPopover?: ((from: Element) => void) | undefined;
     }
   >;
+  /**
+   * A short form for the message, such as a custom value after a menu
+   * component's presets. Only a `menu` action can have one, and its
+   * component opens it by calling `openPopover(from)` from a menu item that
+   * closes the menu, with that item. The host reads where the item is at
+   * that call, then draws the popover beside that spot once the menu has
+   * closed, with `title` as its heading and accessible name. It moves with
+   * the message as the timeline scrolls. The host owns its dismissal (Escape
+   * or a press outside), focus and teardown: it closes when the component
+   * calls `close()`, the action stops matching, the row goes away, the
+   * conversation is hidden or another of the row's actions opens. The plugin
+   * owns the title and the content. Pure presentation: it grants no
+   * authority beyond what the component already holds. Hosts that support
+   * it set `conversation.messageActionPopovers`; older hosts ignore it and
+   * never pass `openPopover`.
+   */
+  popover?: Readonly<{
+    title: string;
+    component: ComponentType<
+      TargetOpener & {
+        message: ChannelMessage;
+        session: RelaySession;
+        close(): void;
+      }
+    >;
+  }>;
   /**
    * Optional presentation beside the message timestamp, such as a state mark.
    * Rendered only while `matches` passes: hiding the menu entry hides the mark.
@@ -314,7 +626,51 @@ export type LinkPreviewSettings = Readonly<{
   subscribe(listener: () => void): () => void;
   open(section: string): void;
 }>;
+/** Optional presentation for an eligible thread-title message. The host still
+ * owns grouping, reading state, the tray and the default thread destination. */
+export type GutterMark = Readonly<{
+  id: string;
+  title: string;
+  matches(message: ChannelMessage): boolean;
+  /** The host draws the kind badge on single marks, in hover rows and on the
+   * message's thread-title line. */
+  badge: ComponentType<{ message?: ChannelMessage; className?: string }>;
+  /** Opens a matching thread from a hover-card row, a title line in the
+   * expanded tray, or a Command/Control-click on a single mark. A plain click
+   * or Enter on any mark expands it. Return true after opening the
+   * destination. Otherwise a plain Solo title without replies opens inline,
+   * and ordinary thread titles open their thread. */
+  open?(message: ChannelMessage): boolean;
+}>;
+
+/** Hides the thread composer's channel broadcast choice, "Also send to
+ * channel". Buzz asks while it renders a thread and again when a listener
+ * given to `subscribe` is called, so `hide` must answer at once from local
+ * state and may be asked often, including where the host offers no choice.
+ *
+ * Any one policy that answers exactly `true` hides the choice and clears a
+ * check the viewer made, and Buzz then asks no further policy. Any other
+ * answer leaves the choice to the host's usual eligibility rules and to other
+ * policies. A `hide` that throws counts as false and is logged, so a policy
+ * that fails does not hide the choice: it shows wherever the host offers it,
+ * unless another policy hides it. Policies can only hide: none can show a
+ * choice the host would not offer. */
+export type ThreadBroadcastPolicy = Readonly<{
+  id: string;
+  hide(
+    context: Readonly<{
+      channelId: string;
+      threadRootId: string;
+      /** Whether a loaded root or reply was posted by another person. */
+      hasOtherHuman: boolean;
+    }>,
+  ): boolean;
+  subscribe(listener: () => void): () => void;
+}>;
+
 export type ConversationExtensions = Readonly<{
+  minimizationPolicies?: ContributionReader<MinimizationPolicy>;
+  gutterMarks?: ContributionReader<GutterMark>;
   attachments?: ContributionReader<AttachmentRenderer>;
   messages?: ContributionReader<MessageRenderer>;
   actions?: ContributionReader<MessageAction>;
@@ -324,12 +680,53 @@ export type ConversationExtensions = Readonly<{
   inline: ContributionReader<InlineRenderer>;
   completions?: ContributionReader<ComposerCompletion>;
   links?: ContributionReader<LinkRenderer>;
+  linkPanels?: Pick<Panels, "resolve" | "subscribe"> | undefined;
   linkPreviews?: ContributionReader<LinkPreviewRenderer>;
   /** Plugin Settings cards by `plugin/card` key, for a link preview's setup card. */
   settings?: LinkPreviewSettings | undefined;
   codeBlocks?: ContributionReader<CodeBlockRenderer>;
   annotators?: ContributionReader<ComposerAnnotator>;
   sendGates?: ContributionReader<SendGate>;
+  detailsPolicies?: ContributionReader<DetailsPolicy>;
+  threadBroadcastPolicies?: ContributionReader<ThreadBroadcastPolicy>;
+  composerDefaults?: ContributionReader<ComposerDefault>;
+}>;
+/** An opt-in automatic recipient set, or the eligible agents tagged by the
+ * viewer's latest message in this conversation. Empty sets suppress fallback;
+ * neither form changes a saved draft or anything the viewer edited. */
+export type ComposerRecipientSet =
+  | readonly string[]
+  | Readonly<{ source: "latest-message" }>;
+/** Who a conversation's top-level composer starts addressed to, such as the
+ * agent a channel is assigned to. While the composer holds nothing the viewer
+ * typed, edited or attached, Buzz tags this recipient instead of the agents
+ * the viewer's latest top-level message notified, and tags it again after a
+ * send that left the next message addressed to no one. Until the viewer
+ * changes the draft, the tag follows later answers, and is removed when no
+ * default answers. A draft the viewer saved,
+ * including one whose tag they removed, keeps its own recipients. Thread
+ * replies, edits and composers whose page supplies its own default are
+ * unaffected.
+ *
+ * Buzz asks defaults in contribution-key order; the first whose `recipient`
+ * answers a key that can be tagged in that conversation wins. Any other
+ * answer, or a throw, passes to the next. `recipient` must answer at once
+ * from local state: Buzz asks on render. Call the listener given to
+ * `subscribe` whenever an answer may have changed.
+ *
+ * With `conversation.composerRecipientSets`, an array claims the default even
+ * when empty or all its keys are ineligible. `{ source: "latest-message" }`
+ * takes only the eligible agents tagged by the viewer's latest message here,
+ * respecting their history preference; it never searches older messages or
+ * falls back to other defaults. These forms also refresh an untouched Solo
+ * toolbar. Membership, name resolution and send checks still apply. */
+export type ComposerDefault = Readonly<{
+  id: string;
+  recipient(
+    channelId: string,
+    session: RelaySession,
+  ): string | ComposerRecipientSet | undefined;
+  subscribe(listener: () => void): () => void;
 }>;
 /** Decides whether a message a conversation composer is about to publish
  * goes out now. The host asks gates in contribution-key order, after the
@@ -351,6 +748,34 @@ export type SendGate = Readonly<{
   ): boolean | Readonly<{ refuse: string }>;
 }>;
 export type { OutgoingMessage };
+/** The kind of conversation a message shows in. */
+export type ConversationKind = "solo" | "dm" | "channel";
+/** Where a details message shows, for a `DetailsPolicy`. */
+export type DetailsPolicyContext = Readonly<{
+  /** A Solo chat, a DM or any other channel. */
+  conversationKind: ConversationKind;
+  /** Whether it is the last public message in this view, a channel's or a
+   * thread's. In a thread without replies, that is the root. It is not the
+   * latest details message. */
+  isLatest: boolean;
+}>;
+/** Opens a details message in full where it first shows, instead of its
+ * opening brief with Show more. Answer true to open it; any other answer,
+ * including a throw, leaves it to the host and to other policies, and any one
+ * policy that answers true opens it. Policies can only open: once one opens a
+ * message, it stays open as newer messages arrive, until the reader folds it,
+ * and the reader's own Show more or Show less always wins. Asked only in a
+ * conversation's timeline or thread, never elsewhere a message shows, and on
+ * renders until one opens it, so answer at once. The message is a frozen
+ * copy. */
+export type DetailsPolicy = Readonly<{
+  id: string;
+  title: string;
+  opensByDefault(
+    message: ChannelMessage,
+    context: DetailsPolicyContext,
+  ): true | undefined;
+}>;
 
 /** One document revision of the draft an annotator may mark: the projected text
  * completion providers observe, without the selection. `prose` lists its
@@ -415,6 +840,9 @@ export type CompletionQuery = Readonly<{
 export type CompletionPending = Readonly<{
   name: string;
   resolve(signal: AbortSignal): Promise<CompletionResolution>;
+  /** Bundled providers only: the typed `@.name` settles as a name given
+   * without notifying them. */
+  quiet?: true | undefined;
 }>;
 /** The recipient; null for prose; or, when only longer known names kept the
  * name from selecting over the complete choice set, those names, each
@@ -496,6 +924,28 @@ export type ComposerCompletion = Readonly<{
   id: string;
   title: string;
   order?: number;
+  /** Typed keys that accept this provider's exact match (`spaceId`), as `:`
+   * closes `:tada:`. Each is Space or one punctuation or symbol character, as
+   * `KeyboardEvent.key` reports it; the host ignores any other entry. Absent,
+   * Space alone; empty, none, so only Enter, Tab or a click picks a row. Shift
+   * may type any of them; Alt (Option) may too when one is outside ASCII, as
+   * curly quotes are. A supplement's end keys are ignored.
+   *
+   * What becomes of the key depends on the picked row's edit. After a
+   * `mention` it takes the place of the space that follows the name, so
+   * `@Ann,` keeps its comma. A `text` or `mentions` edit replaces the query,
+   * followed by a space, and the key is dropped; when `:` picks a `text`
+   * edit, it is typed before the swap so Undo brings back what was typed.
+   * Inside Markdown code nothing is picked and the key is typed as usual. */
+  endKeys?: readonly string[];
+  /** How the host draws this provider's popup; absent, the plain list. Each
+   * value means "draw like Buzz's own X picker", whatever the rows are. The
+   * set is closed: a new look is a host change, and any other value is
+   * ignored. `channel` does not include the prose-only `#` gating, so a
+   * plugin's matcher must skip code and links itself. Only presentation: the
+   * agent mark, identity marks and `group` headings stay with Buzz's own
+   * providers. */
+  style?: "emoji" | "mention" | "channel";
   /** Set only by `registerCompletionSupplement`; `registerCompletion` refuses
    * it. Adds rows beside the provider that owns the caret when this one's match
    * has the same `start`; never owns it, so never opens alone. Its rows sit
@@ -522,7 +972,7 @@ export type ComposerCompletion = Readonly<{
 export type PageTabTarget = {
   channelId: string;
   threadId?: string;
-  /** Invocation branch within threadId, for a page-owned task conversation. */
+  /** Invocation branch within threadId, for a page-owned conversation. */
   subthreadId?: string;
   messageId?: string;
   unreadSince?: number;
@@ -532,12 +982,68 @@ export type PageTabTarget = {
  * such as a share of a wide reader. */
 export type WorkspaceAsideWidth = number;
 export type WorkspaceSlots = Readonly<{
+  body?: true;
   headerActions?: true;
   trailing?: true;
   aside?: true;
+  replyHold?: true;
+  /** An embedded thread uses only local history while `replyHold` is set. */
+  heldThreadReads?: true;
+  composerDefault?: true;
+  /** `composerDefault` accepts a `ComposerRecipientSet`. */
+  composerRecipientSets?: true;
+  /** The workspace's `ref` takes a `ConversationWorkspaceHandle`. */
+  openMessage?: true;
 }>;
+/** The ordinary Solo New chat editor in a plugin-owned page. */
+export type NewChatProps = Readonly<{
+  visit: PageNavigation;
+  initialWorkspaceId?: string | undefined;
+  initialAgentPubkey?: string | undefined;
+  onCreated(result: {
+    channelId: string;
+    requestedWorkspaceId?: string | undefined;
+  }): void;
+}>;
+/** A message a page shows from its workspace, as a conversation link names
+ * it: `threadRootId` is a hint, and without it `messageId` reads as its
+ * thread's root until the thread finds the real one. */
+export type WorkspaceMessageTarget = {
+  channelId: string;
+  messageId: string;
+  threadRootId?: string;
+};
+/** What a page can ask of its mounted workspace through `ref`. */
+export type ConversationWorkspaceHandle = {
+  /** Shows the message's thread where the viewer's thread setting puts
+   * threads opened in the workspace: under Inline, in a sheet over the main
+   * composer, which leaves the page as it was when it closes; otherwise, or
+   * when a tab already shows the thread, in a side-pane tab. The thread may
+   * belong to another conversation the viewer can read. False when the
+   * workspace can't show it: unmounted, or the viewer can't read that
+   * conversation. */
+  openMessage(target: WorkspaceMessageTarget): boolean;
+  /** Closes the workspace's inline thread sheet, if one is open, so a
+   * control in it that moves the reader to the page underneath, such as a
+   * card the page also shows, can reveal it. Unlike ✕, it leaves focus to
+   * the page. Side-pane tabs stay. */
+  closeMessage(): void;
+  /** False requests the caller's full-page fallback (including Main placement). */
+  openPanel?(target: string): boolean;
+};
+export const WORKSPACE_BODY_RECENT_ROWS = 8;
+
 /** A page-owned conversation with the host's reader, composer, and side pane. */
 export type ConversationWorkspaceProps = {
+  /** Render only the reader and composer inside an existing panel. Omits
+   * workspace controls, ref and body. An explicit message still opens in place. */
+  embedded?: boolean;
+  /** Replace the main history while retaining its composer. Up to eight
+   * loaded rows (thread replies), oldest first. An explicit message takes priority. */
+  body?: ((recent: readonly ChannelMessage[]) => ReactNode) | undefined;
+  /** Set when `workspaceSlots.openMessage` is true; older hosts leave it
+   * unset. */
+  ref?: Ref<ConversationWorkspaceHandle> | undefined;
   id: string;
   session: RelaySession;
   scope: string;
@@ -588,6 +1094,29 @@ export type ConversationWorkspaceProps = {
   actions?: readonly { label: string; run(): void }[];
   /** Select this panel on entry. Closing it keeps the main conversation. */
   detail?: { target: string; rootId?: string };
+  /** While true, the workspace shows as usual and its composers take typing,
+   * but nothing in it sends: Send is disabled, and Enter, commands, edits and
+   * queued follow-ups wait. Its messages offer no Send to channel, and its
+   * composers publish no typing and take no files or voice notes. Set it while the page confirms `target`; set the
+   * confirmed `target` in the same render that clears it. The main composer
+   * keeps text typed while held for this `id` only, apart from any target's
+   * draft. Clearing the hold adds that text to the confirmed target's draft,
+   * after any saved text. Saved recipients take precedence over automatic
+   * suggestions while held; manually inserted mentions are retained.
+   * Until then, no other `id` or conversation shows it.
+   * Keep `id` the same through a hold and its release. */
+  replyHold?: boolean;
+  /** Who the workspace's main composer, in the thread or channel that
+   * `target` names, starts addressed to: a pubkey, such as the agent working
+   * on the page's subject. It is treated like a `ComposerDefault`, ahead of any
+   * plugin's: the composer tags it while it holds nothing the viewer typed,
+   * edited or attached, follows a changed value, and tags it again after a
+   * send that addressed no one. A saved draft keeps its own recipients.
+   * Conversations the workspace opens beside it, and the same thread shown
+   * elsewhere, keep their usual seed. With `workspaceSlots.composerRecipientSets`,
+   * arrays and the latest-message source also follow while untouched, including
+   * empty answers; see `ComposerRecipientSet`. New chat composers are unaffected. */
+  composerDefault?: string | ComposerRecipientSet | undefined;
 };
 /** `keep` opens a tab beside the others instead of in place of the last.
  * `markRead: false` keeps a conversation tab from marking what it shows read,
@@ -609,4 +1138,9 @@ export type PageTabsProps = {
   /** `false` keeps showing a tab out of its channel visit, so the page decides
    * what is read; tabs visit as Channels tabs do by default. */
   visits?: boolean | undefined;
+  /** The page's visit. While given, the tab in view, a chat or thread the
+   * viewer can read, is published as `conversationFocus` until the visit
+   * ends or another page, Settings for one, covers it. Without it the tabs
+   * publish nothing, as the host can't tell when the page leaves view. */
+  navigation?: PageNavigation | undefined;
 };

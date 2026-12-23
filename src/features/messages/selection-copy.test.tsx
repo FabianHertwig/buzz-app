@@ -12,6 +12,7 @@ import { copyEmoji } from "../../bundled/emoji/copy-emoji";
 import { setClockPreference } from "../../shared/clock-preference";
 import { formatItemTimestamp } from "../../shared/datetime";
 import { profileTarget } from "../profiles/target";
+import type { FileCardAction } from "../conversation/contracts";
 import { FileAttachment } from "./FileAttachment";
 import { MessageMarkdown } from "./MessageMarkdown";
 import { MessageRow } from "./MessageRow";
@@ -254,19 +255,19 @@ describe("serializeNode", () => {
     },
   );
 
-  it("writes custom emoji as shortcodes", () => {
+  it("writes custom emoji as shortcodes, loaded or still waiting", () => {
     const paragraph = query(
       "p",
       mount(
         row(
-          '<p>Party <img data-copy-emoji=":party:" alt=":party:" src="x"> on <img alt="plain" src="y"></p>',
+          '<p>Party <img data-copy-emoji=":party:" alt=":party:" src="x"> on <span data-copy-emoji=":wave:"></span><img alt="plain" src="y"></p>',
         ),
       ),
     );
     expect(each(paragraph)).toEqual({
-      text: "Party :party: on ",
-      markdown: "Party :party: on ",
-      html: "<p>Party :party: on </p>",
+      text: "Party :party: on :wave:",
+      markdown: "Party :party: on :wave:",
+      html: "<p>Party :party: on :wave:</p>",
     });
   });
 
@@ -389,7 +390,7 @@ describe("serializeNode", () => {
       marks ? { type: "text", text, marks } : { type: "text", text };
     const item = (...content: object[]) => ({
       type: "list_item",
-      attrs: { spread: false },
+      attrs: { spread: false, checked: null },
       content,
     });
     expect(copyDocument(query("[data-message-id]", body)).toJSON()).toEqual({
@@ -884,7 +885,12 @@ describe("serializeNode", () => {
 
     // The card in a message row's markup, and what the selections a drag
     // leaves there copy as.
-    function card(source?: string, size?: number, onPreview?: () => void) {
+    function card(
+      source?: string,
+      size?: number,
+      onPreview?: () => void,
+      action?: FileCardAction,
+    ) {
       const view = render(
         <div data-message-id="m1">
           <p>{caption}</p>
@@ -899,6 +905,7 @@ describe("serializeNode", () => {
               source={source}
               onOpenLink={() => false}
               onPreview={onPreview}
+              action={action}
             />
           </div>
           <p>Next</p>
@@ -993,6 +1000,9 @@ describe("serializeNode", () => {
     // `user-select` for the card's unselectable row.
     it("copies nothing for a preview card whose style is not computed", () => {
       expect(card(link, 2516582, () => {}).past()).toEqual(preview);
+      // Nor the text of a renderer's action icon.
+      const action = { label: "Copy", icon: <span>✓</span>, onClick() {} };
+      expect(card(link, 2516582, () => {}, action).past()).toEqual(preview);
     });
 
     // Each desktop card announces its download in text that is not shown.

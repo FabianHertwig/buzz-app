@@ -115,7 +115,10 @@ describe.skipIf(!BIN)("claude", () => {
         { step: (tool) => steps.push(tool) },
       );
       await expect
-        .poll(() => steps.includes("Bash"), { timeout: 60_000, interval: 200 })
+        .poll(() => steps.includes("Bash"), {
+          timeout: 60_000,
+          interval: 200,
+        })
         .toBe(true);
       await claude.interrupt();
       await expect(settled).resolves.toEqual({ ok: true, stopped: true });

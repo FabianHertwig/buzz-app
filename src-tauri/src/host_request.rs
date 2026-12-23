@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Mutex, OnceLock};
 
+mod credential;
 mod public_image;
 mod public_page;
+mod scrub;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -23,6 +25,10 @@ pub(crate) struct Once {
     page: u64,
     activation: String,
     call_id: String,
+}
+enum Claim {
+    Check,
+    Consume([u8; 32]),
 }
 struct Claims {
     page: Option<u64>,
@@ -77,6 +83,37 @@ impl HostCalls {
             page: state.page.ok_or("Host page generation exhausted")?,
         })
     }
+    /// Refuses once the page a command started on has been replaced.
+    fn current(&self, page: u64) -> Result<(), String> {
+        let state = self
+            .claims
+            .lock()
+            .map_err(|_| "Host admission is unavailable")?;
+        if state.page != Some(page) {
+            return Err("The page changed; file not saved".into());
+        }
+        Ok(())
+    }
+    /// The last refusal point of a command started on `page`: under the page
+    /// lock, so a page change either refuses it or comes after its commit.
+    fn commit(
+        &self,
+        page: u64,
+        deadline: std::time::Instant,
+        eligible: &std::sync::atomic::AtomicU8,
+    ) -> Result<(), String> {
+        let state = self
+            .claims
+            .lock()
+            .map_err(|_| "Host admission is unavailable")?;
+        if state.page != Some(page) {
+            return Err("The page changed; file not saved".into());
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("Host file retrieval expired".into());
+        }
+        crate::host_files::commit_eligible(eligible)
+    }
     fn consume(
         &self,
         label: &str,
@@ -85,6 +122,17 @@ impl HostCalls {
         revision: &str,
         once: &Once,
         payload: [u8; 32],
+    ) -> Result<(), String> {
+        self.authorize(label, kind, id, revision, once, Claim::Consume(payload))
+    }
+    fn authorize(
+        &self,
+        label: &str,
+        kind: &str,
+        id: &str,
+        revision: &str,
+        once: &Once,
+        claim: Claim,
     ) -> Result<(), String> {
         if label != "main"
             || [&once.boot, &once.activation, &once.call_id]
@@ -112,13 +160,17 @@ impl HostCalls {
             once.call_id.as_bytes(),
         ]);
         if let Some(previous) = state.consumed.get(&key) {
-            return Err(if previous == &payload {
-                "Host call already consumed; outcome unknown"
-            } else {
-                "Host call payload conflict; outcome unknown"
+            return Err(match claim {
+                Claim::Consume(payload) if previous != &payload => {
+                    "Host call payload conflict; outcome unknown"
+                }
+                _ => "Host call already consumed; outcome unknown",
             }
             .into());
         }
+        let Claim::Consume(payload) = claim else {
+            return Ok(());
+        };
         if state.consumed.len() >= 1024 {
             return Err("Host call capacity exhausted".into());
         }
@@ -159,6 +211,9 @@ pub(crate) struct HostRequest {
     headers: BTreeMap<String, String>,
     body: Option<String>,
     timeout_ms: Option<u64>,
+    /// A declared credential slot to send natively; text requests only.
+    #[serde(default)]
+    secret_slot: Option<String>,
 }
 
 impl HostRequest {
@@ -175,6 +230,12 @@ impl HostRequest {
                 },
                 self.body.as_deref().unwrap_or_default().as_bytes(),
                 timeout.as_bytes(),
+                if self.secret_slot.is_some() {
+                    b"some"
+                } else {
+                    b"none"
+                },
+                self.secret_slot.as_deref().unwrap_or_default().as_bytes(),
             ]
             .into_iter()
             .chain(
@@ -239,6 +300,9 @@ pub(crate) async fn plugin_host_request<R: tauri::Runtime>(
     request: HostRequest,
     once: Option<Once>,
 ) -> Result<HostResponse, String> {
+    if request.secret_slot.is_some() {
+        return credential_request(webview, manager, id, revision, request, once).await;
+    }
     let deadline = request_deadline(request.timeout_ms)?;
     let (url, method, headers) = validate_request(&request)?;
     let operation = async {
@@ -269,6 +333,44 @@ pub(crate) async fn plugin_host_request<R: tauri::Runtime>(
     tokio::time::timeout(deadline, operation)
         .await
         .map_err(|_| "Host request timed out")?
+}
+
+/// A request with a saved credential: its own task owns its admission, so
+/// the once envelope is consumed only at its handoff to the network.
+async fn credential_request<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    manager: tauri::State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    request: HostRequest,
+    once: Option<Once>,
+) -> Result<HostResponse, String> {
+    use tauri::Manager as _;
+    let unavailable = || "Saved plugin credentials are unavailable".to_owned();
+    let secrets = webview
+        .try_state::<crate::host_secrets::HostSecrets>()
+        .ok_or_else(unavailable)?;
+    let identity = webview
+        .try_state::<crate::identity::IdentityHost>()
+        .ok_or_else(unavailable)?;
+    let manager = manager.0.clone().map_err(|_| unavailable())?;
+    let label = webview.label().to_owned();
+    let authorize = once.map(|once| {
+        let (app, label, id, revision) = (
+            webview.app_handle().clone(),
+            label.clone(),
+            id.clone(),
+            revision.clone(),
+        );
+        std::sync::Arc::new(move |claim| {
+            app.state::<HostCalls>()
+                .authorize(&label, "post", &id, &revision, &once, claim)
+        }) as credential::Authorize
+    });
+    credential::send(
+        &secrets, manager, &identity, &label, id, revision, request, authorize,
+    )
+    .await
 }
 
 const MAX_UPLOAD_METADATA: usize = 16 * 1024;
@@ -337,6 +439,7 @@ fn validate_byte_upload(upload: &ByteUpload, bytes: &[u8]) -> Result<reqwest::Ur
         headers: BTreeMap::new(),
         body: None,
         timeout_ms: None,
+        secret_slot: None,
     })?;
     Ok(url)
 }
@@ -419,6 +522,93 @@ async fn send_byte_upload(
     .await
 }
 
+/// A raw binary POST to an exact declared HTTPS origin; returns a byte frame.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BytePostRequest {
+    url: String,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    timeout_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BytePostMetadata {
+    id: String,
+    revision: String,
+    request: BytePostRequest,
+}
+
+#[tauri::command]
+pub(crate) async fn plugin_host_post_bytes(
+    manager: tauri::State<'_, PluginManager>,
+    request: tauri::ipc::Request<'_>,
+) -> Result<tauri::ipc::Response, String> {
+    let entered = tokio::time::Instant::now();
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Host byte post body must be raw bytes".into());
+    };
+    if bytes.len() > MAX_REQUEST_BYTES {
+        return Err("Host request body is too large".into());
+    }
+    let metadata = request
+        .headers()
+        .get("x-buzz-post-bytes")
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.len() <= MAX_UPLOAD_METADATA)
+        .ok_or("Invalid byte post metadata")?;
+    let BytePostMetadata {
+        id,
+        revision,
+        request: post,
+    } = serde_json::from_str(metadata).map_err(|_| "Invalid byte post metadata")?;
+    if id.is_empty() || id.len() > 256 || revision.is_empty() || revision.len() > 128 {
+        return Err("Invalid byte post metadata".into());
+    }
+    let deadline = request_deadline(post.timeout_ms)?;
+    let (url, _, headers) = validate_request(&HostRequest {
+        url: post.url,
+        method: "POST".into(),
+        headers: post.headers,
+        body: None,
+        timeout_ms: post.timeout_ms,
+        secret_slot: None,
+    })?;
+    let end = entered + deadline;
+    let operation = async {
+        let _place = crate::host_files::byte_admission(end).await?;
+        let grants = byte_grants(manager.clone(), &id, &revision).await?;
+        if !allows_origin(&grants, &url) {
+            return Err("Host request origin is not declared".into());
+        }
+        let (status, response_headers, response_bytes) =
+            send_post_bytes(url.clone(), headers, bytes.clone(), deadline).await?;
+        let grants = byte_grants(manager, &id, &revision).await?;
+        if !allows_origin(&grants, &url) {
+            return Err("Host request origin is not declared".into());
+        }
+        byte_frame(status, response_headers, response_bytes).map(tauri::ipc::Response::new)
+    };
+    tokio::time::timeout_at(end, operation)
+        .await
+        .map_err(|_| "Host byte request timed out")?
+}
+
+async fn send_post_bytes(
+    url: reqwest::Url,
+    headers: HeaderMap,
+    bytes: Vec<u8>,
+    deadline: Duration,
+) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+    let post = client(false)?
+        .post(url)
+        .headers(headers)
+        .body(bytes)
+        .timeout(deadline);
+    read_bytes(post, MAX_RESPONSE_BYTES).await
+}
+
 /// A GET with no caller headers or body; byte limits apply to actual chunks.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -449,6 +639,7 @@ pub(crate) async fn plugin_host_request_bytes(
         headers: BTreeMap::new(),
         body: None,
         timeout_ms: Some(timeout),
+        secret_slot: None,
     })?;
     let end = entered + Duration::from_millis(timeout);
     let operation = async {
@@ -482,6 +673,240 @@ pub(crate) async fn plugin_host_request_bytes(
         .map_err(|_| "Host byte request timed out")?
 }
 
+/// A credential-free GET whose complete, nonempty 200 body is saved as a
+/// managed file. No caller headers, body, cookies, redirects or retries.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct FileRequest {
+    url: String,
+    max_bytes: usize,
+    timeout_ms: Option<u64>,
+}
+
+/// A saved file with its response's type hint, or any other response's
+/// status alone, with a redirect's `Location` for the plugin to check.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RetrievedFile {
+    status: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<crate::host_files::SavedBytes>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    location: Option<String>,
+}
+
+const FILE_TIMEOUT_MS: u64 = 120_000;
+
+#[tauri::command]
+pub(crate) async fn plugin_host_retrieve_file<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    calls: tauri::State<'_, HostCalls>,
+    manager: tauri::State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    request: FileRequest,
+) -> Result<RetrievedFile, String> {
+    use tauri::Manager as _;
+    // One allowance from entry covers queueing, checks, transfer and the save.
+    let entered = std::time::Instant::now();
+    // Dropped with this command: a save that hasn't committed by then refuses.
+    let eligibility = crate::host_files::SaveEligibility::default();
+    let timeout = request.timeout_ms.unwrap_or(FILE_TIMEOUT_MS);
+    if request.max_bytes == 0
+        || request.max_bytes > crate::host_files::MAX_RETRIEVED_BYTES
+        || !(1..=FILE_TIMEOUT_MS).contains(&timeout)
+    {
+        return Err("Invalid file request limits".into());
+    }
+    let max_bytes = request.max_bytes;
+    let url = file_url(request.url)?;
+    let page = calls.context(webview.label())?.page;
+    let deadline = entered + Duration::from_millis(timeout);
+    let end = tokio::time::Instant::from_std(deadline);
+    let manager = manager.0.clone()?;
+    let app = webview.app_handle().clone();
+    let operation = async {
+        let place = crate::host_files::byte_admission(end).await?;
+        let (place, grants) = admitted_grants(place, &manager, &id, &revision).await?;
+        if !file_reach(&grants, &url) {
+            return Err("Host request origin is not declared".into());
+        }
+        calls.current(page)?;
+        let get = client(true)?.get(url.clone()).timeout(remaining(end)?);
+        let response = get.send().await.map_err(|_| "Host request failed")?;
+        let (kind, bytes) = match read_file(response, max_bytes).await? {
+            Fetched::Status(status) => return Ok(status),
+            Fetched::Body(kind, bytes) => (kind, bytes),
+        };
+        calls.current(page)?;
+        let flag = eligibility.flag();
+        let fence = app.clone();
+        let file = crate::host_files::save_retrieved(
+            &app,
+            place,
+            manager.clone(),
+            id.clone(),
+            revision.clone(),
+            bytes,
+            deadline,
+            move |grants| file_reach(grants, &url),
+            move || fence.state::<HostCalls>().commit(page, deadline, &flag),
+        )?
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(RetrievedFile {
+            status: 200,
+            file: Some(file),
+            kind,
+            location: None,
+        })
+    };
+    tokio::time::timeout_at(end, operation)
+        .await
+        .map_err(|_| "Host file retrieval timed out; outcome unknown")?
+}
+
+/// A file retrieval may reach only an origin its plugin declares, and only
+/// with `host.managedFiles`.
+fn file_reach(grants: &HostGrants, url: &reqwest::Url) -> bool {
+    grants.managed_files && allows_origin(grants, url)
+}
+
+fn file_url(url: String) -> Result<reqwest::Url, String> {
+    let (url, _, _) = validate_request(&HostRequest {
+        url,
+        method: "GET".into(),
+        headers: BTreeMap::new(),
+        body: None,
+        timeout_ms: None,
+        secret_slot: None,
+    })?;
+    if url.fragment().is_some() {
+        return Err("Invalid host request URL".into());
+    }
+    Ok(url)
+}
+
+fn remaining(end: tokio::time::Instant) -> Result<Duration, String> {
+    let left = end.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+        return Err("Host file retrieval timed out".into());
+    }
+    Ok(left)
+}
+
+/// Reads grants on a blocking thread that holds `place` until the read
+/// actually ends, so a caller that times out can't free admission for more
+/// work queued behind a busy registry.
+async fn admitted_grants(
+    place: tokio::sync::SemaphorePermit<'static>,
+    manager: &buzzodz_plugins::Manager,
+    id: &str,
+    revision: &str,
+) -> Result<(tokio::sync::SemaphorePermit<'static>, HostGrants), String> {
+    let (manager, id, revision) = (manager.clone(), id.to_owned(), revision.to_owned());
+    let (place, grants) = tauri::async_runtime::spawn_blocking(move || {
+        let grants = manager.host_grants(&id, &revision);
+        (place, grants)
+    })
+    .await
+    .map_err(|_| "Host file retrieval is unavailable")?;
+    let grants = grants.map_err(|_| "Host file retrieval is unavailable")?;
+    Ok((place, grants))
+}
+
+enum Fetched {
+    Status(RetrievedFile),
+    Body(Option<String>, Vec<u8>),
+}
+
+/// A 200's whole body and type hint, or any other status with no body read.
+/// Whether a response body arrives exactly as the file bytes. The client
+/// decodes nothing, so every content coding must be `identity` and the only
+/// transfer coding allowed is HTTP/1 `chunked` framing, which Hyper removes.
+/// A value that isn't valid header text counts as an unknown coding, not as
+/// an absent one.
+fn plain_body(headers: &reqwest::header::HeaderMap) -> bool {
+    let codings = |name| {
+        headers.get_all(name).iter().flat_map(|value| {
+            value.to_str().map_or(vec![None], |text| {
+                text.split(',').map(|coding| Some(coding.trim())).collect()
+            })
+        })
+    };
+    let identity = codings(reqwest::header::CONTENT_ENCODING)
+        .all(|coding| coding.is_some_and(|coding| coding.eq_ignore_ascii_case("identity")));
+    let mut transfer = codings(reqwest::header::TRANSFER_ENCODING);
+    let framing = match transfer.next() {
+        None => true,
+        Some(first) => {
+            first.is_some_and(|coding| coding.eq_ignore_ascii_case("chunked"))
+                && transfer.next().is_none()
+        }
+    };
+    identity && framing
+}
+
+async fn read_file(mut response: reqwest::Response, max_bytes: usize) -> Result<Fetched, String> {
+    let status = response.status().as_u16();
+    let header = |name| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    if status != 200 {
+        let location = (300..400)
+            .contains(&status)
+            .then(|| header(reqwest::header::LOCATION))
+            .flatten()
+            .filter(|location| location.len() <= 2048 && !location.chars().any(char::is_control));
+        return Ok(Fetched::Status(RetrievedFile {
+            status,
+            file: None,
+            kind: None,
+            location,
+        }));
+    }
+    if !plain_body(response.headers()) {
+        return Err("Host file response is encoded".into());
+    }
+    let kind = header(reqwest::header::CONTENT_TYPE).and_then(|value| mime_essence(&value));
+    if response
+        .content_length()
+        .is_some_and(|length| length > max_bytes as u64)
+    {
+        return Err("Host response is too large".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| "Host response failed")? {
+        if bytes.len() + chunk.len() > max_bytes {
+            return Err("Host response is too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if bytes.is_empty() {
+        return Err("Host file response is empty".into());
+    }
+    Ok(Fetched::Body(kind, bytes))
+}
+
+/// `type/subtype`, lowercased and without parameters, when it is one.
+fn mime_essence(value: &str) -> Option<String> {
+    let essence = value.split(';').next()?.trim().to_ascii_lowercase();
+    let token = |part: &str| {
+        !part.is_empty()
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+    };
+    let (kind, subtype) = essence.split_once('/')?;
+    (essence.len() <= 255 && token(kind) && token(subtype)).then_some(essence)
+}
+
 /// One public page's preview fields, for a plugin whose manifest declares
 /// `host.publicPages`. Redirects come back for the plugin to check.
 #[tauri::command]
@@ -502,6 +927,7 @@ pub(crate) async fn plugin_host_read_page(
         headers: BTreeMap::new(),
         body: None,
         timeout_ms: Some(timeout),
+        secret_slot: None,
     })?;
     let end = tokio::time::Instant::now() + Duration::from_millis(timeout);
     let operation = async {
@@ -604,12 +1030,13 @@ pub(crate) async fn plugin_host_upload(
         headers: upload.headers.clone(),
         body: None,
         timeout_ms: None,
+        secret_slot: None,
     })?;
     let operation = async {
         let grants = with_manager(manager, move |manager| manager.host_grants(&id, &revision))
             .await
             .map_err(|_| "Host request is unavailable")?;
-        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        let home = dirs::home_dir();
         let path = upload_path(&grants, &url, &upload.file.path, home.as_deref())?;
         let bytes = tokio::fs::read(&path)
             .await
@@ -666,21 +1093,51 @@ pub(crate) fn archive_path(
 ) -> Result<std::path::PathBuf, String> {
     let invalid = || format!("An upload is a {UPLOAD_EXTENSION} file in your home directory");
     let path = std::path::Path::new(path);
+    // Raw canonical paths, so a long path's `\\?\` prefix on Windows does
+    // not keep it from starting with home's.
     let home = home
-        .and_then(|home| home.canonicalize().ok())
+        .and_then(|home| std::fs::canonicalize(home).ok())
         .ok_or_else(invalid)?;
-    if !path.is_absolute() || !path.to_string_lossy().ends_with(UPLOAD_EXTENSION) {
+    // Refused before any file system call, so a path outside home never
+    // opens a share, pipe or device, nor says whether a file exists there.
+    if !path.is_absolute()
+        || !path.to_string_lossy().ends_with(UPLOAD_EXTENSION)
+        || path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+        || !(path.starts_with(&home) || path.starts_with(unverbatim(&home)))
+    {
         return Err(invalid());
     }
     let metadata = std::fs::symlink_metadata(path).map_err(|_| "The upload file does not exist")?;
-    let resolved = path.canonicalize().map_err(|_| invalid())?;
-    if !metadata.is_file() || !resolved.starts_with(&home) || resolved != path {
+    // A link is refused before `canonicalize` follows it.
+    if !metadata.is_file() {
+        return Err(invalid());
+    }
+    let resolved = std::fs::canonicalize(path).map_err(|_| invalid())?;
+    if !resolved.starts_with(&home) || (resolved != path && unverbatim(&resolved) != path) {
         return Err(invalid());
     }
     if metadata.len() > MAX_UPLOAD_BYTES {
         return Err("The upload file is too large".into());
     }
+    // Unchanged: without `\\?\`, a name like `NUL.tar.gz` opens a device.
     Ok(resolved)
+}
+
+/// `path` without a Windows `\\?\` prefix, whatever its length, as callers
+/// write it: `\\?\C:\a` is `C:\a`, and `\\?\UNC\s\a` is `\\s\a`.
+fn unverbatim(path: &std::path::Path) -> std::path::PathBuf {
+    use std::path::{Component, Prefix};
+    let text = path.to_string_lossy();
+    match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(_) => text[4..].into(),
+            Prefix::VerbatimUNC(..) => format!(r"\\{}", &text[8..]).into(),
+            _ => path.into(),
+        },
+        _ => path.into(),
+    }
 }
 
 /// A `multipart/form-data` body: the text fields, then the file.
@@ -851,11 +1308,22 @@ pub(crate) fn client(protected: bool) -> Result<&'static reqwest::Client, String
             .user_agent(crate::relay::user_agent())
             .redirect(reqwest::redirect::Policy::none());
         if protected {
-            // No idle connections, so each one-time request opens its own
-            // (reqwest is built without HTTP/2, so none are shared either).
-            builder
+            // No idle connections and HTTP/1 only, so each one-time request
+            // opens its own and none is shared.
+            // Responses arrive as sent, so a credential's echoes can be checked.
+            let builder = builder
+                .http1_only()
                 .retry(reqwest::retry::never())
                 .pool_max_idle_per_host(0)
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd();
+            // Tests' loopback servers use one self-signed root.
+            #[cfg(test)]
+            let builder =
+                builder.tls_certs_only([crate::federated_identity::testing::trusted_root()]);
+            builder
         } else {
             // A connection idle across sleep may be dead; open a new one.
             builder.pool_idle_timeout(Duration::from_secs(30))
@@ -989,6 +1457,7 @@ mod tests {
             headers: BTreeMap::new(),
             body: Some("{}".into()),
             timeout_ms: None,
+            secret_slot: None,
         }
     }
 
@@ -1090,7 +1559,7 @@ mod tests {
             "Host request origin is not declared"
         );
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
+        let home = dunce::canonicalize(home.path()).unwrap();
         let archive = home.join("app/artifact.tar.gz");
         std::fs::create_dir_all(archive.parent().unwrap()).unwrap();
         std::fs::write(&archive, b"gz").unwrap();
@@ -1098,7 +1567,8 @@ mod tests {
         let at = |path: &std::path::Path| {
             upload_path(&grants, &url, path.to_str().unwrap(), Some(&home))
         };
-        assert_eq!(at(&archive).unwrap(), archive);
+        let canonical = |path: &std::path::Path| std::fs::canonicalize(path).unwrap();
+        assert_eq!(at(&archive).unwrap(), canonical(&archive));
         assert!(at(&home.join("app/secret.txt")).is_err());
         assert!(at(&home.join("app/missing.tar.gz")).is_err());
         assert!(at(&home.join("app")).is_err());
@@ -1108,6 +1578,48 @@ mod tests {
         let elsewhere = outside.path().join("artifact.tar.gz");
         std::fs::write(&elsewhere, b"gz").unwrap();
         assert!(at(&elsewhere).is_err());
+        // Outside home, refused alike whether or not the file exists.
+        let missing = outside.path().join("missing.tar.gz");
+        assert_eq!(at(&elsewhere).unwrap_err(), at(&missing).unwrap_err());
+        #[cfg(windows)]
+        for path in [
+            r"\\host\share\a.tar.gz",
+            r"\\.\pipe\a.tar.gz",
+            r"\\?\UNC\host\share\a.tar.gz",
+        ] {
+            assert_eq!(
+                upload_path(&grants, &url, path, Some(&home)).unwrap_err(),
+                at(&missing).unwrap_err()
+            );
+        }
+        // An ordinary path just under 260 UTF-16 units, checked against
+        // home's ordinary form, comes back in its `\\?\` form.
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt as _;
+            let dir = home.join("n".repeat(120));
+            std::fs::create_dir_all(&dir).unwrap();
+            let used = dir.as_os_str().encode_wide().count() + 1 + ".tar.gz".len();
+            let near = dir.join(format!("{}.tar.gz", "a".repeat(258 - used)));
+            std::fs::write(&near, b"gz").unwrap();
+            let verbatim = std::fs::canonicalize(&near).unwrap();
+            assert_eq!(at(&near).unwrap(), verbatim);
+            assert_eq!(at(&verbatim).unwrap(), verbatim);
+        }
+        // Windows keeps `\\?\` on a path of 260 UTF-16 units or more.
+        let long = home
+            .join("l".repeat(200))
+            .join(format!("{}.tar.gz", "a".repeat(80)));
+        std::fs::create_dir_all(long.parent().unwrap()).unwrap();
+        std::fs::write(&long, b"gz").unwrap();
+        assert!(at(&long).is_ok());
+        let far = outside
+            .path()
+            .join("l".repeat(200))
+            .join(format!("{}.tar.gz", "a".repeat(80)));
+        std::fs::create_dir_all(far.parent().unwrap()).unwrap();
+        std::fs::write(&far, b"gz").unwrap();
+        assert!(at(&far).is_err());
         #[cfg(unix)]
         {
             let link = home.join("app/link.tar.gz");
@@ -1267,3 +1779,7 @@ mod byte_tests;
 #[cfg(test)]
 #[path = "host_request/user_agent_tests.rs"]
 mod user_agent_tests;
+
+#[cfg(test)]
+#[path = "host_request/credential_tests.rs"]
+mod credential_tests;

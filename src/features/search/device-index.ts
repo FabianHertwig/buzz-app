@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import {
   SEARCH_KINDS,
   type SearchMessage,
+  searchChannelId,
   searchMessageFromEvent,
 } from "../../app/shell/useSearchMessages";
 import type { EventData } from "../relay/events";
@@ -149,10 +150,20 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
       for (const id of gone) indexed.delete(id);
       if (gone.size) corpus.remove((doc) => gone.has(doc.id));
       const added: FinderDoc[] = [];
+      // Access can change before the next notification.
+      const searchable = new Map<string, boolean>();
       for (const event of events) {
         if (indexed.has(event.id) || deleted(event)) continue;
+        const channelId = searchChannelId(event);
+        if (!channelId) continue;
+        let allowed = searchable.get(channelId);
+        if (allowed === undefined) {
+          allowed = deviceSearchable(session, channelId);
+          searchable.set(channelId, allowed);
+        }
+        if (!allowed) continue;
         const message = searchMessageFromEvent(session, event);
-        if (!message || !deviceSearchable(session, message.channelId)) continue;
+        if (!message) continue;
         indexed.set(message.id, { event, channelId: message.channelId });
         authors.set(message.authorId, authorOf(session, message.authorId));
         places.set(message.channelId, placeOf(session, message.channelId));
@@ -177,9 +188,8 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
     // can be shown or opened.
     const evict = () => {
       if (session.channels.list().status !== "ready") return;
-      const channels = new Set(
-        [...indexed.values()].map(({ channelId }) => channelId),
-      );
+      const channels = new Set<string>();
+      for (const { channelId } of indexed.values()) channels.add(channelId);
       const gone = new Set(
         [...channels].filter(
           (id) => !deviceSearchable(session, id) && lost(session, id),
@@ -223,10 +233,13 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
       }, 1000);
     };
     const stopView = view.subscribe(observed);
-    const stopList = session.channels.subscribeList(() => {
-      evict();
-      relabel();
-    });
+    const stopList = session.channels.subscribeList(
+      () => {
+        evict();
+        relabel();
+      },
+      { traffic: false },
+    );
     const stopProfiles = session.profiles.subscribe(relabel);
     // Deletions made while the live connection was down may never arrive,
     // so a drop keeps only what the view still holds, as the session does.
@@ -308,18 +321,18 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
 }
 export type DeviceIndex = ReturnType<typeof startDeviceIndex>;
 
-/** The device index while `enabled`, for as long as the caller is mounted. */
-export function useDeviceIndex(relay: RelayData | undefined, enabled: boolean) {
+/** The device index for as long as the caller is mounted. */
+export function useDeviceIndex(relay: RelayData | undefined) {
   const [index, setIndex] = useState<DeviceIndex>();
   useEffect(() => {
-    if (!relay || !enabled) return;
+    if (!relay) return;
     const started = startDeviceIndex(relay);
     setIndex(started);
     return () => {
       started.dispose();
       setIndex(undefined);
     };
-  }, [relay, enabled]);
+  }, [relay]);
   return index;
 }
 

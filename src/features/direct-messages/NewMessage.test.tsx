@@ -1,5 +1,11 @@
 import { SEARCH_DEBOUNCE_MS } from "../../shared/search-debounce";
 import type { ConversationHostServices } from "../conversation/ConversationHost";
+import type {
+  ComposerCompletion,
+  ConversationExtensions,
+} from "../conversation/contracts";
+import type { Contribution } from "../../plugins/contributions";
+import { bundledContribution } from "../../plugins/provenance";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { composerDOMFixture } from "../messages/composer-testing";
@@ -8,7 +14,6 @@ import {
   afterEach,
   assert,
   beforeEach,
-  describe,
   expect,
   it,
   onTestFinished,
@@ -39,8 +44,14 @@ import {
   abbreviatedPublicKey,
   publicKeyLabels,
 } from "../../shared/identity/public-key";
-import type { RelaySession } from "../relay/session";
+import { createRelaySession, type RelaySession } from "../relay/session";
+import { keypair, profile, signed } from "../relay/testing";
+import { eventDto } from "../relay/events";
 import { NewMessage } from "./NewMessage";
+import { readView, writeView } from "../../shared/view-state";
+import { signedMessageTokenTags } from "../messages/message-tokens";
+import { QUIET_LIMIT } from "../messages/quiet-mentions";
+import { mentionDraft } from "../messages/mention-draft";
 import { createAgentChoices } from "../agents/choices";
 import type { LocalAgentsSnapshot } from "../agents/local";
 
@@ -104,7 +115,10 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
-function setup({ archived = [] as string[] } = {}) {
+function setup({
+  archived = [] as string[],
+  extensions = undefined as ConversationExtensions | undefined,
+} = {}) {
   const empty: never[] = [];
   const emoji = { status: "ready", entries: empty };
   const profiles = new Map();
@@ -167,11 +181,13 @@ function setup({ archived = [] as string[] } = {}) {
       notifyOutbox();
     }),
   };
+  const sidebarPreferences = { setStar: vi.fn(async () => []) };
   const session = {
     viewer: "f".repeat(64),
     directMessages,
     messages,
     outbox,
+    sidebarPreferences,
     channels: {
       list: () => channels,
       subscribeList: () => () => {},
@@ -184,6 +200,7 @@ function setup({ archived = [] as string[] } = {}) {
     agentLibrary: {
       snapshot: () => agents,
       subscribe: () => () => {},
+      retain: () => () => {},
       refresh: async () => {},
     },
     emoji: {
@@ -244,9 +261,21 @@ function setup({ archived = [] as string[] } = {}) {
       signal: new AbortController().signal,
     }),
   });
-  const page = (visit?: PageNavigation, to?: string, at = Date.now()) => (
+  type To = string | readonly string[];
+  const page = (
+    visit?: PageNavigation,
+    to?: To,
+    at = Date.now(),
+    starred?: boolean,
+  ) => (
     <NewMessage
-      intent={to ? { to, at } : undefined}
+      intent={
+        to === undefined
+          ? undefined
+          : { to: typeof to === "string" ? [to] : to, at }
+      }
+      starred={starred}
+      extensions={extensions}
       channels={channels.channels}
       host={
         {
@@ -268,11 +297,16 @@ function setup({ archived = [] as string[] } = {}) {
       onStarted={onStarted}
     />
   );
-  const mount = (visit?: PageNavigation, to?: string, at?: number) => {
-    const view = render(page(visit, to, at));
+  const mount = (
+    visit?: PageNavigation,
+    to?: To,
+    at?: number,
+    starred?: boolean,
+  ) => {
+    const view = render(page(visit, to, at, starred));
     return {
       ...view,
-      readdress: (next: string, nextAt: number) =>
+      readdress: (next: To, nextAt: number) =>
         view.rerender(page(visit, next, nextAt)),
     };
   };
@@ -283,6 +317,7 @@ function setup({ archived = [] as string[] } = {}) {
     directMessages,
     messages,
     outbox,
+    sidebarPreferences,
     onOpenThread,
     onStarted,
     mount,
@@ -471,6 +506,42 @@ it("offers only local agents in this community, including cached searches after 
   expect(
     await screen.findByRole("option", { name: "Person 2, Agent" }),
   ).toBeVisible();
+});
+
+it("shows whether each person is around before they are picked", async () => {
+  const t = setup();
+  const [first, second] = people;
+  assert(first && second);
+  const presence = new Map([
+    [first.pubkey, "online"],
+    [second.pubkey, "away"],
+  ]);
+  const listeners = new Set<() => void>();
+  Object.assign(t.session, {
+    presence: {
+      status: (pubkey: string) => presence.get(pubkey) ?? "unknown",
+      subscribe: (_pubkey: string, listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    },
+  });
+  t.mount();
+  const online = await screen.findByRole("option", { name: "Person 1" });
+  expect(online).toHaveAccessibleDescription("Presence: online");
+  expect(
+    screen.getByRole("option", { name: "Person 2, Agent" }),
+  ).toHaveAccessibleDescription("Presence: away");
+  // Nothing known about a person leaves their row as it was.
+  expect(
+    screen.getByRole("option", { name: "Person 3" }),
+  ).not.toHaveAccessibleDescription();
+
+  presence.set(first.pubkey, "offline");
+  act(() => {
+    for (const listener of listeners) listener();
+  });
+  expect(online).toHaveAccessibleDescription("Presence: offline");
 });
 
 it("appends background pages without reshuffling and ranks new search results", async () => {
@@ -873,20 +944,8 @@ it("reveals the highlighted person on every arrow key and when the list reopens"
   );
 });
 
-it("stays out of Back history until a message is written, whoever it addresses", async () => {
-  const t = setup();
-  const passThrough = vi.fn<PageNavigation["passThrough"]>(() => () => {});
-  t.mount({ passThrough } as unknown as PageNavigation);
-  const passes = passThrough.mock.lastCall?.[0];
-  expect(passes?.()).toBe(true);
-  await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
-  expect(passes?.()).toBe(true);
-  await t.user.type(screen.getByRole("textbox"), "Hello");
-  expect(passes?.()).toBe(false);
-});
-
 it("stays in Back history once a message is written, even if it cannot be saved", async () => {
-  const draftStorageKey = `buzz-view.v1:${JSON.stringify([scope, "direct-message:new-draft"])}`;
+  const draftStorageKey = `buzz-view.v1:${JSON.stringify([scope, `direct-message:draft:${people[0]?.pubkey}`])}`;
   const setItem = Storage.prototype.setItem;
   vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (
     this: Storage,
@@ -911,12 +970,15 @@ it("stays in Back history once a message is written, even if it cannot be saved"
   }
 });
 
-it("leaves Back history once its written message is sent", async () => {
+it("joins Back history only once a message is written, and leaves it once sent", async () => {
   const t = setup();
   const passThrough = vi.fn<PageNavigation["passThrough"]>(() => () => {});
   t.mount({ passThrough } as unknown as PageNavigation);
   const passes = passThrough.mock.lastCall?.[0];
+  // Out of Back history until a message is written, whoever it addresses.
+  expect(passes?.()).toBe(true);
   await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
+  expect(passes?.()).toBe(true);
   await t.user.type(screen.getByRole("textbox"), "Hello");
   expect(passes?.()).toBe(false);
   await t.user.click(send());
@@ -995,15 +1057,15 @@ it("shows selected recipient artwork without opening or sending, and updates it 
   const t = setup();
   const view = t.mount();
   await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
-  const editor = screen.getByRole("textbox");
-  expect(editor.querySelector("[data-placeholder]")).toHaveAttribute(
+  const editor = () => screen.getByRole("textbox");
+  expect(editor().querySelector("[data-placeholder]")).toHaveAttribute(
     "data-placeholder",
     "Message Person 1",
   );
   await t.user.click(
     await screen.findByRole("option", { name: "Person 2, Agent" }),
   );
-  expect(editor.querySelector("[data-placeholder]")).toHaveAttribute(
+  expect(editor().querySelector("[data-placeholder]")).toHaveAttribute(
     "data-placeholder",
     "Message Person 1, Person 2",
   );
@@ -1019,19 +1081,82 @@ it("shows selected recipient artwork without opening or sending, and updates it 
   await t.user.click(screen.getByRole("button", { name: "Remove Person 1" }));
   expect(artwork()?.querySelector('[title="Person 1"]')).toBeNull();
   expect(artwork()?.querySelector('[title="Person 2"]')).toBeInTheDocument();
-  expect(screen.getByRole("textbox")).toBe(editor);
-  expect(editor.querySelector("[data-placeholder]")).toHaveAttribute(
+  expect(editor().querySelector("[data-placeholder]")).toHaveAttribute(
     "data-placeholder",
     "Message Person 2",
   );
   await t.user.click(screen.getByRole("button", { name: "Remove Person 2" }));
-  expect(editor.querySelector("[data-placeholder]")).toHaveAttribute(
+  expect(editor().querySelector("[data-placeholder]")).toHaveAttribute(
     "data-placeholder",
     "",
   );
   expect(t.directMessages.open).not.toHaveBeenCalled();
   expect(t.messages.send).not.toHaveBeenCalled();
   expect(t.onOpenThread).not.toHaveBeenCalled();
+});
+
+it("shows the profile picture of a person messaged from their profile and of a restored recipient", async () => {
+  const t = setup();
+  const [person] = people;
+  if (!person) throw new Error("No person");
+  const ensure = vi.spyOn(t.session.profiles, "ensure");
+  t.profiles.set(person.pubkey, {
+    name: person.name,
+    picture: "https://media.example/person-1.png",
+  });
+  const picture = (view: ReturnType<typeof t.mount>) =>
+    view.container.querySelector(
+      '[data-new-message-body] [title="Person 1"] img',
+    );
+  const opened = t.mount(undefined, person.pubkey);
+  await waitFor(() =>
+    expect(picture(opened)).toHaveAttribute(
+      "src",
+      "https://media.example/person-1.png",
+    ),
+  );
+  opened.unmount();
+  ensure.mockClear();
+  const restored = t.mount();
+  expect(ensure).toHaveBeenCalledWith([person.pubkey]);
+  expect(picture(restored)).toHaveAttribute(
+    "src",
+    "https://media.example/person-1.png",
+  );
+});
+
+it.each([
+  ["keeps the search photo while only a verified name is loaded", false, true],
+  ["clears the search photo once a loaded profile has none", true, false],
+])("%s", async (_case, described, photo) => {
+  const t = setup();
+  const [person] = people;
+  if (!person) throw new Error("No person");
+  t.directMessages.people.mockResolvedValue({
+    people: [{ ...person, picture: "https://media.example/search.png" }],
+    hasMore: false,
+  });
+  t.profiles.set(person.pubkey, {
+    name: "person1",
+    verified: verifiedAs("person1", "person1", "Person One"),
+  });
+  Object.assign(t.session.profiles, {
+    event: (pubkey: string) =>
+      described && pubkey === person.pubkey ? {} : undefined,
+  });
+  const view = t.mount();
+  await t.user.click(await screen.findByRole("option", { name: /^person1/ }));
+  const artwork = () =>
+    [
+      ...view.container.querySelectorAll(
+        '[data-new-message-body] [title="person1"], button[aria-label="Remove person1"]',
+      ),
+    ].map((avatar) => avatar.querySelector("img")?.getAttribute("src"));
+  expect(artwork()).toEqual(
+    photo
+      ? ["https://media.example/search.png", "https://media.example/search.png"]
+      : [undefined, undefined],
+  );
 });
 
 it("addresses the draft to the person it was opened from, creating the DM only on send", async () => {
@@ -1054,6 +1179,19 @@ it("addresses the draft to the person it was opened from, creating the DM only o
     true,
   );
   expect(t.messages.send).toHaveBeenCalledOnce();
+});
+
+it("files a message begun from Favorites in Favorites once it is delivered", async () => {
+  const t = setup();
+  t.mount(undefined, undefined, undefined, true);
+  await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
+  await t.user.type(screen.getByRole("textbox"), "Hello");
+  await t.user.click(send());
+  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+  expect(t.sidebarPreferences.setStar).toHaveBeenCalledExactlyOnceWith(
+    channel,
+    true,
+  );
 });
 
 it("takes each choice of a person once, so returning keeps later recipients", async () => {
@@ -1085,6 +1223,331 @@ it("takes each choice of a person once, so returning keeps later recipients", as
   expect(
     await screen.findByRole("button", { name: "Remove Person 1" }),
   ).toBeVisible();
+});
+
+it("keeps each person's draft while another, or a new message, is shown", async () => {
+  const t = setup();
+  const [first, , third] = people;
+  if (!first || !third) throw new Error("No people");
+  t.profiles.set(first.pubkey, { name: first.name });
+  t.profiles.set(third.pubkey, { name: third.name });
+  const now = Date.now();
+  const view = t.mount(undefined, first.pubkey, now + 1);
+  await screen.findByRole("button", { name: "Remove Person 1" });
+  await t.user.type(screen.getByRole("textbox"), "For one");
+  // Messaging someone else never takes over the draft shown.
+  view.readdress(third.pubkey, now + 2);
+  await screen.findByRole("button", { name: "Remove Person 3" });
+  expect(screen.getByRole("textbox")).toHaveTextContent(/^$/);
+  await t.user.type(screen.getByRole("textbox"), "For three");
+  // A new message starts empty, and both drafts wait for their people.
+  view.readdress([], now + 3);
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: /^Remove Person/ }),
+    ).not.toBeInTheDocument(),
+  );
+  expect(screen.getByRole("textbox")).toHaveTextContent(/^$/);
+  view.readdress(first.pubkey, now + 4);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("For one"),
+  );
+  // Choosing people in To shows their waiting draft too.
+  await t.user.click(screen.getByRole("button", { name: "Remove Person 1" }));
+  await t.user.click(await screen.findByRole("option", { name: "Person 3" }));
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("For three"),
+  );
+  await t.user.click(send());
+  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+  expect(t.messages.send.mock.calls[0]?.[1]).toBe("For three");
+  view.readdress(first.pubkey, now + 5);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("For one"),
+  );
+});
+
+it("sends someone named outside the new DM, or after @., as a reference", async () => {
+  const t = setup({ extensions: await bundledMentionExtensions() });
+  const [first, , third, , fifth] = people;
+  if (!first || !third || !fifth) throw new Error("No people");
+  t.profiles.set(first.pubkey, { name: first.name });
+  t.profiles.set(third.pubkey, { name: third.name });
+  t.profiles.set(fifth.pubkey, { name: fifth.name });
+  const text = "@Person 1 meet @Person 3";
+  writeView(scope, `direct-message:draft:${first.pubkey}`, {
+    text,
+    recipients: [
+      { pubkey: first.pubkey, name: first.name, start: 0, end: 9 },
+      { pubkey: third.pubkey, name: third.name, start: 15, end: 24 },
+    ],
+  });
+  t.mount(undefined, first.pubkey);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent(text),
+  );
+  // The draft names who is outside the recipients, and only them.
+  const notice = await screen.findByRole("status", {
+    name: "People outside this DM",
+  });
+  expect(notice).toHaveTextContent(
+    "Person 3 isn't in this DM and won't be notified.",
+  );
+  expect(notice).not.toHaveTextContent("Person 1");
+  // A name picked after @. is named, not notified: a reference too. The one
+  // person in To isn't offered, since the DM it starts notifies them.
+  await t.user.type(screen.getByRole("textbox"), " and @.Person ");
+  expect(
+    await screen.findByRole("option", { name: /Person 5.*won't be notified/ }),
+  ).toBeVisible();
+  expect(screen.queryByRole("option", { name: /Person 1(?!\d)/ })).toBeNull();
+  await t.user.type(screen.getByRole("textbox"), "5", { skipClick: true });
+  await t.user.click(
+    await screen.findByRole("option", { name: /Person 5.*won't be notified/ }),
+  );
+  await t.user.click(send());
+  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+  const [, , mentions, , , references] = t.messages.send.mock.calls[0] ?? [];
+  expect(mentions).toEqual([first.pubkey]);
+  expect(references).toEqual([third.pubkey, fifth.pubkey]);
+});
+
+it("sends a team picked in New message as its members' names and one tag", async () => {
+  const t = setup();
+  const [first, , third] = people;
+  if (!first || !third) throw new Error("No people");
+  for (const person of [first, third])
+    t.profiles.set(person.pubkey, { name: person.name });
+  writeView(scope, `direct-message:draft:${first.pubkey}`, {
+    text: "@Crew hello",
+    recipients: [first, third].map(({ pubkey, name }) => ({
+      pubkey,
+      name,
+      team: "Crew",
+      start: 0,
+      end: 5,
+    })),
+  });
+  let signed: string[][] = [];
+  const deliver = t.messages.send.getMockImplementation();
+  t.messages.send.mockImplementation((...args) => {
+    signed = signedMessageTokenTags();
+    return deliver?.(...args) ?? "";
+  });
+  t.mount(undefined, first.pubkey);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("@Crew hello"),
+  );
+  await t.user.click(send());
+  await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+  expect(t.messages.send.mock.calls[0]?.[1]).toBe(
+    `@${first.name} @${third.name} hello`,
+  );
+  expect(signed).toEqual([["buzz:team", "Crew", first.pubkey, third.pubkey]]);
+});
+
+it("refuses to name the one person in To without notifying them, since the DM it starts notifies them", async () => {
+  const t = setup();
+  const [first] = people;
+  if (!first) throw new Error("No people");
+  t.profiles.set(first.pubkey, { name: first.name });
+  // A draft that named them quietly before they were the only recipient.
+  writeView(scope, `direct-message:draft:${first.pubkey}`, {
+    text: "ask @Person 1",
+    recipients: [],
+    quiet: [
+      {
+        pubkey: first.pubkey,
+        name: first.name,
+        start: 4,
+        end: 13,
+        quiet: true,
+      },
+    ],
+  });
+  t.mount(undefined, first.pubkey);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("ask @Person 1"),
+  );
+  await t.user.click(send());
+  expect(
+    await screen.findByText(
+      "Person 1 already gets every message in this DM, so you can't name them without notifying them.",
+    ),
+  ).toBeVisible();
+  expect(t.messages.send).not.toHaveBeenCalled();
+});
+
+it("refuses a first message naming more than 32 people without notifying them before it opens the DM", async () => {
+  const t = setup();
+  const [first, , third] = people;
+  if (!first || !third) throw new Error("No people");
+  t.profiles.set(first.pubkey, { name: first.name });
+  // 32 quiet names, the most a draft holds, and someone tagged outside the
+  // DM, whom the message names without notifying too.
+  let text = "ask";
+  const span = (name: string) => {
+    const start = text.length + 1;
+    text += ` @${name}`;
+    return { start, end: text.length };
+  };
+  const quiet = Array.from({ length: 32 }, (_, index) => ({
+    pubkey: keypair().pubkey,
+    name: `Q${index}`,
+    quiet: true as const,
+    ...span(`Q${index}`),
+  }));
+  const outside = { ...third, ...span(third.name) };
+  writeView(scope, `direct-message:draft:${first.pubkey}`, {
+    text,
+    recipients: [outside],
+    quiet,
+  });
+  t.mount(undefined, first.pubkey);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent(/Person 3$/),
+  );
+  await t.user.click(send());
+  expect(await screen.findByText(QUIET_LIMIT)).toBeVisible();
+  expect(t.directMessages.open).not.toHaveBeenCalled();
+  expect(t.messages.send).not.toHaveBeenCalled();
+});
+
+/** The bundled mentions plugin's own completions, `@name` and `@.name`. */
+async function bundledMentionExtensions() {
+  const { apply } = await import("../../bundled/mentions");
+  const completions: Contribution<ComposerCompletion>[] = [];
+  apply({
+    conversation: {
+      registerCompletion: (completion: ComposerCompletion & { id: string }) => {
+        const entry = {
+          ...completion,
+          key: `buzz.mentions/${completion.id}`,
+          pluginId: "buzz.mentions",
+          revision: "1",
+        };
+        bundledContribution(entry);
+        completions.push(entry);
+      },
+      registerTool: () => {},
+    },
+  } as never);
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  return {
+    tools: none,
+    inline: none,
+    completions: { snapshot: () => completions, subscribe: () => () => {} },
+  } as unknown as ConversationExtensions;
+}
+
+it("keeps a draft for whom it was while its recipient is replaced", async () => {
+  const t = setup();
+  const [first, , third, fourth, fifth] = people;
+  if (!first || !third || !fourth || !fifth) throw new Error("No people");
+  for (const person of [first, third, fourth, fifth])
+    t.profiles.set(person.pubkey, { name: person.name });
+  const now = Date.now();
+  const waiting = (person: { pubkey: string }) =>
+    `direct-message:draft:${person.pubkey}`;
+  writeView(scope, waiting(fourth), "For four");
+  writeView(scope, waiting(third), "For three");
+  const view = t.mount(undefined, first.pubkey, now + 1);
+  await screen.findByRole("button", { name: "Remove Person 1" });
+  await t.user.type(screen.getByRole("textbox"), "For one");
+  // Emptying To to replace someone keeps the draft theirs, so Drafts & sent
+  // still lists it for them.
+  await t.user.click(screen.getByRole("button", { name: "Remove Person 1" }));
+  expect(readView(scope, "direct-message:draft-for", [])).toEqual([
+    expect.objectContaining({ pubkey: first.pubkey }),
+  ]);
+  // Picking someone with a waiting draft shows it, and this one waits for
+  // the person it was for, never in a slot of its own.
+  await t.user.click(await screen.findByRole("option", { name: "Person 3" }));
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("For three"),
+  );
+  expect(readView(scope, waiting(first), null)).not.toBeNull();
+  // Doing it again keeps each draft.
+  await t.user.click(screen.getByRole("button", { name: "Remove Person 3" }));
+  await t.user.click(await screen.findByRole("option", { name: "Person 4" }));
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("For four"),
+  );
+  view.readdress(first.pubkey, now + 2);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("For one"),
+  );
+  view.readdress(third.pubkey, now + 3);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("For three"),
+  );
+  // Replacing the recipient with someone who has no draft addresses it to
+  // them.
+  await t.user.click(screen.getByRole("button", { name: "Remove Person 3" }));
+  await t.user.click(await screen.findByRole("option", { name: "Person 5" }));
+  await screen.findByRole("button", { name: "Remove Person 5" });
+  expect(screen.getByRole("textbox")).toHaveTextContent("For three");
+  view.readdress(third.pubkey, now + 4);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent(/^$/),
+  );
+  expect(mentionDraft(readView(scope, waiting(fifth), null)).text).toBe(
+    "For three",
+  );
+});
+
+it("moves an earlier build's single draft under its recipients", async () => {
+  const t = setup();
+  const first = people[0];
+  if (!first) throw new Error("No people");
+  t.profiles.set(first.pubkey, { name: first.name });
+  writeView(scope, "direct-message:new-draft", "Legacy");
+  writeView(scope, "direct-message:recipients", [
+    { pubkey: first.pubkey, name: first.name },
+  ]);
+  t.mount();
+  await screen.findByRole("button", { name: "Remove Person 1" });
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("Legacy"),
+  );
+  expect(readView(scope, "direct-message:new-draft", null)).toBeNull();
+  expect(
+    mentionDraft(readView(scope, `direct-message:draft:${first.pubkey}`, null))
+      .text,
+  ).toBe("Legacy");
+});
+
+it("addresses an earlier build's draft to nobody, or keeps it for a new message", async () => {
+  const t = setup();
+  const now = Date.now();
+  const [, , third, fourth] = people;
+  if (!third || !fourth) throw new Error("No people");
+  writeView(scope, "direct-message:new-draft", "Old");
+  writeView(scope, `direct-message:draft:${third.pubkey}`, "For three");
+  const view = t.mount();
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("Old"),
+  );
+  // Someone with a draft of their own shows it; the old one returns with a
+  // new message.
+  await t.user.click(await screen.findByRole("option", { name: "Person 3" }));
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("For three"),
+  );
+  view.readdress([], now + 1);
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("Old"),
+  );
+  // Someone without one takes it.
+  await t.user.click(await screen.findByRole("option", { name: "Person 4" }));
+  await screen.findByRole("button", { name: "Remove Person 4" });
+  expect(screen.getByRole("textbox")).toHaveTextContent("Old");
+  expect(
+    mentionDraft(readView(scope, `direct-message:draft:${fourth.pubkey}`, null))
+      .text,
+  ).toBe("Old");
+  expect(readView(scope, "direct-message:new-draft", null)).toBeNull();
 });
 
 it("keeps a held message's recipients when opened from another person", async () => {
@@ -1192,16 +1655,16 @@ it("matches an exact public key without exposing short key substrings", async ()
   }
 });
 
-describe.each([
-  ["a complete", true],
-  ["an incomplete", false],
-])("in %s directory", (_directory, complete) => {
-  const avery = { pubkey: "a".repeat(64), name: "Avery" };
-  it.each([
-    ["hex key", avery.pubkey],
-    ["npub", npubEncode(avery.pubkey)],
-    ["nostr: npub", `nostr:${npubEncode(avery.pubkey)}`],
-  ])("finds the person named by a pasted %s", async (_case, key) => {
+// Key forms are parsed by typedPublicKey (public-key.test.ts); these rows
+// cover each directory mode and each parse branch (hex, nostr:npub).
+const avery = { pubkey: "a".repeat(64), name: "Avery" };
+it.each([
+  ["a complete", "hex key", true, avery.pubkey],
+  ["a complete", "nostr: npub", true, `nostr:${npubEncode(avery.pubkey)}`],
+  ["an incomplete", "nostr: npub", false, `nostr:${npubEncode(avery.pubkey)}`],
+])(
+  "in %s directory, finds the person named by a pasted %s",
+  async (_directory, _case, complete, key) => {
     const t = setup();
     // A complete directory matches typed text locally; an incomplete one
     // sends it to the relay.
@@ -1218,12 +1681,11 @@ describe.each([
     await t.user.paste(key);
     expect(await screen.findByRole("option", { name: "Avery" })).toBeVisible();
     expect(screen.queryByText("No matching people.")).toBeNull();
-  });
-});
+  },
+);
 
 it.each([
   ["hex key", (key: string) => key],
-  ["npub", (key: string) => npubEncode(key)],
   ["nostr: npub", (key: string) => `nostr:${npubEncode(key)}`],
 ])(
   "finds a local agent the directory has no profile for by its pasted %s",
@@ -2253,6 +2715,94 @@ it("labels people by verified identity, never an editable handle, and opens the 
     true,
   );
 });
+
+it.each([
+  ["display name", "sco", 15, false],
+  ["handle", "rva", 15, false],
+  ["full name", "rowan", 15, false],
+  ["full name, after the browse ended", "rowan", 1, false],
+  ["handle, until a newer head replaces it", "rva", 15, true],
+])(
+  "finds and picks a person found only by their verified %s, on a cold cache",
+  async (_name, text, browsed, replaced) => {
+    const t = setup();
+    const relay = keypair(),
+      rowan = keypair();
+    const head = signed(relay, {
+      kind: 30382,
+      created_at: 1_000,
+      content: "",
+      tags: [
+        ["d", rowan.pubkey],
+        ["p", rowan.pubkey],
+        ["active", "true"],
+        ["display_name", "Scout"],
+        ["username", "rvale"],
+        ["full_name", "Rowan Vale"],
+        ["issuer_label", "Example"],
+        ["verified_at", "1000"],
+      ],
+    });
+    // The real directory over a relay whose search finds Rowan by the verified
+    // head alone: Rowan has no kind:0, and nothing has named Rowan before. The
+    // browse lists other people: a full first page, or all of them.
+    const others = Array.from({ length: browsed }, (_, index) =>
+      eventDto(profile(keypair(), { name: `Other ${index}` })),
+    );
+    const owner = createRelaySession({
+      viewer: keypair().pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      query: async () => others,
+      searchProfiles: async () => [eventDto(head)],
+      verifiedProfiles: {
+        pubkey: relay.pubkey,
+        multipleIssuers: false,
+        searchable: true,
+      },
+    });
+    onTestFinished(() => owner.dispose());
+    const real = owner.session.directMessages;
+    t.directMessages.people.mockImplementation(real.people);
+    Object.assign(t.directMessages, { verified: real.verified });
+    const listeners = new Set<() => void>();
+    Object.assign(t.session.profiles, {
+      verifiedAuthority: owner.session.profiles.verifiedAuthority,
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => void listeners.delete(listener);
+      },
+    });
+    t.mount();
+    await waitFor(() => expect(recipient()).toBeEnabled());
+    await t.user.click(recipient());
+    await screen.findByRole("option", { name: /Other 0/ });
+    await t.user.type(recipient(), text);
+    const row = await screen.findByRole("option", { name: /Rowan Vale/ });
+    if (replaced) {
+      // A newer shared head (inactive) arrives while the search is open.
+      act(() => {
+        Object.assign(t.session.profiles, {
+          verifiedHeld: (pubkey: string) => pubkey === rowan.pubkey,
+          verifiedRevision: () => 1,
+          verifiedSince: (pubkey: string) => pubkey === rowan.pubkey,
+        });
+        for (const listener of listeners) listener();
+      });
+      await waitFor(() => expect(row).not.toBeInTheDocument());
+      return;
+    }
+    await t.user.click(row);
+    await t.user.type(screen.getByRole("textbox"), "Hello");
+    await t.user.click(send());
+    await waitFor(() => expect(t.onStarted).toHaveBeenCalledOnce());
+    expect(t.directMessages.open).toHaveBeenCalledWith(
+      [rowan.pubkey],
+      expect.any(AbortSignal),
+      true,
+    );
+  },
+);
 
 it.each([
   ["the shared profiles", true],

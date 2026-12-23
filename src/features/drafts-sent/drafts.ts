@@ -5,12 +5,19 @@ import {
   subscribeAttachmentDraftCounts,
 } from "../../features/messages/attachment-draft";
 import { draftCounts } from "../../features/messages/draft-places";
-import { mentionDraft } from "../../features/messages/mention-draft";
+import {
+  draftAgentsKey,
+  mentionDraft,
+} from "../../features/messages/mention-draft";
 import type { RelaySession } from "../../features/relay/session";
 import {
   clearView,
   draftCoordinates,
   listDraftViews,
+  listedDraftKey,
+  NEW_MESSAGE_DRAFT,
+  newMessageDraftRecipients,
+  readView,
   parseDraftView,
   subscribeView,
   viewRevision,
@@ -80,6 +87,22 @@ export function signature(text: string) {
 const newestFirst = (a: DraftEntry, b: DraftEntry) =>
   (b.createdAt ?? 0) - (a.createdAt ?? 0) || a.id.localeCompare(b.id);
 
+/** Whom an earlier build's single New message draft is to, until the page
+ * moves it under them; one to nobody yet isn't listed. */
+const NEW_MESSAGE_RECIPIENTS = "direct-message:recipients";
+function newMessageRecipients(scope: string) {
+  const saved = readView<unknown>(scope, NEW_MESSAGE_RECIPIENTS, []);
+  const keys = Array.isArray(saved)
+    ? saved.flatMap((person: unknown) => {
+        const key = (person as { pubkey?: unknown } | null)?.pubkey;
+        return typeof key === "string" && /^[0-9a-f]{64}$/.test(key)
+          ? [key]
+          : [];
+      })
+    : [];
+  return keys.length ? keys : undefined;
+}
+
 /** One listed draft's row; records in `activity` when its content changed. */
 function draftEntry(
   session: Session,
@@ -88,7 +111,13 @@ function draftEntry(
   activity: ActivityRecord,
   nowSeconds: number,
 ) {
-  const where = draftCoordinates(key);
+  const recipients =
+    key === NEW_MESSAGE_DRAFT
+      ? newMessageRecipients(session.scope)
+      : newMessageDraftRecipients(key);
+  const where = recipients
+    ? { channelId: "", recipients }
+    : draftCoordinates(key);
   if (!where) return undefined;
   const draft = mentionDraft(value);
   const count = attachmentDraftCount(
@@ -188,11 +217,11 @@ export function readDrafts(
   };
 }
 
-/** Erases one saved draft and this window's files for it. A mounted composer
+/** Erases one saved draft, its picked agents and this window's files for it. A mounted composer
  * reloads the empty draft, or keeps unsaved edits as a conflict. Throws when
  * storage could not forget it, before discarding any files. */
 export function clearDraft(session: Session, key: string) {
-  clearView(session.scope, key, `${key}:files`);
+  clearView(session.scope, key, `${key}:files`, draftAgentsKey(key));
   clearAttachmentDraft(
     session as Parameters<typeof clearAttachmentDraft>[0],
     `${session.scope}:${key}`,
@@ -223,7 +252,7 @@ export function useDrafts(session: Session | undefined) {
         if (key === undefined) refresh();
         else show(rereadDraft(session, current, key) ?? readDrafts(session));
       },
-      (key) => !!draftCoordinates(key),
+      (key) => listedDraftKey(key) || key === NEW_MESSAGE_RECIPIENTS,
     );
     const stopFiles = subscribeAttachmentDraftCounts(
       session as Parameters<typeof subscribeAttachmentDraftCounts>[0],

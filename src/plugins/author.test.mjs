@@ -1,5 +1,5 @@
 import { test, expect } from "vitest";
-import { mkdtemp, writeFile, symlink, rm } from "node:fs/promises";
+import { mkdtemp, writeFile, symlink, rm, copyFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -33,15 +33,19 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostSavedBytes, PluginManifest, NamingPolicy, PagePreviewProps, PageSidebarProps, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, Seen, Notices } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, HostRetrieveFileRequest, HostRetrievedFile, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, ComposerRecipientSet, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { NavigationToolbar, MinimizationPolicy, MinimizedMessageContext, MinimizedMessagePresentation } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
     commands: [{ id: "status", program: "example-cli", args: ["status"], maxOutputBytes: 65536 }],
     networkOrigins: ["https://api.example.com"],
+    processes: [{ id: "agent", program: "example-agent", agentEnv: true }],
     managedFiles: true,
     publicImages: true,
     publicPages: true,
+    webhookGateway: true,
+    deviceSettingWrites: true,
   },
 };
 const ExampleSidebar = ({ target, children }: PageSidebarProps) => {
@@ -50,15 +54,46 @@ const ExampleSidebar = ({ target, children }: PageSidebarProps) => {
 };
 const ExamplePreview = ({ close }: PagePreviewProps) =>
   createElement("button", { type: "button", onClick: close }, "Open");
-export const inject = ["agents", "decisions", "host", "identityNames", "pages", "relay"];
+export const inject = ["agents", "decisions", "host", "identityNames", "notifications", "pages", "relay"];
 export function apply(ctx: Context) {
+  const settings: DeviceSettings | undefined = ctx.reflect.get("deviceSettings");
+  const mode: SettingState | undefined = settings?.get("appearance.mode");
+  void mode?.schema.type;
+  const stopReload: (() => void) | undefined = ctx.shortcuts.onReload?.(async () => {});
+  stopReload?.();
+  // @ts-expect-error Reload observers receive no context or event payload.
+  ctx.shortcuts.onReload?.((event: KeyboardEvent) => {});
+  // @ts-expect-error Old hosts omit the observer API; feature-detect it.
+  ctx.shortcuts.onReload(() => {});
   const seen: Seen | undefined = ctx.reflect.get("seen");
   const key = "example.plugin/welcome";
   if (seen?.has(key) === false) seen.mark(key);
+  const independentWorkspaces: true | undefined =
+    ctx.soloNavigation?.independentWorkspaces;
+  if (ctx.soloNavigation) {
+    const nav = ctx.soloNavigation;
+    const useIndependent = nav.independentWorkspaces === true;
+    void (useIndependent ? nav.workspaces : nav.registerSource);
+  }
+  void independentWorkspaces;
   const relaySession = ctx.relay.snapshot().session;
+  const threadTitleAttachments: true =
+    relaySession.messages.threadTitleAttachments;
+  if (
+    typeof relaySession.messages.setThreadTitle === "function" &&
+    threadTitleAttachments === true
+  ) {
+    void relaySession.messages.setThreadTitle;
+  }
   if (relaySession.supportsMigrationWrites === true) {
     void relaySession.channelCreation.create({ name: "Imported", visibility: "private", migration: "example-import" });
     void relaySession.memberAdditions.add("channel", "person", { migration: "example-import" });
+  }
+  if (relaySession.channelCreation.supportsSectionAndTemplate === true) {
+    const [first]: readonly Readonly<{ id: string; name: string }>[] = relaySession.channelCreation.templates();
+    const stopTemplates: () => void = relaySession.channelCreation.subscribeTemplates(() => {});
+    const names: ChannelCreationNames = { section: "Review", template: first?.id };
+    void relaySession.channelCreation.create({ name: "review", visibility: "open", ...names }).catch((error: { code?: ChannelCreationErrorCode }) => error.code === "section_not_found");
   }
   const sharingPolicy: GeneralAccessPolicy = { subject: "record", allowPublic: false, visibilityDescription: () => "Record access changes." };
   const general: ChannelGeneralAccessProps = { capability: ctx.relay.snapshot().session.channelDetails, channelId: "record", policy: sharingPolicy };
@@ -67,8 +102,43 @@ export function apply(ctx: Context) {
     memberActions: { canAdd: true, pending: false, async change(change: MemberChange, signal: AbortSignal) { void [change.expectedRole, signal.aborted]; } },
     accessSettings: createElement(ctx.conversation.ui.GeneralAccess, general), shareLink: "buzz://plugin?id=example.plugin" };
   createElement(ctx.conversation.ui.MembersDialog, picker);
+  // @ts-expect-error The deprecated icon may be absent; callers must check it first.
+  createElement(ctx.conversation.ui.SubtaskIcon, { size: 13 });
+  const KindBadge = ({ className }: { className?: string }) => createElement("svg", { className, viewBox: "0 0 24 24", "aria-hidden": true });
+  // @ts-expect-error Older hosts may not support gutter contributions.
+  ctx.conversation.registerGutterMark({ id: "review", title: "Review", matches: () => true, badge: KindBadge });
+  ctx.conversation.registerGutterMark?.({ id: "review", title: "Review", matches: () => true, badge: KindBadge });
+  const supported: true | undefined = ctx.conversation.minimizedMessages;
+  const minimized: MinimizedMessagePresentation = {
+    eligible: (message, context: MinimizedMessageContext) => !!(message.threadTitle || context.threadRoot?.threadTitle),
+    title: message => message.content,
+    badge: ({ message }) => createElement("span", null, message.replyCount),
+    open: message => !!message.edited,
+    subscribe: () => () => {},
+  };
+  if (supported) ctx.conversation.registerMessage({ id: "status", title: "Status", matches: () => true, minimized, component: () => null });
+  const minimization: MinimizationPolicy = {
+    id: "highlight", keepExpanded: ({ viewer, message, layout }) => viewer === message.authorId && layout === "timeline",
+    subscribe: () => () => {},
+  };
+  // @ts-expect-error Older hosts omit minimization policies.
+  ctx.conversation.registerMinimizationPolicy(minimization);
+  ctx.conversation.registerMinimizationPolicy?.(minimization);
+  ctx.conversation.registerGutterMark?.({ id: "count", title: "Count", matches: () => true, badge: ({ message }) => createElement("span", null, message?.replyCount) });
   const gate: SendGate = { id: "later", hold: (message: OutgoingMessage) => message.text === "Later" };
   ctx.conversation.registerSendGate(gate);
+  const detailsPolicy: DetailsPolicy = { id: "solo", title: "Solo", opensByDefault: (_message, context: DetailsPolicyContext) => { const kind: ConversationKind | undefined = context.conversationKind; return kind === "solo" && !context.isLatest ? true : undefined; } };
+  ctx.conversation.registerDetailsPolicy(detailsPolicy);
+  const composerDefault: ComposerDefault = { id: "owner", recipient: (channelId: string) => (channelId === "record" ? "a".repeat(64) : undefined), subscribe: () => () => {} };
+  ctx.conversation.registerComposerDefault(composerDefault);
+  if (ctx.conversation.composerRecipientSets === true) {
+    ctx.conversation.registerComposerDefault({ id: "contacts", recipient: () => ["a".repeat(64)], subscribe: () => () => {} });
+    ctx.conversation.registerComposerDefault({ id: "handoff", recipient: () => ({ source: "latest-message" }), subscribe: () => () => {} });
+  }
+  if (ctx.conversation.workspaceSlots?.composerRecipientSets === true && ctx.conversation.latestMessageLookup?.thread === true) {
+    const workspaceDefault: ComposerRecipientSet = { source: "latest-message" };
+    void workspaceDefault;
+  }
   const held: OutgoingMessage = { channelId: "record", text: "Later", recipients: [], references: [], attachments: [], picks: {} };
   const sent: Promise<string> = ctx.conversation.publish(ctx.relay.snapshot().session, held);
   void sent;
@@ -96,9 +166,34 @@ export function apply(ctx: Context) {
     // @ts-expect-error Menu is missing on hosts from before it was added and must be checked.
     void createElement(ui.Menu, { "aria-label": "More", items: [] });
     if (ui.Menu)
-      void createElement(ui.Menu, { "aria-label": "More", align: "end",
+      void createElement(ui.Menu, { "aria-label": "More", align: "end", tooltip: "More actions",
         items: [{ label: "Dismiss", tone: "destructive", onSelect: () => {} }] });
+    if (ui.Menu && ui.menuItemKinds === true)
+      void createElement(ui.Menu, { "aria-label": "View", items: [
+        { kind: "submenu", label: "Order", items: [{ kind: "radio", label: "Order", value: "plan",
+          onValueChange: (value: string) => void value, options: [{ value: "plan", label: "Plan order" }] }] },
+        { kind: "separator" },
+        { kind: "checkbox", label: "Show second line", checked: true, onCheckedChange: (checked: boolean) => void checked },
+        { kind: "note", text: "Applies to every task." },
+        // @ts-expect-error A checkbox reports its changes; it has no onSelect.
+        { kind: "checkbox", label: "Compact", checked: false, onSelect: () => {} },
+      ] });
   }
+  const dockBadge: NotificationDockBadge = {
+    id: "attention",
+    count: (allows) => allows({ version: 1, kind: "home" }) ? 3 : 0,
+    subscribe: () => () => {},
+  };
+  ctx.notifications.dockBadge(dockBadge);
+  const sounds = ctx.notifications.soundNames();
+  const removeSound: () => void = ctx.notifications.soundSelector({
+    id: "conversation-sound",
+    select: ({ target, category }) => target.kind === "conversation" && category === "mention" ? "ping" : undefined,
+  });
+  const stopPreview: () => void = ctx.notifications.previewSound(sounds[0]);
+  void [removeSound, stopPreview];
+  // @ts-expect-error Selectors cannot select silence or an unbundled sound.
+  ctx.notifications.soundSelector({ id: "invalid-sound", select: () => "silent" });
   const unread: UnreadCapability = ctx.relay.snapshot().session.unread;
   const conversations: ReturnType<UnreadCapability["inbox"]> = unread.inbox();
   if (unread.markCapturedMessagesRead) {
@@ -199,8 +294,29 @@ export function apply(ctx: Context) {
       void [saved.path, saved.size, saved.sha256, saved.expiresAt, acknowledged];
     });
   });
+  const retrieval: HostRetrieveFileRequest = { url: "https://api.example.com/report.pdf", maxBytes: 50 * 1024 * 1024, timeoutMs: 120_000 };
+  void host.retrieveFile?.(retrieval).then((result: HostRetrievedFile) => {
+    void [result.status, result.file?.path, result.file?.sha256, result.type, result.location];
+  });
+  // @ts-expect-error File retrieval has no caller headers.
+  host.retrieveFile?.({ ...retrieval, headers: {} });
+  void host.webhookGateway?.putIntegration("https://example.com", "id", { provider: "x" }).catch((error: WebhookGatewayError) => {
+    void [error.status, error.code];
+  });
+  void host.webhookGateway?.putIntegrationSecret("https://example.com", "id", { operation_id: "op", revision: 2, secret: "x" });
+  // @ts-expect-error The plugin never supplies a path or method.
+  host.webhookGateway?.putIntegration("https://example.com", "id", { provider: "x" }, "PUT /v1/x");
   // @ts-expect-error Byte GET has no caller headers.
   host.requestBytes?.({ ...bytes, headers: {} });
+  const postBytes: HostBytePostRequest = {
+    url: "https://api.example.com/ingest",
+    headers: { "Content-Type": "application/x-protobuf" },
+    timeoutMs: 10_000,
+  };
+  void host.postBytes?.(new Uint8Array([1, 2, 3]), postBytes).then((response: HostBytePostResponse) => {
+    const body: Uint8Array = response.body;
+    void [response.status, response.headers, body];
+  });
   // @ts-expect-error Release policy must be a boolean, not a callback.
   host.saveBytes?.(new Uint8Array([1]), { sha256: "0".repeat(64), releaseAfterSend: () => true });
   // @ts-expect-error Managed save has no caller account.
@@ -210,7 +326,21 @@ export function apply(ctx: Context) {
   ctx.pages.register({
     id: "main",
     title: "Example",
-    component: () => null,
+    component: ({ navigation }: { navigation?: PageNavigation }) => {
+      const handleReload: PageReloadHandler = () => true;
+      const stop = navigation?.onReload?.(handleReload);
+      stop?.();
+      navigation?.onReload?.(() => false);
+      if (navigation) {
+        // @ts-expect-error onReload is optional on older hosts and must be checked.
+        navigation.onReload(() => true);
+        // @ts-expect-error Page reload disposition must be synchronous.
+        navigation.onReload?.(async () => true);
+        // @ts-expect-error Page reload handlers must return a boolean disposition.
+        navigation.onReload?.(() => {});
+      }
+      return null;
+    },
     icon: "data:image/png;base64,iVBOR",
     primary: true,
     placement: "toolbar",
@@ -245,6 +375,15 @@ export function apply(ctx: Context) {
   };
   const backdrops: Backdrops | undefined = ctx.reflect.get("backdrops");
   backdrops?.register({ id: "glow", component: () => null });
+  const controls: NavigationToolbar | undefined = ctx.reflect.get("navigationToolbar");
+  controls?.register({
+    id: "history",
+    title: "Recently viewed",
+    icon: createElement("svg"),
+    content: ({ close }) => createElement("button", { onClick: close }, "Done"),
+  });
+  // @ts-expect-error The host can predate the toolbar contribution point.
+  ctx.navigationToolbar.register({ id: "history", title: "History", icon: createElement("svg"), content: () => null });
   // @ts-expect-error A backdrop must be a React component.
   backdrops?.register({ id: "bad-glow", component: "div" });
   const notices: Notices | undefined = ctx.reflect.get("notices");
@@ -254,22 +393,87 @@ export function apply(ctx: Context) {
   void notices?.show({ description: "No title" });
   const sidebar: SidebarSections | undefined = ctx.reflect.get("sidebarSections");
   sidebar?.register(section);
+  const card: SidebarCardContribution = {
+    id: "chart", title: "Chart", icon: createElement("span"),
+    padding: false,
+    component: ({ Row, open, target }: SidebarCardBodyProps) =>
+      createElement("div", null, createElement(Row, { label: "Open", trailing: "2", destination: { version: 1, kind: "home" } }), target.kind === "home" ? null : createElement("button", { type: "button", onClick: () => open({ version: 1, kind: "home" }) })),
+  };
+  sidebar?.registerCard?.(card);
+  const headerlessUnpaddedCard: SidebarCardContribution = {
+    id: "scene", title: "Scene", header: false, padding: false,
+    component: () => createElement("div"),
+  };
+  sidebar?.registerCard?.(headerlessUnpaddedCard);
+  // @ts-expect-error padding must be false or omitted.
+  sidebar?.registerCard?.({ id: "bad-padding", title: "Bad", padding: true, component: () => null });
+  const soloNav: SoloNavigation | undefined = ctx.reflect.get("soloNavigation");
+  if (soloNav && sidebar?.soloRegionCards) {
+    const handle = soloNav.registerSource({
+      id: "board",
+      title: "Board",
+      icon: createElement("span"),
+      bind: () => {},
+      subscribe: () => () => {},
+      read: (binding: SoloRegionBinding) => ({ status: "ready", binding, revision: 1 }),
+      component: () => null,
+    });
+    const soloCard: SidebarCardContribution = {
+      id: "board",
+      title: "Board",
+      soloRegion: handle,
+    };
+    sidebar.registerCard?.(soloCard);
+    // @ts-expect-error A Solo region card cannot also set component.
+    sidebar.registerCard?.({ id: "bad-solo", title: "Bad", soloRegion: handle, component: () => null });
+    // @ts-expect-error A Solo region card cannot set padding.
+    sidebar.registerCard?.({ id: "bad-solo-padding", title: "Board", soloRegion: handle, padding: false });
+  }
+  // @ts-expect-error A card's body is a component.
+  sidebar?.registerCard?.({ id: "bad", title: "Bad", icon: null });
   // @ts-expect-error Sidebar contribution versions are explicit.
   sidebar?.register({ ...section, version: 2 });
   // @ts-expect-error Row counts are numeric, not display text.
   const badCount: SidebarSectionContribution = { ...section, rows: { snapshot: () => [{ id: "bad", label: "Bad", count: "two" }], subscribe: () => () => {} } };
   void badCount;
   const hostRows: SidebarRows | undefined = ctx.reflect.get("sidebarRows");
+  const supportsSortModifiers: true | undefined = hostRows?.sortModifiers;
+  const supportsMenuGroups: true | undefined = hostRows?.menuGroups;
+  const opened: boolean | undefined = hostRows?.openChannelMenu?.(
+    { session: relaySession, channelId: "record" }, document.createElement("button"),
+    { clientX: 24, clientY: 36 },
+  );
+  void [supportsSortModifiers, supportsMenuGroups, opened];
+  const exportGroup: readonly SidebarRowMenuGroup[] = [
+    { id: "example.export", label: "Export" },
+    { id: "formats", label: "Formats" },
+  ];
+  const exportItem: SidebarRowMenuItem = {
+    id: "text",
+    label: "Text file",
+    icon: createElement("svg"),
+    group: exportGroup,
+    onSelect: () => {},
+  };
+  // @ts-expect-error Row menu groups use a path array, not a bare object.
+  const bareGroup: SidebarRowMenuItem = { ...exportItem, group: { id: "export", label: "Export" } };
+  // @ts-expect-error Row menu groups use group objects, not a bare string.
+  const stringGroup: SidebarRowMenuItem = { ...exportItem, group: "export" };
+  void [bareGroup, stringGroup];
   const decoration: SidebarRowContribution = {
     version: 1, id: "details",
     render: (row, Default) => row.kind === "dm" ? createElement("div", { title: row.label }, Default) : Default,
     sortModes: [{ id: "reverse", label: "Reverse", compare: (a, b) => b.label.localeCompare(a.label) }],
+    sortModifiers: [{ id: "active", label: "Active first", defaultEnabled: false, compare: (a, b) => Number(b.selected) - Number(a.selected) }],
+    menuItems: () => [exportItem],
   };
   hostRows?.register(decoration);
   // @ts-expect-error Host row contribution versions are explicit.
   hostRows?.register({ ...decoration, version: 2 });
   // @ts-expect-error Render results must be elements or an intentional null.
   hostRows?.register({ version: 1, id: "invalid", render: () => "text" });
+  // @ts-expect-error Sort modifier defaults are booleans.
+  hostRows?.register({ version: 1, id: "bad-mod", sortModifiers: [{ id: "x", label: "X", defaultEnabled: "yes", compare: () => 0 }] });
   ctx.pages.register({
     id: "other",
     title: "Other",
@@ -320,8 +524,8 @@ import type { createServices } from "@buzz/author";
       join(dir, "document-consumer.ts"),
       `
 import type { ComponentProps } from "react";
-import type { Agents, Context, Delivery, ImageViewerProps, MarkdownProps, PanelWorkspaceItem, PanelWorkspaceProps, PanelSplit } from "@buzz/author";
-export const inject = ["react", "agents", "conversation", "panels"];
+import type { Agents, Context, ConversationFolderFallback, Delivery, HarnessConversation, ImageViewerProps, MarkdownProps, PanelWorkspaceItem, PanelWorkspaceProps, PanelSplit, TurnFolder, TurnFolderErrorCode, TurnResult } from "@buzz/author";
+export const inject = ["react", "agents", "conversation", "host", "panels"];
 export function apply(ctx: Context) {
   const React = ctx.react;
   type TranscriptProps = ComponentProps<NonNullable<Agents["ui"]>["Transcript"]>;
@@ -391,10 +595,32 @@ export function apply(ctx: Context) {
     };
     return React.createElement(Subview, props);
   }
-  async function HarnessCheck(delivery: Delivery) {
+  async function HarnessCheck(delivery: Delivery, conversation: HarnessConversation) {
     await ctx.agents.harness.systemPrompt(delivery, {
       scope: "thread", cwd: "/repo", workspace: "/ws", instructions: "",
     });
+    const probe = ctx.host.probeDirectory;
+    if (probe && ctx.agents.harness.resolveConversationFolder) {
+      const resolved: ConversationFolderFallback | undefined =
+        await ctx.agents.harness.resolveConversationFolder(
+          delivery,
+          conversation,
+          { assigned: "/repo", workspace: "/ws", probe: (path) => probe(path) },
+        );
+      const folder: TurnFolder | undefined = resolved?.folder;
+      void folder?.fallback;
+    }
+    // @ts-expect-error Older hosts omit resolveConversationFolder; feature-detect it.
+    await ctx.agents.harness.resolveConversationFolder(delivery, conversation, {
+      assigned: "/repo", workspace: "/ws", probe: async () => null,
+    });
+    await ctx.agents.harness.reply(delivery.agent, conversation, "Failed", {
+      notifyOwner: true,
+      modelUnavailable: "example-model-1",
+    });
+    const code: TurnFolderErrorCode = "assigned-folder-unavailable";
+    const result: TurnResult = { ok: false, error: "Unavailable", errorCode: code };
+    void result;
   }
   void [Activity, SaveControl, TranscriptSubview, HarnessCheck];
   // @ts-expect-error Agents.ui is optional on older hosts and must be checked.
@@ -443,6 +669,24 @@ export function apply(ctx: Context) {
   const missing: PanelWorkspaceItem = { id: "page", label: "Page" };
   const picture: ImageViewerProps = { src: "https://example.test/a.png", name: "A", onClose: () => {} };
   React.createElement(ctx.conversation.ui.ImageViewer, picture);
+  const supportsActionHeaderRef: true | undefined = ctx.conversation.ui.Message.supportsActionHeaderRef;
+  // @ts-expect-error Older hosts omit supportsActionHeaderRef; callers must check === true.
+  const alwaysSupportsActionHeaderRef: true = ctx.conversation.ui.Message.supportsActionHeaderRef;
+  if (ctx.conversation.ui.Message.supportsActionHeaderRef === true) {
+    const headingRef: { current: HTMLElement | null } = { current: null };
+    const messageProps: Parameters<typeof ctx.conversation.ui.Message>[0] = {
+      row: { id: "m1", channelId: "c1", authorId: "a1", content: "Hello", createdAt: 1, mentions: [], participants: [], reactions: [], replyCount: 0, attachments: [] },
+      scope: "example",
+      profile: undefined,
+      day: false,
+      retry: undefined,
+      media: (url) => url,
+      onOpenLink: () => false,
+      actionHeaderRef: headingRef,
+    };
+    React.createElement(ctx.conversation.ui.Message, messageProps);
+  }
+  void [supportsActionHeaderRef, alwaysSupportsActionHeaderRef];
   // @ts-expect-error The caller owns closing.
   const unclosable: ImageViewerProps = { src: "https://example.test/a.png" };
   void [bad, missing, unclosable];
@@ -453,9 +697,18 @@ export function apply(ctx: Context) {
       join(dir, "plugin-status-consumer.ts"),
       `
 import type {
+  ActivePane,
+  CommandId,
+  Commands,
   Context,
+  KeymapScopeHandler,
   PluginInstallationArtifactHash,
   PluginInstaller,
+  PluginUpdateBatchOutcome,
+  PluginUpdateBatchResult,
+  UiContext,
+  UiContextSnapshot,
+  UrlPluginUpdateOffer,
 } from "@buzz/author";
 type OptionalArtifactHash = {} extends Pick<
   PluginInstaller,
@@ -464,6 +717,19 @@ type OptionalArtifactHash = {} extends Pick<
   ? true
   : false;
 const artifactHashRemainsOptional: OptionalArtifactHash = true;
+type OptionalUpdateBatch = {} extends Pick<
+  PluginInstaller,
+  "requestUpdateBatch" | "requestUpdateBatchWithResults"
+>
+  ? true
+  : false;
+const updateBatchRemainsOptional: OptionalUpdateBatch = true;
+const updateOffer: UrlPluginUpdateOffer = {
+  id: "example.plugin",
+  url: "https://example.test/next.json",
+  sha256: "b".repeat(64),
+  installedSha256: "a".repeat(64),
+};
 const availableHash: PluginInstallationArtifactHash = {
   status: "available",
   sha256: "a".repeat(64),
@@ -471,8 +737,24 @@ const availableHash: PluginInstallationArtifactHash = {
 const absentHash: PluginInstallationArtifactHash = { status: "absent" };
 const unavailableHash: PluginInstallationArtifactHash = { status: "unavailable" };
 export function observePlugin(ctx: Context) {
-  const installer = ctx.reflect.get("pluginInstaller");
+  const installer: Context["pluginInstaller"] = ctx.reflect.get("pluginInstaller");
   const hash = installer?.getInstallationArtifactHash?.("example.plugin");
+  const review: Promise<PluginUpdateBatchOutcome> | undefined =
+    installer?.requestUpdateBatch?.([updateOffer]);
+  installer?.requestUpdateBatch?.([
+    // @ts-expect-error The current installation's digest is required too.
+    { id: updateOffer.id, url: updateOffer.url, sha256: updateOffer.sha256 },
+  ]);
+  const reviewWithResults: Promise<PluginUpdateBatchResult> | undefined =
+    installer?.requestUpdateBatchWithResults?.([updateOffer]);
+  reviewWithResults?.then((result) => {
+    if (result.outcome !== "completed") return;
+    const confirmed: readonly string[] = result.updatedIds;
+    // @ts-expect-error Buzz supplies the confirmed IDs; plugins can't add to them.
+    result.updatedIds.push(updateOffer.id);
+    void confirmed;
+  });
+  void [review, updateBatchRemainsOptional];
   if (hash?.status === "available") {
     const sha256: string = hash.sha256;
     void sha256;
@@ -492,6 +774,19 @@ export function observePlugin(ctx: Context) {
     isActive: () => true,
     subscribe: () => () => {},
   };
+  const commands: Commands = ctx.commands;
+  const cmdId: CommandId = "search.global";
+  const ran: boolean = commands.run(cmdId);
+  const canRun: boolean = commands.canRun(cmdId);
+  const ids: readonly CommandId[] = commands.ids();
+  const uiContext: UiContext = ctx.uiContext;
+  const uiSnap: UiContextSnapshot = uiContext.snapshot();
+  const pane: ActivePane = uiSnap.activePane;
+  const stopUi: () => void = uiContext.subscribe(() => {});
+  const scopeHandler: KeymapScopeHandler = (event) => event.key === "j";
+  const popScope: () => void = ctx.shortcuts.pushScope(scopeHandler);
+  stopUi();
+  popScope();
   void [
     active,
     settled,
@@ -500,6 +795,10 @@ export function observePlugin(ctx: Context) {
     availableHash,
     absentHash,
     unavailableHash,
+    ran,
+    canRun,
+    ids,
+    pane,
   ];
   // @ts-expect-error A revision is a string, not a generation number.
   ctx.pluginStatus.isActive(id, 1);
@@ -511,6 +810,10 @@ export function observePlugin(ctx: Context) {
   owner.revision = "replacement";
 }
 `,
+    );
+    await copyFile(
+      join(root, "tests/fixtures/file-handoff-consumer/plugin.ts"),
+      join(dir, "file-handoff-consumer.ts"),
     );
     await writeFile(
       join(dir, "tsconfig.json"),
@@ -531,6 +834,7 @@ export function observePlugin(ctx: Context) {
           "consumer.ts",
           "plugin-status-consumer.ts",
           "document-consumer.ts",
+          "file-handoff-consumer.ts",
         ],
       }),
     );
