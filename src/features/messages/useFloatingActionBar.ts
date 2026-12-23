@@ -661,11 +661,15 @@ export function useFloatingActionBar(
       const canScrollY =
         (dy < 0 && scroller.scrollTop > 0) ||
         (dy > 0 && scroller.scrollTop < maxTop - 0.5);
-      const maxLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
-      const canScrollX =
-        maxLeft > 1 &&
-        ((dx < 0 && scroller.scrollLeft > 0) ||
-          (dx > 0 && scroller.scrollLeft < maxLeft - 0.5));
+      const range = scroller.scrollWidth - scroller.clientWidth;
+      let canScrollX = false;
+      if (dx !== 0 && range > 1) {
+        // RTL scrollLeft runs from zero to -range. Normalize only the edge
+        // check because scrollBy takes the original physical wheel delta.
+        const sign = getComputedStyle(scroller).direction === "rtl" ? -1 : 1;
+        const offset = sign * scroller.scrollLeft;
+        canScrollX = sign * dx < 0 ? offset > 0 : offset < range - 0.5;
+      }
       if (!canScrollY && !canScrollX) return;
       event.preventDefault();
       scroller.scrollBy({
