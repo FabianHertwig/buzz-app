@@ -74,6 +74,7 @@ export function liveMessage(event: RelayEvent, viewer: string) {
     broadcast: isBroadcast(event),
     agents: agentAudience(event),
     own: event.pubkey === viewer,
+    mentionsViewer: tagsViewer(event, viewer),
   };
 }
 

@@ -470,6 +470,128 @@ test("your own message from elsewhere leaves its rows as they were, and the rela
   expect(relay.reads()).toHaveLength(1);
 });
 
+test("a message sent here reads an unread row at once, then checks with the relay in case it was manually unread", async () => {
+  const mine = {
+    ...message,
+    id: hex("e"),
+    pubkey: ME,
+    own: true,
+    sentHere: true,
+  };
+  // Unread row: clears optimistically, then adopts the relay's answer (e.g.
+  // still unread when the row was manually marked unread).
+  for (const relayUnread of [true, false]) {
+    const { relay, store } = loaded([
+      conversationRow(CHANNEL, { unread: true }),
+    ]);
+    await store.sync();
+    relay.read({
+      rows: [
+        conversationRow(CHANNEL, {
+          unread: relayUnread,
+          preview: mine.id,
+          author: ME,
+        }),
+      ],
+      totals: totals({ channel: relayUnread ? 1 : 0 }),
+      marker: "100.6",
+    });
+    store.observe(mine);
+    expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+    await vi.waitFor(() => expect(relay.reads()).toHaveLength(2));
+    await vi.waitFor(() =>
+      expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(relayUnread),
+    );
+  }
+  // Already read row: no check needed for ordinary chatting.
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  store.observe(mine);
+  await Promise.resolve();
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+  expect(relay.reads()).toHaveLength(1);
+});
+
+test("a live deletion of a row's preview asks the relay, while non-preview deletions do not", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: true, preview: hex("a") }),
+  ]);
+  await store.sync();
+  // Unrelated deletion (e.g. older message in a moderation sweep): no read.
+  store.observeDeletions(new Set([hex("9")]));
+  await Promise.resolve();
+  expect(relay.reads()).toHaveLength(1);
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(true);
+
+  // Deleting the row's current preview triggers a since read and adopts the
+  // relay's fallback preview and unread state.
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, preview: hex("0") })],
+    totals: totals(),
+    marker: "100.6",
+  });
+  store.observeDeletions(new Set([hex("a")]));
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(2));
+  await vi.waitFor(() =>
+    expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
+      unread: false,
+      preview: { id: hex("0") },
+    }),
+  );
+  expect(store.snapshot().totals?.channel).toBe(0);
+});
+
+test("a live mention raises totals.mention via the relay, even in a muted channel or unlisted thread", async () => {
+  // Muted channel: row stays read, but mention total updates from the relay.
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: false, muted: true }),
+  ]);
+  await store.sync();
+  relay.read({
+    rows: [],
+    totals: totals({ mention: 1 }),
+    marker: "100.6",
+  });
+  store.observe({ ...message, mentionsViewer: true });
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(2));
+  await vi.waitFor(() => expect(store.snapshot().totals?.mention).toBe(1));
+
+  // Unlisted thread: no listed row changes, yet the check still runs.
+  const unlisted = loaded([conversationRow(CHANNEL, { unread: false })]);
+  await unlisted.store.sync();
+  unlisted.relay.read({
+    rows: [threadRow(hex("9"), CHANNEL, { unread: true, preview: hex("c") })],
+    totals: totals({ thread: 1, mention: 2 }),
+    marker: "100.6",
+  });
+  unlisted.store.observe({
+    ...message,
+    rootId: hex("9"),
+    mentionsViewer: true,
+  });
+  await vi.waitFor(() => expect(unlisted.relay.reads()).toHaveLength(2));
+  await vi.waitFor(() =>
+    expect(unlisted.store.snapshot().totals?.mention).toBe(2),
+  );
+
+  // Agents-only or own mentions do not earn attention and trigger no check.
+  const quiet = loaded([conversationRow(CHANNEL, { unread: false })]);
+  await quiet.store.sync();
+  quiet.store.observe({ ...message, agents: true, mentionsViewer: true });
+  quiet.store.observe({
+    ...message,
+    id: hex("e"),
+    pubkey: ME,
+    own: true,
+    mentionsViewer: true,
+  });
+  await Promise.resolve();
+  expect(quiet.relay.reads()).toHaveLength(1);
+});
+
 test("a live message never makes a muted row unread, though it moves its preview", async () => {
   const { store } = loaded([
     conversationRow(CHANNEL, { unread: false, muted: true }),
@@ -1203,6 +1325,67 @@ test("a held since response preserves newer live updates and reconciles totals",
     expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
       unread: false,
       preview: { id: hex("f") },
+    });
+    expect(store.snapshot().totals?.channel).toBe(0);
+  }
+
+  // 4b. A live message then its deletion arrive during a held since read whose
+  // response already reflects the deletion: it must not put the deleted message
+  // back as unread.
+  {
+    const { relay, store } = loaded([
+      conversationRow(CHANNEL, { unread: false, preview: hex("a") }),
+    ]);
+    await store.sync();
+    const gate = holdReads(relay);
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: false, preview: hex("a") })],
+      totals: totals(),
+      marker: "100.6",
+    });
+    const synced = store.sync();
+    await gate.arrived();
+    store.observe({ ...message, id: hex("f") });
+    expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(true);
+    store.observeDeletions(new Set([hex("f")]));
+    gate.release();
+    await synced;
+    expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
+      unread: false,
+      preview: { id: hex("a") },
+    });
+    expect(store.snapshot().totals?.channel).toBe(0);
+    expect(relay.reads()).toHaveLength(2);
+  }
+
+  // 4c. A live deletion arrives during a held since read that predates the
+  // deletion: the store schedules a follow-up check and clears the row.
+  {
+    const { relay, store } = loaded([
+      conversationRow(CHANNEL, { unread: true, preview: hex("a") }),
+    ]);
+    await store.sync();
+    const gate = holdReads(relay);
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: true, preview: hex("a") })],
+      totals: totals({ channel: 1 }),
+      marker: "100.6",
+    });
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: false, preview: hex("0") })],
+      totals: totals(),
+      marker: "100.7",
+    });
+    void store.sync();
+    await gate.arrived();
+    store.observeDeletions(new Set([hex("a")]));
+    gate.release();
+    await gate.arrived();
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(2));
+    expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
+      unread: false,
+      preview: { id: hex("0") },
     });
     expect(store.snapshot().totals?.channel).toBe(0);
   }

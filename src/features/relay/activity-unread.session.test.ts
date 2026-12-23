@@ -2321,3 +2321,98 @@ it("does not ask for the signal on a relay that does not list it", async () => {
   await vi.advanceTimersByTimeAsync(0);
   expect(h.follows).toEqual([]);
 });
+
+it("live deletions without local target evidence or h-tags, and live mentions in muted channels, reconcile via since", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const root = hex("d");
+  const initial = {
+    v: 2,
+    marker: "100.5",
+    rows: [
+      conversationRow(CHANNEL, { unread: true, preview: hex("a") }),
+      threadRow(root, CHANNEL, { unread: true, preview: hex("b") }),
+    ],
+    totals: totals({ channel: 1, thread: 1 }),
+  };
+  const relay = scriptedRelay();
+  relay.read({ rows: [], totals: null, marker: "100.6" });
+  relay.read({ rows: [], totals: null, marker: "100.6" });
+  const h = setup(
+    memoryStorage(initial, CARRIED_FLAGS),
+    "on",
+    undefined,
+    undefined,
+    { activityApi: relay.host },
+  );
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.relayActivity?.snapshot().status).toBe("ready");
+  const before = relay.reads().length;
+
+  // Kind 5 deletion with no h-tag (arriving with sourceChannels) targeting a
+  // preview never loaded locally (so visibility drops it from `visible`).
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, preview: hex("0") })],
+    totals: totals({ thread: 1 }),
+    marker: "100.7",
+  });
+  h.receive(
+    [signed(h.peer, { kind: 5, content: "", tags: [["e", hex("a")]] })],
+    { phase: "live", sourceChannels: [CHANNEL] },
+  );
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(relay.reads()).toHaveLength(before + 1);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`channel:${CHANNEL}`)?.unread,
+  ).toBe(false);
+
+  // Kind 9005 deletion with h-tag clearing a thread row's preview.
+  relay.read({
+    rows: [threadRow(root, CHANNEL, { unread: false, preview: hex("1") })],
+    totals: totals(),
+    marker: "100.8",
+  });
+  h.receive(
+    [
+      signed(h.peer, {
+        kind: 9005,
+        content: "",
+        tags: [
+          ["h", CHANNEL],
+          ["e", hex("b")],
+        ],
+      }),
+    ],
+    { phase: "live", channelId: CHANNEL },
+  );
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(relay.reads()).toHaveLength(before + 2);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`thread:${root}`)?.unread,
+  ).toBe(false);
+
+  // Live mention in a muted channel reconciles totals.mention from the relay.
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, muted: true })],
+    totals: totals({ mention: 1 }),
+    marker: "100.9",
+  });
+  h.receive(
+    [
+      signed(h.peer, {
+        kind: 9,
+        content: "ping",
+        created_at: 1796742950,
+        tags: [
+          ["h", CHANNEL],
+          ["p", h.viewer.pubkey],
+        ],
+      }),
+    ],
+    { phase: "live", channelId: CHANNEL },
+  );
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(relay.reads()).toHaveLength(before + 3);
+  expect(h.session.relayActivity?.snapshot().totals?.mention).toBe(1);
+  vi.restoreAllMocks();
+});
