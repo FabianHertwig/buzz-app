@@ -1676,6 +1676,50 @@ test("a held since response preserves newer live updates and reconciles totals",
     gate.release();
     await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(3));
     expect(store.snapshot().totals?.mention).toBe(0);
+
+    // If a mention deletion arrives while a read is in flight and that read
+    // fails, the backoff retry still falls back to limit=1 when since returns
+    // totals: null.
+    vi.useFakeTimers();
+    try {
+      const retryRelay = scriptedRelay();
+      const retryStore = createTestStore({
+        host: retryRelay.host,
+        storage: memoryStorage({
+          v: 2,
+          marker: "100.5",
+          rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+          totals: totals({ channel: 1, mention: 1 }),
+        }),
+      });
+      const retryGate = holdReads(retryRelay);
+      retryRelay.read({ error: {} }, { status: 500 });
+      retryRelay.read({ rows: [], totals: null, marker: "100.6" });
+      retryRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+        totals: totals({ channel: 1, mention: 0 }),
+        marker: "999.9",
+      });
+      void retryStore.sync();
+      await retryGate.arrived();
+      retryStore.observeDeletions(new Set([hex("a")]), true);
+      retryGate.release();
+      // Backoff retry runs since=100.5 (totals: null) then limit=1.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await retryGate.arrived();
+      retryGate.release();
+      await retryGate.arrived();
+      retryGate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(retryStore.snapshot().totals?.mention).toBe(0);
+      expect(retryRelay.reads().map((r) => r.path)).toEqual([
+        "/me/activity?since=100.5",
+        "/me/activity?since=100.5",
+        "/me/activity?limit=1",
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
   }
 
   // 5. A write starting during a held own-message check drops that stale check
