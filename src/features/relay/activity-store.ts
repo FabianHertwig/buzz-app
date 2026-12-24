@@ -98,8 +98,8 @@ export const MAX_SEND_ATTEMPTS = 8;
 /** Debounce delay for the post-write `since` read that refreshes totals after a
  * write batch settles, coalescing bursts into one `GET /me/activity?since=...`. */
 export const POST_WRITE_SYNC_DEBOUNCE_MS = 1_000;
-/** Longest wait before an own-message-from-elsewhere check fires during a
- * stream, as a multiple of `postWriteSyncDebounceMs`. */
+/** Longest wait before a live-message check fires during a stream, as a
+ * multiple of `postWriteSyncDebounceMs`. */
 const CHECK_MAX_WAIT_FACTOR = 1.5;
 /** Spread added to live-deletion checks so deleting the latest message in a
  * large channel does not trigger a synchronized fleet read burst. */
@@ -249,6 +249,8 @@ export type LiveActivityMessage = Readonly<{
   sentHere?: boolean;
   /** Whether the message tags the viewer with `p`. */
   mentionsViewer?: boolean;
+  /** Someone else's reply to a message of yours, or in a thread you follow. */
+  listsThread?: boolean;
 }>;
 
 export type CapturedRowPreview = Readonly<{
@@ -476,6 +478,20 @@ class ActivityList {
     return view;
   }
 
+  /** A broadcast read in its thread can leave a channel looking read
+   * while an older mention still counts against the channel position. */
+  needsOwnPostCheck({ channelId, rootId }: LiveActivityMessage) {
+    if (this.totals?.mention !== 0) return true;
+    const key = this.conversationKey(channelId);
+    const conversation = key && this.rows.get(key);
+    if (!conversation || conversation.unread || conversation.muted) return true;
+    if (!rootId) return false;
+    const thread = this.rows.get(`thread:${rootId}`);
+    return (
+      !thread || thread.channelId !== channelId || thread.unread || thread.muted
+    );
+  }
+
   /** Keys of listed rows that `message` applies to. */
   targets(message: LiveActivityMessage) {
     return messageTargets(message).flatMap((target) => {
@@ -549,10 +565,6 @@ type LiveRowUpdate = {
     createdAt: number;
     at: number;
   }>;
-  /** Whether an own message from elsewhere arrived during this read with no
-   * later definite state; if the completing read reveals an unread row, ask
-   * the relay whether that message read it. */
-  elsewhere?: boolean;
   /** Latest definite read/unread live message (`sentHere` -> `"read"`, someone
    * else's -> `"unread"` with its event id). Undefined if only own messages
    * from elsewhere arrived. */
@@ -644,9 +656,8 @@ export class ActivityStore {
    * page-one read refreshes `totals.mention` without moving `marker` or
    * replacing rows. */
   private pendingMentionTotalsCheck = false;
-  /** Set when an in-flight read discarded a `liveDuringRead` override, exceeded
-   * the per-read deleted ID cap, or met a `sentHere` message on an unread
-   * relay row (which it may or may not have read), forcing a follow-up check. */
+  /** Check again if a read discarded a `liveDuringRead` override or exceeded
+   * the per-read deleted ID cap. */
   private recheckDuringRead = false;
   private staleSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private staleSyncAt = 0;
@@ -1225,20 +1236,18 @@ export class ActivityStore {
     let unread = pageRow.unread;
     if (marked) unread = marked.unread;
     else if (definite?.state === "read") {
-      // The relay can clear the flag and still name the message, so ask.
-      if (pageRow.unread && !pageRow.muted) this.recheckDuringRead = true;
       if (!pageRow.unreadFrom) unread = false;
     } else if (definite?.state === "unread" && pageId !== definite.messageId)
       unread = true;
-    const { unreadFrom, readThrough, readAt } = marked ?? pageRow;
+    const { unreadFrom, readThrough, readAt, readPreview } = marked ?? pageRow;
     const merged = {
       ...pageRow,
       unreadFrom,
       readThrough,
       readAt,
+      readPreview,
       unread: unread && !pageRow.muted,
     };
-    if (update.elsewhere && merged.unread) this.recheckDuringRead = true;
     if (!preview) return merged;
     const { id, pubkey, createdAt, at } = preview;
     const next = { ...merged, preview: { id, pubkey, createdAt }, at };
@@ -1594,8 +1603,8 @@ export class ActivityStore {
     return clearedRead;
   }
 
-  /** `sync()` in place of the read scheduled after a write, unless your own
-   * message from elsewhere still needs time to settle on the relay. */
+  /** `sync()` in place of the read scheduled after a write, unless a
+   * live message still needs time to settle on the relay. */
   syncNow = (): Promise<void> => {
     if (this.checkSettleAt <= this.now()) this.clearPendingSyncTimer();
     return this.sync();
@@ -1740,13 +1749,10 @@ export class ActivityStore {
     this.armSyncTimer(epoch, now + this.postWriteSyncDebounceMs);
   }
 
-  /** Asks the relay for an updated `since` page when local live state can
-   * disagree with the relay (own message from elsewhere, `sentHere` clearing a
-   * row that may be manually unread, a live mention raising `totals.mention`,
-   * or a live deletion of a listed row's preview or an unread mention). Short
-   * bursts coalesce into one read within the bounded wait; a stream keeps
-   * reading at the bound and schedules a trailing read only when the latest
-   * change still needs time to settle. */
+  /** Asks the relay what a live message or deletion changed beyond its listed
+   * rows. Short bursts coalesce into one read within the bounded wait; a
+   * stream keeps reading at the bound and schedules a trailing read only when
+   * the latest change still needs time to settle. */
   private scheduleCheck(jitterMs = 0) {
     if (this.postWriteSyncDebounceMs <= 0) {
       this.runCheck();
@@ -1870,7 +1876,6 @@ export class ActivityStore {
     const messageId = row.preview?.id;
     if (update.preview && update.preview.id !== messageId) return;
     update.definite = { state: "marked", row };
-    update.elsewhere = false;
     live.set(scope, update);
   }
 
@@ -2244,22 +2249,16 @@ export class ActivityStore {
   }
 
   /** Applies a live message to its rows (the contract's rule), until the
-   * next `since` read corrects them. Schedules a debounced `since` check when
-   * only the relay knows the result: your own message from elsewhere on an
-   * unread row, a message sent here clearing an unread row (which may be
-   * manually unread), or someone else's attention-earning mention of you. */
+   * next `since` read corrects them. Ask when your own post could
+   * clear unread state or list a row. A reply for people to your
+   * message or in a thread you follow lists its thread, so if it is not
+   * listed, ask. Ask too when someone mentions you. */
   observe(message: LiveActivityMessage) {
     if (this.closed) return;
     const at = Math.floor(this.now() / 1000);
     const elsewhere = message.own && !message.sentHere;
     const mentions =
       !message.own && !message.agents && !!message.mentionsViewer;
-    const targetKeys = this.list.targets(message);
-    const mayClearUnread = Boolean(
-      message.own &&
-        message.sentHere &&
-        targetKeys.some((key) => this.list.rows.get(key)?.unread),
-    );
     // Your own message adds nothing to read, so a waiting mark still covers
     // its row.
     const covering = elsewhere
@@ -2296,30 +2295,28 @@ export class ActivityStore {
         }
         if (!message.own) {
           update.definite = { state: "unread", messageId: message.id };
-          update.elsewhere = false;
         } else if (message.sentHere) {
           update.definite = { state: "read" };
-          update.elsewhere = false;
-        } else if (!key) {
-          update.elsewhere = true;
         }
       }
     }
-    const rows = this.list.observe(message, at);
-    if (!rows.length) {
-      if (mentions) this.scheduleCheck();
-      return;
+    // Check before a local send reads the row. An outstanding read can
+    // still install a mention count from before this post.
+    const checkOwn =
+      message.own &&
+      !message.agents &&
+      (this.reading !== undefined ||
+        this.status !== "ready" ||
+        this.list.needsOwnPostCheck(message));
+    if (this.list.observe(message, at).length) {
+      for (const entry of covering)
+        Object.assign(entry, capturePreview(this.list.rowFor(entry.intent)));
+      this.emit();
     }
-    for (const entry of covering)
-      Object.assign(entry, capturePreview(this.list.rowFor(entry.intent)));
-    this.emit();
-    if (mentions || mayClearUnread) {
-      this.scheduleCheck();
-    } else if (elsewhere) {
-      const shown = this.snapshot().rows;
-      if (rows.some((row) => shown.get(activityRowKey(row))?.unread))
-        this.scheduleCheck();
-    }
+    if (message.agents) return;
+    const missingThread =
+      message.listsThread && !this.list.rows.has(`thread:${message.rootId}`);
+    if (checkOwn || missingThread || mentions) this.scheduleCheck();
   }
 
   /** An archive removes the channel for all live subscribers at once. */

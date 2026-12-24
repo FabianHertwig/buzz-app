@@ -17,6 +17,7 @@ import {
   threadRow,
   totals,
 } from "./activity-relay-fixture";
+import { memoryThreadFollows } from "./thread-follows";
 import { createShadowReportRegistry } from "./activity-shadow";
 import { keypair, message, metadata, roster, signed } from "./testing";
 import {
@@ -125,6 +126,7 @@ function setup(
       readStateFloor: () => 0,
       activityStorage: storage,
       outboxStorage: { load: () => [], save() {} },
+      threadFollows: memoryThreadFollows(),
       ...(flag === "1" || flag === "on" ? { activityMode: "on" as const } : {}),
       readPublisherLock: async (_signal, work) => work(),
       readStateStorage: {
@@ -2068,6 +2070,71 @@ it("your own live message reads its row at once only when you sent it here", asy
   await vi.waitFor(() => expect(h.published).toHaveLength(1));
   for (const event of h.published) live(event);
   expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+});
+
+it("an untagged reply to your message or in a thread you follow asks the relay for its unlisted thread", async () => {
+  vi.useFakeTimers();
+  const h = setup();
+  for (let read = 0; read < 8; read++)
+    h.relay.read({ rows: [], totals: null, marker: "100.5" });
+  await vi.advanceTimersByTimeAsync(30_000);
+  const live = (event: RelayEvent) =>
+    h.receive([event], { phase: "live", channelId: CHANNEL });
+  const reads = () => h.relay.reads().length;
+  const before = reads();
+  const answer = (
+    key: typeof h.peer,
+    root: RelayEvent,
+    parent: RelayEvent,
+    at: number,
+  ) =>
+    message(key, CHANNEL, `answer ${at}`, at, [
+      ["e", root.id, "", "root"],
+      ["e", parent.id, "", "reply"],
+    ]);
+  // In a thread you started, an answer to someone else does not list it.
+  const mine = message(h.viewer, CHANNEL, "mine", 18);
+  const other = answer(h.peer, mine, mine, 19);
+  h.receive([mine, other]);
+  live(answer(h.peer, mine, other, 20));
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(before);
+  // In someone else's thread, an answer to your reply does.
+  const theirs = message(h.peer, CHANNEL, "theirs", 21);
+  const reply = answer(h.viewer, theirs, theirs, 22);
+  h.receive([theirs, reply]);
+  live(answer(h.peer, theirs, reply, 23));
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(before + 1);
+  // An answer in a public channel you are not in does not.
+  const open = "1e675b64-f61b-402c-9b3a-937728ba5002";
+  const old = message(h.viewer, open, "old", 24);
+  h.receive([metadata(h.relayKey, open, open, 24, [["public"]]), old]);
+  h.receive(
+    [
+      message(h.peer, open, "answer", 25, [
+        ["e", old.id, "", "root"],
+        ["e", old.id, "", "reply"],
+      ]),
+    ],
+    { phase: "live", channelId: open },
+  );
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(before + 1);
+  // So does the first reply to a message you only follow, on a relay that
+  // knows your follows.
+  const quiet = message(h.peer, CHANNEL, "quiet", 26);
+  h.receive([quiet]);
+  await h.session.unread.follow(CHANNEL, quiet.id, true);
+  await vi.advanceTimersByTimeAsync(2_000);
+  const followed = reads();
+  live(answer(h.peer, quiet, quiet, 27));
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(followed);
+  Object.assign(h.relay.host, { followSync: true });
+  live(answer(h.peer, quiet, quiet, 28));
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(reads()).toBe(followed + 1);
 });
 
 // The roster reloads after a clear, and a joined channel reads the list.
