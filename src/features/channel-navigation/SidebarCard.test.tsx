@@ -11,7 +11,7 @@ import {
 import { useEffect, useState, useSyncExternalStore } from "react";
 import "@testing-library/jest-dom/vitest";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { MenuItem } from "../../shared/design-system/ui/Menu";
 import { ChannelActivityPopoverHost } from "../../bundled/channels/ChannelActivityPopover";
 import type { Navigation } from "../navigation/controller";
@@ -1795,7 +1795,7 @@ it("renders host-drawn conversation rows with subtitle, trailing slot, deep-link
   expect(screen.queryByRole("menuitem", { name: "Open channel" })).toBeNull();
 });
 
-it("supports in-place Solo chat rename inside a sidebar card conversation row", async () => {
+it("keeps an open Solo chat's rename usable past a resizable card's edge", async () => {
   const viewer = "a".repeat(64);
   const communityOrigin = "https://relay.example";
   const scope = relayPartition(communityOrigin, viewer);
@@ -1805,11 +1805,64 @@ it("supports in-place Solo chat rename inside a sidebar card conversation row", 
   const entry: RegisteredSidebarCard = {
     id: "solo-queue",
     title: "Active chats",
-    component: ({ Row }) => <Row conversation={{ channelId: "chat-1" }} />,
+    resizable: true,
+    component: ({ Row }) => (
+      <>
+        {["1", "2", "3", "4", "5", "6", "7", "8"].map((label) => (
+          <Row
+            key={label}
+            label={label}
+            destination={{ version: 1, kind: "home" }}
+          />
+        ))}
+        <Row conversation={{ channelId: "chat-1" }} />
+      </>
+    ),
     key: "fixture/solo-queue",
     pluginId: "fixture",
     revision: "one",
   };
+  const openChat: OpenTarget = {
+    version: 1,
+    kind: "conversation",
+    channelId: "chat-1",
+    scope: { communityOrigin, viewer },
+  };
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+  // jsdom has no layout: stack the rows, and report a row's new size by hand.
+  let resized = () => {};
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      constructor(report: (entries: unknown[]) => void) {
+        const previous = resized;
+        resized = () => {
+          previous();
+          report([]);
+        };
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.stubGlobal("requestAnimationFrame", (run: FrameRequestCallback) => {
+    run(0);
+    return 1;
+  });
+  vi.spyOn(Element.prototype, "scrollHeight", "get").mockImplementation(
+    () => document.querySelectorAll("[data-card-row]").length * 28,
+  );
+  vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: Element) {
+      const rows = [...document.querySelectorAll("[data-card-row]")];
+      const top = Math.max(0, rows.indexOf(this)) * 28;
+      return new DOMRect(0, top, 100, 28);
+    },
+  );
   render(
     <ChannelSidebarDnd
       writable={false}
@@ -1821,8 +1874,8 @@ it("supports in-place Solo chat rename inside a sidebar card conversation row", 
         entry={entry}
         registry={{ snapshot: () => [entry] }}
         scope={scope}
-        navigator={navigatorAt(target)}
-        target={target}
+        navigator={navigatorAt(openChat)}
+        target={openChat}
         open
         onToggle={() => {}}
         groupIndex={0}
@@ -1838,9 +1891,10 @@ it("supports in-place Solo chat rename inside a sidebar card conversation row", 
     screen.getByRole("button", { name: "Actions for Scratch notes" }),
   );
   await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
-  expect(
-    screen.getByRole("form", { name: "Rename Scratch notes" }),
-  ).toBeVisible();
+  const form = screen.getByRole("form", { name: "Rename Scratch notes" });
+  act(() => resized());
+  expect(screen.getByText("8").closest("[data-card-clipped]")).not.toBeNull();
+  expect(form.closest("[data-card-clipped]")).toBeNull();
 });
 
 it("selects a thread-only card row when opened inline over another channel", () => {

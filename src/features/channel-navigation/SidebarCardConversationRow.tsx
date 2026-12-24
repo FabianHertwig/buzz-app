@@ -686,15 +686,18 @@ export function SidebarCardConversationRow({
         className={styles.contributionNavigationItem}
         data-card-row=""
       >
-        <SoloChatName
-          session={session}
-          id={channel.id}
-          title={channel.name}
-          close={(restore) => {
-            restoreRename.current = restore;
-            setRenaming(false);
-          }}
-        />
+        {/* The form has no current row for a resizable card to keep in view. */}
+        <div data-card-held="">
+          <SoloChatName
+            session={session}
+            id={channel.id}
+            title={channel.name}
+            close={(restore) => {
+              restoreRename.current = restore;
+              setRenaming(false);
+            }}
+          />
+        </div>
       </div>
     );
   }
