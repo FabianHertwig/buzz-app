@@ -11,6 +11,7 @@ import { rowUnread } from "./unread";
 import {
   applied,
   conversationRow,
+  DM as DM_UUID,
   hex,
   memoryStorage,
   scriptedRelay,
@@ -19,6 +20,8 @@ import {
 } from "./activity-relay-fixture";
 import { memoryThreadFollows } from "./thread-follows";
 import { createShadowReportRegistry } from "./activity-shadow";
+import { DM_VISIBILITY_KIND } from "./channel-lifecycle-protocol";
+import { resurfaceHiddenDms } from "./dm-resurfacing";
 import { keypair, message, metadata, roster, signed } from "./testing";
 import {
   decodeReadState,
@@ -3784,4 +3787,422 @@ it("deleting a non-preview mention drops totals.mention without focusing, while 
     "/me/activity?limit=1",
   );
   expect(offline.session.relayActivity?.snapshot().totals?.mention).toBe(0);
+});
+
+/** A relay-unread session with one unread DM and scripted DM visibility. */
+function hiddenDmSession(initialHidden: readonly string[]) {
+  const viewer = keypair();
+  const peer = keypair();
+  let hidden = initialHidden;
+  let mentionTotal = 0;
+  let preview = hex("a");
+  let previewAuthor = peer.pubkey;
+  let previewAt = 1796742805;
+  let visibilityAt = 100;
+  let relayKey!: ReturnType<typeof keypair>;
+  let nextReadGate: Promise<void> | undefined;
+  const reads: string[] = [];
+  const writes: unknown[] = [];
+  const savedDm = {
+    v: 2,
+    marker: "100.5",
+    rows: [
+      conversationRow(CHANNEL, { unread: true, preview: hex("c") }),
+      conversationRow(DM_UUID, { kind: "dm", unread: true, preview: hex("a") }),
+    ],
+    totals: totals({ channel: 1, dm: initialHidden.includes(DM_UUID) ? 0 : 1 }),
+  };
+  const h = setup(memoryStorage(savedDm, CARRIED_FLAGS), "1", peer, viewer, {
+    activityApi: {
+      async request(path, body) {
+        if (body !== undefined) {
+          writes.push(body);
+          return new Response(
+            JSON.stringify({ outcomes: ["applied"], rows: [] }),
+          );
+        }
+        reads.push(path);
+        const snapshot = {
+          rows: [
+            conversationRow(DM_UUID, {
+              kind: "dm",
+              unread: true,
+              preview,
+              author: previewAuthor,
+              createdAt: previewAt,
+            }),
+          ],
+          removed: [],
+          totals: totals({
+            dm: hidden.includes(DM_UUID) ? 0 : 1,
+            mention: hidden.includes(DM_UUID) ? 0 : mentionTotal,
+          }),
+          next: null,
+          marker: hidden.includes(DM_UUID) ? "100.6" : "100.5",
+        };
+        const gate = nextReadGate;
+        nextReadGate = undefined;
+        if (gate) await gate;
+        return new Response(JSON.stringify(snapshot));
+      },
+    },
+    query: async (filters) => {
+      if (filters.some((f) => f.kinds?.includes(DM_VISIBILITY_KIND)))
+        return [
+          signed(relayKey, {
+            kind: DM_VISIBILITY_KIND,
+            created_at: visibilityAt++,
+            tags: [
+              ["d", viewer.pubkey],
+              ["p", viewer.pubkey],
+              ...hidden.map((id) => ["h", id]),
+            ],
+            content: "",
+          }),
+        ];
+      return [];
+    },
+  });
+  relayKey = h.relayKey;
+  h.receive([
+    roster(h.relayKey, DM_UUID, [viewer.pubkey, peer.pubkey], 10),
+    metadata(h.relayKey, DM_UUID, "dm", 10, [["t", "dm"]]),
+  ]);
+  return {
+    ...h,
+    reads,
+    writes,
+    setHidden(next: readonly string[]) {
+      hidden = next;
+    },
+    setMentions(count: number) {
+      mentionTotal = count;
+    },
+    setPreview(id: string, author: string, at: number) {
+      preview = id;
+      previewAuthor = author;
+      previewAt = at;
+    },
+    holdNextRead() {
+      let release!: () => void;
+      nextReadGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      return release;
+    },
+  };
+}
+
+it("hiding an unread DM triggers a since read that drops totals.dm without focus", async () => {
+  vi.useFakeTimers();
+  const h = hiddenDmSession([]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.relayActivity?.snapshot().status).toBe("ready");
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+  const readsBefore = h.reads.length;
+
+  // Refreshing visibility with an unchanged hidden set starts no list read.
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBefore);
+
+  // Hiding the unread DM updates visibility and triggers a since read for totals.
+  h.setHidden([DM_UUID]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+  expect(h.reads).toHaveLength(readsBefore + 1);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`dm:${DM_UUID}`)?.unread,
+  ).toBe(true);
+
+  // Another unchanged visibility refresh starts no extra list read.
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBefore + 1);
+});
+
+it("a new message resurfacing a hidden unread DM triggers a since read that restores totals.dm without focus", async () => {
+  vi.useFakeTimers();
+  const h = hiddenDmSession([DM_UUID]);
+  onTestFinished(resurfaceHiddenDms(h.session, h.viewer.pubkey));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.relayActivity?.snapshot().status).toBe("ready");
+  const readsBefore = h.reads.length;
+
+  // The first ready visibility snapshot with an already-hidden DM sets the
+  // baseline without starting an extra list read.
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBefore);
+  expect(h.session.channelLifecycle.snapshot().hidden).toEqual([DM_UUID]);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`dm:${DM_UUID}`)?.unread,
+  ).toBe(true);
+
+  // A new message from someone else resurfaces the DM; the row stays unread, so
+  // live observe leaves totals.dm at 0 until the visibility change reads since.
+  const incoming = message(h.peer, DM_UUID, "back", 30);
+  h.setHidden([]);
+  h.setPreview(incoming.id, h.peer.pubkey, 30);
+  h.receive([incoming], { phase: "live", channelId: DM_UUID });
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(h.session.channelLifecycle.snapshot().hidden).toEqual([]);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+  expect(h.reads).toHaveLength(readsBefore + 1);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`dm:${DM_UUID}`),
+  ).toMatchObject({
+    unread: true,
+    preview: { id: incoming.id },
+  });
+});
+
+it("folds hidden-DM visibility changes during interruption and reconnect wait into the jittered catch-up", async () => {
+  vi.useFakeTimers();
+  const win = new EventTarget();
+  vi.stubGlobal("window", win);
+  const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+  onTestFinished(() => {
+    random.mockRestore();
+    vi.unstubAllGlobals();
+  });
+
+  const h = hiddenDmSession([DM_UUID]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+
+  // Drop connection, then confirm a DM resurfaced before reconnect arms its timer.
+  h.state({ status: "retrying", routes: [] });
+  const readsBefore = h.reads.length;
+  h.setHidden([]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBefore);
+
+  // Reconnect waits out the random 5 s delay and runs one single catch-up read.
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.reads).toHaveLength(readsBefore);
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(h.reads).toHaveLength(readsBefore + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+
+  // On a later reconnect, an earlier in-flight focus read that started before
+  // visibility confirmed must not hide the visibility change when the wait ends.
+  await vi.advanceTimersByTimeAsync(15_000);
+  h.state({ status: "retrying", routes: [] });
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(0);
+  const readsAtReconnect = h.reads.length;
+
+  const releaseFocusRead = h.holdNextRead();
+  win.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsAtReconnect + 1);
+
+  // Visibility confirms while that focus read is still in flight with old totals.
+  h.setHidden([DM_UUID]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  releaseFocusRead();
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.reads).toHaveLength(readsAtReconnect + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+
+  // The reconnect timer still runs a fresh read because the cutoff advanced.
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(h.reads).toHaveLength(readsAtReconnect + 2);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+
+  // A second drop during the reconnect wait cancels the armed timer so no read
+  // runs during the outage; the next reconnect runs one catch-up read.
+  h.state({ status: "retrying", routes: [] });
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(2_000);
+  const readsAtSecondDrop = h.reads.length;
+  h.state({ status: "retrying", routes: [] });
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(h.reads).toHaveLength(readsAtSecondDrop);
+
+  h.setHidden([]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsAtSecondDrop);
+
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: true });
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.reads).toHaveLength(readsAtSecondDrop);
+  await vi.advanceTimersByTimeAsync(1_500);
+  expect(h.reads).toHaveLength(readsAtSecondDrop + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+});
+
+it("visibility change consumes an eligible post-write sync timer while keeping the own-message settle window", async () => {
+  vi.useFakeTimers();
+  const h = hiddenDmSession([]);
+  await h.session.unread.ensure();
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+
+  // Marking a channel read succeeds and arms the 1 s post-write sync timer.
+  h.receive([message(h.peer, CHANNEL, "hi", 20)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  await h.session.unread.markChannelRead(CHANNEL);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.writes).toHaveLength(1);
+  const readsAfterWrite = h.reads.length;
+
+  // Visibility confirms before the post-write timer fires: one read, not two.
+  await vi.advanceTimersByTimeAsync(200);
+  h.setHidden([DM_UUID]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsAfterWrite + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.reads).toHaveLength(readsAfterWrite + 1);
+
+  // An own message from elsewhere on an unread channel arms a 1 s settle check;
+  // visibility confirmation shares that check without cutting the settle
+  // deadline short or issuing a second read.
+  h.receive([message(h.peer, CHANNEL, "unread again", 25)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  h.receive([message(h.viewer, CHANNEL, "from phone", 30)], {
+    phase: "live",
+    channelId: CHANNEL,
+  });
+  await vi.advanceTimersByTimeAsync(200);
+  const readsBeforeUnhide = h.reads.length;
+  h.setHidden([]);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(799);
+  expect(h.reads).toHaveLength(readsBeforeUnhide);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(h.reads).toHaveLength(readsBeforeUnhide + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(1);
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.reads).toHaveLength(readsBeforeUnhide + 1);
+});
+
+it("a tagged message resurfacing a hidden DM shares the one-second mention check, even across an older in-flight read", async () => {
+  vi.useFakeTimers();
+  const win = new EventTarget();
+  vi.stubGlobal("window", win);
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const h = hiddenDmSession([DM_UUID]);
+  onTestFinished(resurfaceHiddenDms(h.session, h.viewer.pubkey));
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.relayActivity?.snapshot().totals).toMatchObject({
+    dm: 0,
+    mention: 0,
+  });
+
+  const tagged = (body: string, at: number) =>
+    signed(h.peer, {
+      kind: 9,
+      content: body,
+      created_at: at,
+      tags: [
+        ["h", DM_UUID],
+        ["p", h.viewer.pubkey],
+      ],
+    });
+
+  // Tagged DM resurfaces within the 1 s mention check: one read at 1 s, not two.
+  const first = tagged("ping 1", 30);
+  const readsBeforeFirst = h.reads.length;
+  h.setHidden([]);
+  h.setMentions(1);
+  h.setPreview(first.id, h.peer.pubkey, 30);
+  h.receive([first], { phase: "live", channelId: DM_UUID });
+  await vi.advanceTimersByTimeAsync(999);
+  expect(h.session.channelLifecycle.snapshot().hidden).toEqual([]);
+  expect(h.reads).toHaveLength(readsBeforeFirst);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(h.reads).toHaveLength(readsBeforeFirst + 1);
+  expect(h.session.relayActivity?.snapshot().totals).toMatchObject({
+    dm: 1,
+    mention: 1,
+  });
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(h.reads).toHaveLength(readsBeforeFirst + 1);
+
+  // Older in-flight read finishing before the 1 s check cannot suppress it.
+  h.setHidden([DM_UUID]);
+  h.setMentions(0);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+
+  const readsBeforeEarlyFinish = h.reads.length;
+  const releaseEarly = h.holdNextRead();
+  win.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBeforeEarlyFinish + 1);
+
+  const second = tagged("ping 2", 40);
+  h.setHidden([]);
+  h.setMentions(1);
+  h.setPreview(second.id, h.peer.pubkey, 40);
+  h.receive([second], { phase: "live", channelId: DM_UUID });
+  await vi.advanceTimersByTimeAsync(200);
+  releaseEarly();
+  await vi.advanceTimersByTimeAsync(799);
+  expect(h.reads).toHaveLength(readsBeforeEarlyFinish + 1);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(h.reads).toHaveLength(readsBeforeEarlyFinish + 2);
+  expect(h.session.relayActivity?.snapshot().totals).toMatchObject({
+    dm: 1,
+    mention: 1,
+  });
+
+  // Older in-flight read still running when the 1 s check fires still queues a
+  // follow-up read once it finishes.
+  h.setHidden([DM_UUID]);
+  h.setMentions(0);
+  await h.session.channelLifecycle.refreshVisibility();
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(h.session.relayActivity?.snapshot().totals?.dm).toBe(0);
+
+  const readsBeforeLateFinish = h.reads.length;
+  const releaseLate = h.holdNextRead();
+  win.dispatchEvent(new Event("focus"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBeforeLateFinish + 1);
+
+  const third = tagged("ping 3", 50);
+  h.setHidden([]);
+  h.setMentions(1);
+  h.setPreview(third.id, h.peer.pubkey, 50);
+  h.receive([third], { phase: "live", channelId: DM_UUID });
+  await vi.advanceTimersByTimeAsync(1_200);
+  expect(h.reads).toHaveLength(readsBeforeLateFinish + 1);
+  releaseLate();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.reads).toHaveLength(readsBeforeLateFinish + 2);
+  expect(h.session.relayActivity?.snapshot().totals).toMatchObject({
+    dm: 1,
+    mention: 1,
+  });
 });

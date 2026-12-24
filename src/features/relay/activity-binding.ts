@@ -2,7 +2,8 @@
  * When a session's relay activity list reads `since`, per
  * `docs/buzz-v1-activity.md` "What a client does": on start, on reconnect
  * after a random 0–10 s, when the window gains focus, after joining a
- * channel, and when the relay signals that another device changed read state.
+ * channel, when hidden DMs change, and when the relay signals that another
+ * device changed read state.
  * Live messages change rows in between, and the NIP-RS carryover runs
  * as soon as it can.
  */
@@ -19,6 +20,7 @@ import {
 } from "./activity-api";
 import { OWN_SIGNALS_MAX, type ActivityStore } from "./activity-store";
 import { liveMessage } from "./activity-unread";
+import type { ChannelLifecycleCapability } from "./channel-lifecycle";
 import type { RelayEvent } from "./events";
 import type { CarryoverChannel } from "./unread";
 import type { OwnFilter, OwnSink } from "./live";
@@ -64,6 +66,9 @@ export type RelayActivityBinding = Readonly<{
   followerMuted?: () => ReadonlySet<string> | undefined;
   subscribeRoster(listener: () => void): () => void;
   subscribeMuted(listener: () => void): () => void;
+  /** Per-viewer DM visibility, so hiding or resurfacing a DM reads `since` for
+   * fresh totals. */
+  visibility?: Pick<ChannelLifecycleCapability, "snapshot" | "subscribe">;
   /** The relay's own key, which signs the read-state signal. */
   relayAuthor?: string | undefined;
   /** A live-only REQ on the current connection; undefined without one. */
@@ -186,6 +191,34 @@ function joinWatcher(
   };
 }
 
+/** Calls `changed` when the confirmed set of hidden DMs changes. The first
+ * `ready` snapshot—and the first after an `idle` reset such as `clearCache`—
+ * sets the baseline without triggering a read, since the list's start read
+ * already excludes DMs hidden beforehand. A change before that first snapshot
+ * (or in a background community whose sidebar has not refreshed visibility)
+ * still waits for the next list refresh. */
+function hiddenWatcher(
+  visibility: Pick<ChannelLifecycleCapability, "snapshot" | "subscribe">,
+  changed: () => void,
+) {
+  const initial = visibility.snapshot();
+  let hidden: ReadonlySet<string> | undefined =
+    initial.status === "ready" ? new Set(initial.hidden) : undefined;
+  return () => {
+    const { status, hidden: ids } = visibility.snapshot();
+    if (status === "idle") hidden = undefined;
+    if (status !== "ready") return;
+    const last = hidden;
+    const next = new Set(ids);
+    hidden = next;
+    if (
+      last &&
+      (last.size !== next.size || [...next].some((id) => !last.has(id)))
+    )
+      changed();
+  };
+}
+
 /** Reads `since` when the relay signals a change this client did not make. */
 function signalFollower(
   store: ActivityStore,
@@ -288,6 +321,7 @@ export function bindRelayActivity({
   followerMuted,
   subscribeRoster,
   subscribeMuted,
+  visibility,
   relayAuthor,
   follow,
   random = Math.random,
@@ -303,11 +337,29 @@ export function bindRelayActivity({
   });
   let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
   let routesSettled = false;
+  /** True from `interrupted()` until `reconnect()` arms the catch-up timer. */
+  let interrupted = false;
+  /** Latest `store.lastReadStarted` predating the pending reconnect wait or any
+   * visibility change folded into it. */
+  let reconnectReadsBefore = 0;
   let mutesReady = false;
   let lastSinceSeq = store.sinceReadCompleted;
   let carryScheduled = false;
   let closed = false;
   const sync = () => void store.sync();
+  /** Reads `since` on a hidden-DM change, or folds it into an interruption or
+   * reconnect wait so reconnect keeps its random spread and avoids a second
+   * read. */
+  const onVisibilityChange = () => {
+    if (interrupted || reconnectTimer !== undefined) {
+      reconnectReadsBefore = Math.max(
+        reconnectReadsBefore,
+        store.lastReadStarted,
+      );
+      return;
+    }
+    void store.observeVisibilityChange();
+  };
   let followsDue = false;
   let focused = false;
   let catchingUp = false;
@@ -344,17 +396,19 @@ export function bindRelayActivity({
    * message replayed before then never reaches the rows. */
   const syncSoon = () => {
     const settled = routesSettled && signals?.settled() !== false;
-    const readsBefore = store.lastReadStarted;
+    reconnectReadsBefore = store.lastReadStarted;
     clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(
       () => {
+        reconnectTimer = undefined;
         let clearedRead = false;
         if (reconnectPending) {
           reconnectPending = false;
           clearedRead = store.reconnect();
         }
-        const covered = !clearedRead && store.coveringRead > readsBefore;
-        const readList = covered ? store.whenRead : store.sync;
+        const covered =
+          !clearedRead && store.coveringRead > reconnectReadsBefore;
+        const readList = covered ? store.whenRead : store.syncNow;
         if (reconnected) catchUp(readList);
         else void readList();
       },
@@ -428,6 +482,9 @@ export function bindRelayActivity({
     source.subscribeEvidence(() => {
       if (!store.isCarried) carry();
     }),
+    ...(visibility
+      ? [visibility.subscribe(hiddenWatcher(visibility, onVisibilityChange))]
+      : []),
   ];
   const onFocus = () => {
     void store.syncIfStale(FOCUS_SYNC_FLOOR_MS);
@@ -454,12 +511,14 @@ export function bindRelayActivity({
      * renewal, which keeps them, does neither. */
     interrupted() {
       routesSettled = false;
+      interrupted = true;
       reconnectPending = false;
       clearTimeout(reconnectTimer);
       reconnectTimer = undefined;
     },
     reconnect() {
       routesSettled = true;
+      interrupted = false;
       reconnected = true;
       reconnectPending = true;
       signals?.connected();

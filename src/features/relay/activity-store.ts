@@ -1610,6 +1610,19 @@ export class ActivityStore {
     return this.sync();
   };
 
+  /** Refreshes `since` after a DM visibility change: shares a settling check
+   * that will start after this confirmation, otherwise consumes any eligible
+   * post-write sync timer with an immediate read. */
+  observeVisibilityChange = (): Promise<void> => {
+    if (this.closed) return Promise.resolve();
+    if (
+      this.postWriteSyncTimer !== undefined &&
+      this.checkSettleAt > this.now()
+    )
+      return Promise.resolve();
+    return this.syncNow();
+  };
+
   /** Reads the rows a carry or a follow changed. That covers the read a mark
    * scheduled too, but not a check still settling. */
   refresh = () => {
