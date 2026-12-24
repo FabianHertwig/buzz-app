@@ -8,7 +8,6 @@ test.use({
   newChatCreation: true,
   channelWriteKinds: [9, 9007, 30315],
   soloAgentNames: ["Owned Honey"],
-  video: "on",
 });
 
 test("a native draft resumes in a plugin and starts one chat", async ({

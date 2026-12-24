@@ -230,7 +230,7 @@ test("the channel picker retires the old update action and restores its saved ch
 test("a manual check on Stable waits for a compatible older release before offering installation", async ({
   page,
   app,
-}, info) => {
+}) => {
   await nativeUpdater(page, {
     checkResults: [
       null,
@@ -253,11 +253,6 @@ test("a manual check on Stable waits for a compatible older release before offer
     "version 0.8.0 will keep your Attention history",
   );
   await expect(button(page, "Install older version")).toHaveCount(0);
-  await page
-    .getByRole("region", { name: "Software updates", exact: true })
-    .screenshot({
-      path: info.outputPath("older-stable-withheld.png"),
-    });
   await button(page, "Check again").click();
   await expect(status).toHaveText("Downloading update…");
   await page.evaluate(() => window.finishDownload());

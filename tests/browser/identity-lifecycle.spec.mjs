@@ -1,10 +1,8 @@
 import { test, expect } from "./source-fixture.mjs";
 
-test.use({ video: "on" });
-
 test("cooldown is visible before a disabled re-pair action", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto(
     "/tests/fixtures/identity-lifecycle.html?eligibility=cooldown",
   );
@@ -23,14 +21,6 @@ test("cooldown is visible before a disabled re-pair action", async ({
     [390, 844],
   ]) {
     await page.setViewportSize({ width, height });
-    await testInfo.attach(`cooldown-${width}`, {
-      body: await page.screenshot({
-        fullPage: true,
-        animations: "disabled",
-        path: testInfo.outputPath(`cooldown-${width}.png`),
-      }),
-      contentType: "image/png",
-    });
     await page
       .getByRole("button", { name: "Switch theme", exact: true })
       .click();
@@ -40,18 +30,18 @@ test("cooldown is visible before a disabled re-pair action", async ({
 test("identity confirmations preserve keyboard focus and remain usable at narrow widths", async ({
   page,
   browserName,
-}, testInfo) => {
+}) => {
   await page.goto("/tests/fixtures/identity-lifecycle.html?longAgentName=1");
   const unpair = page.getByRole("button", {
     name: "Unpair identity",
     exact: true,
   });
   await expect(unpair).toBeVisible();
-  for (const [width, height, theme] of [
-    [1000, 900, "light"],
-    [390, 844, "dark"],
-    [390, 844, "light"],
-    [1000, 900, "dark"],
+  for (const [width, height] of [
+    [1000, 900],
+    [390, 844],
+    [390, 844],
+    [1000, 900],
   ]) {
     await page.setViewportSize({ width, height });
     await unpair.click();
@@ -65,13 +55,6 @@ test("identity confirmations preserve keyboard focus and remain usable at narrow
       .getByRole("button", { name: "Permanently retire identity", exact: true })
       .click();
     await expect(page.getByRole("alertdialog")).toBeVisible();
-    await testInfo.attach(`retire-${width}-${theme}`, {
-      body: await page.screenshot({
-        animations: "disabled",
-        path: testInfo.outputPath(`retire-${width}-${theme}.png`),
-      }),
-      contentType: "image/png",
-    });
     await page.getByRole("button", { name: "Cancel", exact: true }).click();
     await page
       .getByRole("button", { name: "Switch theme", exact: true })
@@ -104,13 +87,6 @@ test("identity confirmations preserve keyboard focus and remain usable at narrow
     exact: true,
   });
   await expect(relink).toBeDisabled();
-  await testInfo.attach("local-agent-approval", {
-    body: await page.screenshot({
-      animations: "disabled",
-      path: testInfo.outputPath("local-agent-approval.png"),
-    }),
-    contentType: "image/png",
-  });
   const consent = page.getByRole("checkbox", { name: /^Atlas/ });
   await expect(consent).not.toBeChecked();
   await consent.focus();
@@ -121,34 +97,10 @@ test("identity confirmations preserve keyboard focus and remain usable at narrow
     await page.emulateMedia({ forcedColors: "active" });
     await page.keyboard.press("Space");
     await expect(consent).not.toBeChecked();
-    await testInfo.attach("local-agent-unselected-high-contrast", {
-      body: await page.screenshot({
-        fullPage: true,
-        animations: "disabled",
-        path: testInfo.outputPath("local-agent-unselected-high-contrast.png"),
-      }),
-      contentType: "image/png",
-    });
     await page.keyboard.press("Space");
     await expect(consent).toBeChecked();
-    await testInfo.attach("local-agent-selection-high-contrast", {
-      body: await page.screenshot({
-        fullPage: true,
-        animations: "disabled",
-        path: testInfo.outputPath("local-agent-selection-high-contrast.png"),
-      }),
-      contentType: "image/png",
-    });
     await page.emulateMedia({ forcedColors: "none" });
   }
-  await testInfo.attach("local-agent-selection-narrow", {
-    body: await page.screenshot({
-      fullPage: true,
-      animations: "disabled",
-      path: testInfo.outputPath("local-agent-selection-narrow.png"),
-    }),
-    contentType: "image/png",
-  });
   await relink.click();
   await expect(
     page.getByRole("checkbox", { name: /^Atlas/ }),
@@ -182,12 +134,4 @@ test("identity confirmations preserve keyboard focus and remain usable at narrow
   await expect(
     page.getByRole("button", { name: "Re-pair identity", exact: true }),
   ).toHaveCount(0);
-  await testInfo.attach("retired-state-narrow", {
-    body: await page.screenshot({
-      fullPage: true,
-      animations: "disabled",
-      path: testInfo.outputPath("retired-state-narrow.png"),
-    }),
-    contentType: "image/png",
-  });
 });

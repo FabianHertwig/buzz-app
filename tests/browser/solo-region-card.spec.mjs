@@ -5,7 +5,6 @@ const itemChat = "55555555-5555-4555-8555-555555555555";
 const ordinaryChat = "66666666-6666-4666-8666-666666666666";
 
 test.use({
-  video: "on",
   pluginFixtures: true,
   productionBroker: true,
   channelIds: [itemChat, ordinaryChat],

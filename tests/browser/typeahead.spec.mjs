@@ -566,7 +566,7 @@ test("selection follows IDs through reordering and rejected replacement never fa
 });
 test("emoji completion starts at the first ranked result when Unicode joins community matches", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.route("**/emoji-media/**", (route) =>
     route.fulfill({
       contentType: "image/svg+xml",
@@ -588,12 +588,6 @@ test("emoji completion starts at the first ranked result when Unicode joins comm
     await expect(first).toHaveAccessibleName(`:${query}:`);
     await expect(first).toHaveAttribute("aria-selected", "true");
     await expect(list).toHaveJSProperty("scrollTop", 0);
-    if (query === "joy")
-      await page
-        .getByRole("region", { name: "Emoji suggestions", exact: true })
-        .screenshot({
-          path: testInfo.outputPath("emoji-first-result.png"),
-        });
     await input.press("Enter");
     await expect(input).toHaveJSProperty(
       "value",

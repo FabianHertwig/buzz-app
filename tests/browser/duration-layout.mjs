@@ -176,8 +176,6 @@ export async function checkDurationLayout(
 export async function checkDurationConsumer(
   page,
   dialog,
-  prefix,
-  testInfo,
   {
     nextControl = dialog.getByRole("switch", {
       name: "Private",
@@ -186,13 +184,7 @@ export async function checkDurationConsumer(
   } = {},
 ) {
   await checkDurationLayout(dialog, { selected: false, nextControl });
-  await page.screenshot({
-    path: testInfo.outputPath(`${prefix}-ongoing-wide.png`),
-  });
   await checkDurationLayout(dialog, { alongside: true });
-  await page.screenshot({
-    path: testInfo.outputPath(`${prefix}-temporary-wide.png`),
-  });
   for (const mode of ["light", "dark"]) {
     await page.evaluate((value) => {
       document.documentElement.dataset.colorMode = value;
@@ -200,9 +192,6 @@ export async function checkDurationConsumer(
     }, mode);
     await page.setViewportSize({ width: 390, height: 850 });
     await checkDurationLayout(dialog, { selected: false, nextControl });
-    await page.screenshot({
-      path: testInfo.outputPath(`${prefix}-${mode}-ongoing-enlarged-390.png`),
-    });
     await checkDurationLayout(dialog);
     const radio = dialog.getByRole("radio", { name: "Temporary", exact: true });
     await dialog.getByRole("button", { name: "Increase duration" }).click();
@@ -216,9 +205,6 @@ export async function checkDurationConsumer(
       "Archives after 7 days without activity.",
     );
     await checkDurationLayout(dialog);
-    await page.screenshot({
-      path: testInfo.outputPath(`${prefix}-${mode}-enlarged-390.png`),
-    });
   }
   await page.evaluate(() =>
     document.documentElement.style.setProperty("--buzz-text-scale", "1"),

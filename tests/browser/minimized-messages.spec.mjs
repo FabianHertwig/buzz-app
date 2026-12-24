@@ -1,7 +1,7 @@
 import { test, expect } from "./source-fixture.mjs";
 import { hoverRow, virtuaIdle } from "./timeline.mjs";
 
-test.use({ video: "on", viewport: { width: 740, height: 520 } });
+test.use({ viewport: { width: 740, height: 520 } });
 
 test("a viewer can act on an expanded card and reopen minimized cards from either presentation", async ({
   page,

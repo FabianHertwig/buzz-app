@@ -132,10 +132,6 @@ test(
         before,
         after: await history.evaluate((element) => element.scrollTop),
       });
-      await testInfo.attach(
-        threadOpen ? "thread-open-scrollbar" : "thread-closed-scrollbar",
-        { body: await page.screenshot(), contentType: "image/png" },
-      );
       if (threadOpen) {
         await page
           .locator(

@@ -107,8 +107,6 @@ const test = base.extend({
   ],
 });
 
-test.use({ video: "on" });
-
 // Stands in for native: context, then fixed answers to Save and Cancel. With
 // `hold`, a save waits for `window.__release()`.
 function fakeNative(
@@ -1126,11 +1124,7 @@ main(
 for (const colorScheme of ["light", "dark"]) {
   main(
     `shows Settings' identity, listening and action failures (${colorScheme})`,
-    async ({ page, buttons }, testInfo) => {
-      const preview = (name) =>
-        settingsRows(page).screenshot({
-          path: testInfo.outputPath(`settings-${name}-${colorScheme}.png`),
-        });
+    async ({ page, buttons }) => {
       const errors = await openButtons(page, buttons, {
         mode: colorScheme,
         viewer: "none",
@@ -1144,7 +1138,6 @@ for (const colorScheme of ["light", "dark"]) {
         0,
       );
       expect(await statusReads(page, "api")).toBe(0);
-      await preview("identity");
 
       // Native refuses to listen once: Settings says so, still reads, and
       // Try again listens.
@@ -1158,7 +1151,6 @@ for (const colorScheme of ["light", "dark"]) {
       await expect(
         settings.getByRole("button", { name: "Set API key" }),
       ).toBeVisible();
-      await preview("unobserved");
       await settings.getByRole("button", { name: "Try again" }).click();
       await expect(alert).toHaveCount(0);
       await expect.poll(() => listeners(page)).toBe(1);
@@ -1174,7 +1166,6 @@ for (const colorScheme of ["light", "dark"]) {
       await settings.getByRole("button", { name: "Open Settings" }).click();
       await expect(settings.getByText(`${BUSY} · Not set`)).toBeVisible();
       await idle(set);
-      await preview("action-error");
 
       // A Clear whose answer came too late says so; its worker's notice,
       // once it really ends, shows what happened.

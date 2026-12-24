@@ -20,9 +20,9 @@ projects first (see below). Add `--project chromium` or `--project webkit` to
 pick one engine. Tests never retry.
 
 Results go to `test-results/browser/`: failure screenshots and traces, plus an
-`evidence.json` per test with versions, the request log, runtime errors and any
-measurements. Each run replaces the last one's output, so copy anything you
-want to compare first.
+`evidence.json` on failures, measurement tests, or when `BUZZ_BROWSER_EVIDENCE=1`
+is set (versions, the request log, runtime errors and any measurements). Each
+run replaces the last one's output, so copy anything you want to compare first.
 
 **WebKit trace screenshots on macOS.** Local WebKit traces leave out the
 screenshot filmstrip, because macOS leaks the surfaces WebKit uses for them and
@@ -41,7 +41,7 @@ bin/pnpm test:browser tests/browser/docs-artifact-summaries.spec.mjs --no-deps
 The test compares compact and legacy reads for the same 28 signed fixture Docs,
 including 24 large archive documents. It checks that compact browsing and body
 search fetch zero full revisions, and opening the result fetches one. The test
-attaches the response counts and a video.
+attaches the response counts.
 
 For a manual run, start the dev server with the live relay broker disabled:
 
