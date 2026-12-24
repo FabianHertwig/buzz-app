@@ -87,7 +87,12 @@ import {
   messageEditDraft,
   messageEditText,
 } from "./message-edit";
-import { MEDIA_TARGET_TAG, type ChannelMessage } from "../relay/contracts";
+import {
+  MEDIA_TARGET_TAG,
+  type ChannelMessage,
+  type ChannelSummary,
+} from "../relay/contracts";
+import { channelAt } from "../relay/list-index";
 import { useListedChannel } from "../relay/listed-channel";
 import { FileDropOverlay } from "./FileDropOverlay";
 import { useFileDrop } from "./use-file-drop";
@@ -308,7 +313,7 @@ import { avatarMedia } from "../../shared/avatar-source";
 import { followUpBehaviorPreference } from "./follow-up-preference";
 import { followUpQueue } from "./follow-up-queue";
 import { followUpMessage } from "./follow-up-message";
-import { heldBySendGate } from "./outgoing-message";
+import { heldBySendGate, requestOutgoingTitle } from "./outgoing-message";
 import { QueuedFollowUps } from "./QueuedFollowUps";
 import {
   carryHeldDraft,
@@ -337,6 +342,8 @@ const noChannels: ReturnType<ComposerSession["channels"]["list"]> = {
 const noSubscription = () => () => {};
 const noAgents: readonly string[] = [];
 const cannotOpen = () => false;
+const writableChannel = (channel: ChannelSummary | undefined) =>
+  !!channel && !channel.readOnly && !channel.archived;
 
 type DraftSaveResult = "saved" | "changed" | "failed";
 type FlushDraft = () => DraftSaveResult | undefined;
@@ -880,11 +887,7 @@ function Composer({
   const listed =
     session.channels?.get || soloConversation ? session.channels : undefined;
   const channels = () => (listed?.list() ?? noChannels).channels;
-  const writable = useListedChannel(
-    listed,
-    channelId,
-    (channel) => !!channel && !channel.readOnly && !channel.archived,
-  );
+  const writable = useListedChannel(listed, channelId, writableChannel);
   const readOnly = !submission && !!session.channels?.get && !writable;
   const { cached, readingOnly } = useComposerWrites(
     session,
@@ -4901,19 +4904,22 @@ function Composer({
       // A quiet name is a reference, unless the message also tags them
       // (mentions README §8).
       references = draftReferences(captured, recipients, references);
-      attempt.signal.throwIfAborted();
-      if (sendingFiles().some((item) => item.status === "error")) return;
-      if (
-        valueRef.current !== captured ||
-        !sameAttachmentSelection(sendingFiles(), capturedAttachments)
-      )
-        return;
-      const preparedRevision = viewRevision(scope, draftKey);
-      if (preparedRevision !== savedRevision) {
+      const draftReady = () => {
+        attempt.signal.throwIfAborted();
+        if (sendingFiles().some((item) => item.status === "error"))
+          return false;
+        if (
+          valueRef.current !== captured ||
+          !sameAttachmentSelection(sendingFiles(), capturedAttachments)
+        )
+          return false;
+        const preparedRevision = viewRevision(scope, draftKey);
+        if (preparedRevision === savedRevision) return true;
         diagnose("send-prepare-conflict", savedRevision, preparedRevision);
         reportConflict();
-        return;
-      }
+        return false;
+      };
+      if (!draftReady()) return;
       const content =
         threadRootId && mediaTimeSeconds !== undefined
           ? mediaTimeReply(mediaTimeSeconds, composerMarkdown(captured))
@@ -4957,6 +4963,21 @@ function Composer({
         }
         if (!current()) return;
       }
+      const threadTitle =
+        !threadRootId && !captured.forward && !replaced && host
+          ? requestOutgoingTitle(
+              extensions?.outgoingTitlePolicies,
+              host,
+              channelId,
+              recipients,
+            )
+          : undefined;
+      // A contribution can synchronously change drafts or permissions.
+      if (
+        threadTitle !== undefined &&
+        (!draftReady() || !writableChannel(channelAt(channels(), channelId)))
+      )
+        return;
       // Every prompt passed, so this message goes out to who was declined.
       oldAgents.decline(declinedImports);
       // The reader keeps the reply this draft is aimed at beside the draft. A
@@ -5033,6 +5054,7 @@ function Composer({
                 uploaded,
                 references,
                 sentPicks,
+                ...(threadTitle ? [true] : []),
               );
           if (replaced)
             return main.scheduledSends
@@ -5166,7 +5188,7 @@ function Composer({
               ...(mediaTargetUrl || broadcast ? [mediaTargetUrl] : []),
               ...(broadcast ? [true] : []),
             )
-          : references.length || tuned
+          : references.length || tuned || threadTitle
             ? sender.messages.send(
                 channelId,
                 content,
@@ -5174,7 +5196,8 @@ function Composer({
                 uploaded,
                 undefined,
                 references,
-                ...(tuned ? [sentPicks] : []),
+                ...(tuned || threadTitle ? [sentPicks] : []),
+                ...(threadTitle ? [true] : []),
               )
             : sender.messages.send(channelId, content, recipients, uploaded);
       }
@@ -5220,6 +5243,7 @@ function Composer({
                   ? { parentId: replyParentId }
                   : {}),
                 ...(broadcast ? { broadcast: true } : {}),
+                ...(threadTitle ? { threadTitle: true } : {}),
                 text: content,
                 recipients,
                 references,

@@ -56,6 +56,7 @@ import type {
   ConversationWorkspaceProps,
   NewChatProps,
   SendGate,
+  OutgoingTitlePolicy,
   WorkspaceSlots,
 } from "./contracts";
 import { PluginMarkdown, type MarkdownProps } from "../messages/PluginMarkdown";
@@ -156,6 +157,9 @@ export type Conversation = {
   readonly sendTools?: true;
   identityMarks: ContributionReader<IdentityMark>;
   registerIdentityMark(mark: IdentityMark): void;
+  outgoingTitlePolicies?: ContributionReader<OutgoingTitlePolicy>;
+  /** The optional method is the capability marker on hosts supporting title requests. */
+  registerOutgoingTitlePolicy?(policy: OutgoingTitlePolicy): void;
   /** Lets a plugin keep messages a composer is about to publish; see `SendGate`. */
   registerSendGate(gate: SendGate): void;
   detailsPolicies: ContributionReader<DetailsPolicy>;
@@ -340,6 +344,8 @@ export class ConversationService extends Service implements Conversation {
   private readonly actionEntries;
   readonly identityMarks;
   private readonly identityMarkEntries;
+  readonly outgoingTitlePolicies;
+  private readonly outgoingTitleEntries;
   readonly sendGates;
   private readonly sendGateEntries;
   readonly detailsPolicies;
@@ -461,6 +467,12 @@ export class ConversationService extends Service implements Conversation {
     this.identityMarks = {
       snapshot: identityMarks.snapshot,
       subscribe: identityMarks.subscribe,
+    };
+    const titles = createContributions<OutgoingTitlePolicy>(ctx);
+    this.outgoingTitleEntries = titles;
+    this.outgoingTitlePolicies = {
+      snapshot: titles.snapshot,
+      subscribe: titles.subscribe,
     };
     const sendGates = createContributions<SendGate>(ctx);
     this.sendGateEntries = sendGates;
@@ -654,6 +666,20 @@ export class ConversationService extends Service implements Conversation {
   registerIdentityMark(value: IdentityMark) {
     validate(value);
     this.identityMarkEntries.register(this.ctx, value);
+  }
+  registerOutgoingTitlePolicy(value: OutgoingTitlePolicy) {
+    if (
+      typeof value?.id !== "string" ||
+      !/^[a-z0-9][a-z0-9._-]*$/.test(value.id) ||
+      typeof value.requestTitle !== "function"
+    )
+      throw new Error(
+        "An outgoing title policy needs an id and requestTitle function",
+      );
+    this.outgoingTitleEntries.register(this.ctx, {
+      id: value.id,
+      requestTitle: value.requestTitle.bind(value),
+    });
   }
   registerSendGate(value: SendGate) {
     if (
