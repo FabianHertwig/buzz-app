@@ -508,10 +508,10 @@ class ActivityIntents {
     private readonly rows: RelayRows,
     private readonly base: UnreadCapability,
     private readonly event: EventLookup,
-    private readonly quietAgents?: ActivityUnreadOptions["quietAgents"],
+    private readonly includeReminder: (row: ActivityRow) => boolean,
   ) {}
 
-  /** A reminder can be the only reason a quiet row shows as unread.
+  /** A reminder can keep a row unread behind a quiet or self-authored preview.
    * A whole Activity read covers that exact relay anchor even if it is
    * absent locally. Capture it before the save, alongside the usual plan. */
   private prefixes(
@@ -525,7 +525,7 @@ class ActivityIntents {
       (row.kind === "thread" || row.kind === "solo") &&
       row.unreadFrom &&
       !anchors.includes(row.unreadFrom) &&
-      this.quietAgents?.suppress(row)
+      this.includeReminder(row)
     )
       anchors.push(row.unreadFrom);
     return anchors.map((messageId) => ({
@@ -1294,6 +1294,17 @@ function readMarks(
       ]);
     };
   };
+  const prepareTimelineRead = (
+    channelId: string,
+    messageIds: readonly string[],
+  ) => {
+    const sent = intents.timeline(channelId, messageIds);
+    return async () => {
+      const result = await base.markTimelineRead(channelId, messageIds);
+      send(sent);
+      return result;
+    };
+  };
   return {
     async markThrough(target: ReadTarget, messageId: string) {
       const saved = track([{ target, messageId }]);
@@ -1317,11 +1328,9 @@ function readMarks(
         return result;
       });
     },
+    prepareTimelineRead,
     async markTimelineRead(channelId: string, messageIds: readonly string[]) {
-      const sent = intents.timeline(channelId, messageIds);
-      const result = await base.markTimelineRead(channelId, messageIds);
-      send(sent);
-      return result;
+      return prepareTimelineRead(channelId, messageIds)();
     },
     async markMessageRead(channelId: string, messageId: string) {
       const read = marks.track([messageId], true);
@@ -1581,7 +1590,9 @@ export function createActivityUnread({
     rows,
     base,
     event,
-    display === "relay" ? quietAgents : undefined,
+    (row) =>
+      display === "relay" &&
+      (row.preview?.pubkey === viewer || !!quietAgents?.suppress(row)),
   );
   const send: Send = (sent, captured) => {
     if (sent.length) void store.send(sent, captured).catch(() => {});
