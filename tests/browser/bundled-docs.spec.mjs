@@ -23,214 +23,212 @@ async function expectDocumentAtBottom(article) {
     .toBeLessThanOrEqual(1);
 }
 
-const recordedTest = test.extend({ video: "on" });
 // The nearest ancestor in an open Doc's breadcrumb returns to where it opened.
 const backCrumb = (page) =>
   page
     .getByRole("navigation", { name: "Breadcrumb" })
     .getByRole("button")
     .last();
-recordedTest(
-  "can show a doc’s external images temporarily, then allow them in all Docs",
-  async ({ page, browserName }) => {
-    const source = "https://images.example.test";
-    const requested = [];
-    await page.route(`${source}/**`, async (route) => {
-      requested.push(new URL(route.request().url()).pathname);
-      await route.fulfill({
-        contentType: "image/png",
-        body: Buffer.from(
-          "iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAAJElEQVR4nGPwSO6hKWIYtWDUglELRi0YtWDUglELRi0YGhYAAHGmpS7Q5ELtAAAAAElFTkSuQmCC",
-          "base64",
-        ),
-      });
+test("can show a doc’s external images temporarily, then allow them in all Docs", async ({
+  page,
+  browserName,
+}) => {
+  const source = "https://images.example.test";
+  const requested = [];
+  await page.route(`${source}/**`, async (route) => {
+    requested.push(new URL(route.request().url()).pathname);
+    await route.fulfill({
+      contentType: "image/png",
+      body: Buffer.from(
+        "iVBORw0KGgoAAAANSUhEUgAAACAAAAAYCAIAAAAUMWhjAAAAJElEQVR4nGPwSO6hKWIYtWDUglELRi0YtWDUglELRi0YGhYAAHGmpS7Q5ELtAAAAAElFTkSuQmCC",
+        "base64",
+      ),
     });
-    const narrow = browserName === "webkit";
-    if (narrow) await page.setViewportSize({ width: 420, height: 760 });
-    await page.goto("/tests/fixtures/bundled-docs.html");
-    await page.locator("html").evaluate(
-      (root, mode) => {
-        root.dataset.colorMode = mode;
-      },
-      narrow ? "dark" : "light",
+  });
+  const narrow = browserName === "webkit";
+  if (narrow) await page.setViewportSize({ width: 420, height: 760 });
+  await page.goto("/tests/fixtures/bundled-docs.html");
+  await page.locator("html").evaluate(
+    (root, mode) => {
+      root.dataset.colorMode = mode;
+    },
+    narrow ? "dark" : "light",
+  );
+  const settings = page
+    .getByRole("navigation", { name: "Fixture navigation" })
+    .getByRole("button", { name: "Docs settings" });
+  const settingsDialog = page.getByRole("dialog", {
+    name: "Settings",
+    exact: true,
+  });
+  const closeSettings = settingsDialog.getByRole("button", {
+    name: "Close Settings",
+  });
+  await settings.click();
+  const preference = settingsDialog.getByRole("switch", {
+    name: "Load external images automatically",
+  });
+  await expect(preference).not.toBeChecked();
+  await closeSettings.click();
+  await page.evaluate(async (origin) => {
+    const fixture = window.docsFixture;
+    await fixture.agentEdit(
+      fixture.plan,
+      `![Plan diagram](${origin}/plan.png)\n\n![Timeline](${origin}/timeline.png)`,
     );
-    const settings = page
-      .getByRole("navigation", { name: "Fixture navigation" })
-      .getByRole("button", { name: "Docs settings" });
-    const settingsDialog = page.getByRole("dialog", {
-      name: "Settings",
-      exact: true,
-    });
-    const closeSettings = settingsDialog.getByRole("button", {
-      name: "Close Settings",
-    });
-    await settings.click();
-    const preference = settingsDialog.getByRole("switch", {
-      name: "Load external images automatically",
-    });
-    await expect(preference).not.toBeChecked();
-    await closeSettings.click();
-    await page.evaluate(async (origin) => {
-      const fixture = window.docsFixture;
-      await fixture.agentEdit(
-        fixture.plan,
-        `![Plan diagram](${origin}/plan.png)\n\n![Timeline](${origin}/timeline.png)`,
-      );
-      await fixture.agentEdit(
-        fixture.research,
-        `![Research diagram](${origin}/research.png)`,
-      );
-    }, source);
-
-    await page.getByRole("link", { name: "Connected docs plan" }).click();
-    const plan = page.getByRole("article", { name: "Connected docs plan" });
-    const diagram = plan.getByRole("img", { name: "Plan diagram" });
-    const timeline = plan.getByRole("img", { name: "Timeline" });
-    const show = plan.getByRole("button", { name: "Show images", exact: true });
-    const alwaysAllow = plan.getByRole("button", {
-      name: "Always show images",
-    });
-    await expect(show).toBeVisible();
-    await expect(alwaysAllow).toHaveCount(0);
-    await expect(
-      plan.getByText("images.example.test", { exact: true }),
-    ).toHaveCount(2);
-    expect(requested).toEqual([]);
-    const temporary = ["plan.png", "timeline.png"].map((file) =>
-      page.waitForResponse(`${source}/${file}`),
+    await fixture.agentEdit(
+      fixture.research,
+      `![Research diagram](${origin}/research.png)`,
     );
-    await show.press("Enter");
-    await Promise.all(temporary);
-    await expect(diagram).toBeVisible();
-    await expect(timeline).toBeVisible();
-    await expect(alwaysAllow).toBeFocused();
-    expect(requested.toSorted()).toEqual(["/plan.png", "/timeline.png"]);
-    await settings.click();
-    await expect(preference).not.toBeChecked();
-    await closeSettings.click();
+  }, source);
 
-    const mode = plan.getByRole("combobox", { name: "Doc mode" });
-    await mode.click();
-    await page.getByRole("option", { name: "Viewing", exact: true }).click();
-    await expect(diagram).toBeVisible();
+  await page.getByRole("link", { name: "Connected docs plan" }).click();
+  const plan = page.getByRole("article", { name: "Connected docs plan" });
+  const diagram = plan.getByRole("img", { name: "Plan diagram" });
+  const timeline = plan.getByRole("img", { name: "Timeline" });
+  const show = plan.getByRole("button", { name: "Show images", exact: true });
+  const alwaysAllow = plan.getByRole("button", {
+    name: "Always show images",
+  });
+  await expect(show).toBeVisible();
+  await expect(alwaysAllow).toHaveCount(0);
+  await expect(
+    plan.getByText("images.example.test", { exact: true }),
+  ).toHaveCount(2);
+  expect(requested).toEqual([]);
+  const temporary = ["plan.png", "timeline.png"].map((file) =>
+    page.waitForResponse(`${source}/${file}`),
+  );
+  await show.press("Enter");
+  await Promise.all(temporary);
+  await expect(diagram).toBeVisible();
+  await expect(timeline).toBeVisible();
+  await expect(alwaysAllow).toBeFocused();
+  expect(requested.toSorted()).toEqual(["/plan.png", "/timeline.png"]);
+  await settings.click();
+  await expect(preference).not.toBeChecked();
+  await closeSettings.click();
 
-    await backCrumb(page).click();
-    await page.getByRole("link", { name: "Connected docs plan" }).click();
-    await expect(show).toBeVisible();
-    await expect(diagram).toHaveCount(0);
-    await expect(timeline).toHaveCount(0);
-    await pageAction(page, plan, "Revision history");
-    const currentRevision = page.getByRole("menuitem", {
-      name: /Connected docs plan.*Current/,
-    });
-    await currentRevision.press("Enter");
-    const revision = page.getByRole("dialog", { name: "Revision preview" });
-    const showRevisionImages = revision.getByRole("button", {
-      name: "Show images",
-      exact: true,
-    });
-    const allow = revision.getByRole("button", {
-      name: "Always show images",
-    });
-    const toast = page.getByRole("dialog", {
-      name: "Docs will now always show external images.",
-    });
-    await showRevisionImages.dblclick();
-    await expect(revision.getByRole("img", { name: "Timeline" })).toBeVisible();
-    await expect(allow).toBeVisible();
-    await expect(toast).toHaveCount(0);
-    await allow.click();
-    await expect(toast).toBeVisible();
-    const openSettings = toast.getByRole("button", {
-      name: "Open settings",
-    });
-    await page.keyboard.press("F6");
-    const tab =
-      browserName === "webkit" && process.platform === "darwin"
-        ? "Alt+Tab"
-        : "Tab";
-    await page.keyboard.press(tab);
-    await page.keyboard.press(tab);
-    await expect(openSettings).toBeFocused();
-    await page.keyboard.press("Enter");
-    await expect(preference).toBeChecked();
-    await closeSettings.click();
-    await revision.getByRole("button", { name: "Close", exact: true }).click();
-    await expect(diagram).toBeVisible();
-    await expect(timeline).toBeVisible();
-    await expect(allow).toHaveCount(0);
+  const mode = plan.getByRole("combobox", { name: "Doc mode" });
+  await mode.click();
+  await page.getByRole("option", { name: "Viewing", exact: true }).click();
+  await expect(diagram).toBeVisible();
 
-    await backCrumb(page).click();
-    const researchLoaded = page.waitForResponse(`${source}/research.png`);
-    await page.getByRole("link", { name: "Storage research" }).click();
-    await researchLoaded;
-    const research = page.getByRole("article", { name: "Storage research" });
-    await expect(
-      research.getByRole("img", { name: "Research diagram" }),
-    ).toBeVisible();
+  await backCrumb(page).click();
+  await page.getByRole("link", { name: "Connected docs plan" }).click();
+  await expect(show).toBeVisible();
+  await expect(diagram).toHaveCount(0);
+  await expect(timeline).toHaveCount(0);
+  await pageAction(page, plan, "Revision history");
+  const currentRevision = page.getByRole("menuitem", {
+    name: /Connected docs plan.*Current/,
+  });
+  await currentRevision.press("Enter");
+  const revision = page.getByRole("dialog", { name: "Revision preview" });
+  const showRevisionImages = revision.getByRole("button", {
+    name: "Show images",
+    exact: true,
+  });
+  const allow = revision.getByRole("button", {
+    name: "Always show images",
+  });
+  const toast = page.getByRole("dialog", {
+    name: "Docs will now always show external images.",
+  });
+  await showRevisionImages.dblclick();
+  await expect(revision.getByRole("img", { name: "Timeline" })).toBeVisible();
+  await expect(allow).toBeVisible();
+  await expect(toast).toHaveCount(0);
+  await allow.click();
+  await expect(toast).toBeVisible();
+  const openSettings = toast.getByRole("button", {
+    name: "Open settings",
+  });
+  await page.keyboard.press("F6");
+  const tab =
+    browserName === "webkit" && process.platform === "darwin"
+      ? "Alt+Tab"
+      : "Tab";
+  await page.keyboard.press(tab);
+  await page.keyboard.press(tab);
+  await expect(openSettings).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(preference).toBeChecked();
+  await closeSettings.click();
+  await revision.getByRole("button", { name: "Close", exact: true }).click();
+  await expect(diagram).toBeVisible();
+  await expect(timeline).toBeVisible();
+  await expect(allow).toHaveCount(0);
 
-    await page.reload();
-    await settings.click();
-    await expect(preference).toBeChecked();
-    await closeSettings.click();
-    // Reload recreates the fixture's relay, including new Doc addresses.
-    await backCrumb(page).click();
-    await page.evaluate(async (origin) => {
-      const fixture = window.docsFixture;
-      await fixture.agentEdit(
-        fixture.research,
-        `![Research diagram](${origin}/research.png)`,
-      );
-    }, source);
-    await page.getByRole("link", { name: "Storage research" }).click();
-    await expect(
-      research.getByRole("img", { name: "Research diagram" }),
-    ).toBeVisible();
-    await settings.click();
-    await preference.click();
-    await expect(preference).not.toBeChecked();
-    await closeSettings.click();
-    await expect(
-      research.getByRole("button", { name: "Show images", exact: true }),
-    ).toBeVisible();
-    await expect(
-      research.getByRole("img", { name: "Research diagram" }),
-    ).toHaveCount(0);
+  await backCrumb(page).click();
+  const researchLoaded = page.waitForResponse(`${source}/research.png`);
+  await page.getByRole("link", { name: "Storage research" }).click();
+  await researchLoaded;
+  const research = page.getByRole("article", { name: "Storage research" });
+  await expect(
+    research.getByRole("img", { name: "Research diagram" }),
+  ).toBeVisible();
 
-    await page.reload();
-    await settings.click();
-    await expect(preference).not.toBeChecked();
-  },
-);
-
-recordedTest(
-  "creates and revisits a doc after a long search paste",
-  async ({ page }) => {
-    const errors = watchPageErrors(page);
-    await page.goto("/tests/fixtures/bundled-docs.html");
-    const field = page.getByRole("searchbox", { name: "Search docs" });
-    await field.focus();
-    await page.keyboard.insertText("x".repeat(513));
-    await expect(
-      page.getByText("No matching docs.", { exact: true }),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "New doc" }).click();
-    const title = page.getByRole("textbox", { name: "Title" });
-    await expect(title).toBeFocused();
-    await title.fill("Long search draft");
-    const saved = page.getByRole("article", { name: "Long search draft" });
-    await expect(saved.getByRole("status")).toHaveText(/^Saved /);
-    await page.evaluate(() =>
-      window.dispatchEvent(new Event("buzz:history-back")),
+  await page.reload();
+  await settings.click();
+  await expect(preference).toBeChecked();
+  await closeSettings.click();
+  // Reload recreates the fixture's relay, including new Doc addresses.
+  await backCrumb(page).click();
+  await page.evaluate(async (origin) => {
+    const fixture = window.docsFixture;
+    await fixture.agentEdit(
+      fixture.research,
+      `![Research diagram](${origin}/research.png)`,
     );
-    await expect(field).toHaveValue("x".repeat(512));
-    await page.evaluate(() =>
-      window.dispatchEvent(new Event("buzz:history-forward")),
-    );
-    await expect(saved).toBeVisible();
-    expect(errors.unexplained()).toEqual([]);
-  },
-);
+  }, source);
+  await page.getByRole("link", { name: "Storage research" }).click();
+  await expect(
+    research.getByRole("img", { name: "Research diagram" }),
+  ).toBeVisible();
+  await settings.click();
+  await preference.click();
+  await expect(preference).not.toBeChecked();
+  await closeSettings.click();
+  await expect(
+    research.getByRole("button", { name: "Show images", exact: true }),
+  ).toBeVisible();
+  await expect(
+    research.getByRole("img", { name: "Research diagram" }),
+  ).toHaveCount(0);
+
+  await page.reload();
+  await settings.click();
+  await expect(preference).not.toBeChecked();
+});
+
+test("creates and revisits a doc after a long search paste", async ({
+  page,
+}) => {
+  const errors = watchPageErrors(page);
+  await page.goto("/tests/fixtures/bundled-docs.html");
+  const field = page.getByRole("searchbox", { name: "Search docs" });
+  await field.focus();
+  await page.keyboard.insertText("x".repeat(513));
+  await expect(
+    page.getByText("No matching docs.", { exact: true }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "New doc" }).click();
+  const title = page.getByRole("textbox", { name: "Title" });
+  await expect(title).toBeFocused();
+  await title.fill("Long search draft");
+  const saved = page.getByRole("article", { name: "Long search draft" });
+  await expect(saved.getByRole("status")).toHaveText(/^Saved /);
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("buzz:history-back")),
+  );
+  await expect(field).toHaveValue("x".repeat(512));
+  await page.evaluate(() =>
+    window.dispatchEvent(new Event("buzz:history-forward")),
+  );
+  await expect(saved).toBeVisible();
+  expect(errors.unexplained()).toEqual([]);
+});
 
 test("continues editing through creation and a background save", async ({
   page,
@@ -998,82 +996,81 @@ test.describe("Inline docs", () => {
   });
 });
 
-recordedTest(
-  "compact search temporarily replaces the Docs actions",
-  async ({ page }) => {
-    // The field must take focus even while the toolbar is transitioning.
-    await page.emulateMedia({ reducedMotion: "no-preference" });
+test("compact search temporarily replaces the Docs actions", async ({
+  page,
+}) => {
+  // The field must take focus even while the toolbar is transitioning.
+  await page.emulateMedia({ reducedMotion: "no-preference" });
+  await page.setViewportSize({ width: 390, height: 680 });
+  await page.goto("/tests/fixtures/bundled-docs.html");
+  const trigger = page.getByRole("button", {
+    name: "Search docs",
+    exact: true,
+  });
+  const field = page.getByRole("searchbox", {
+    name: "Search docs",
+    exact: true,
+  });
+  const views = page.getByRole("tablist", { name: "Docs view" });
+  const create = page.getByRole("button", { name: "New doc" });
+  const heading = page.getByRole("heading", { name: "Docs", exact: true });
+
+  await page.getByRole("link", { name: "Connected docs plan" }).click();
+  await expect(
+    page.getByRole("article", { name: "Connected docs plan" }),
+  ).toBeVisible();
+  await backCrumb(page).click();
+  await expect(trigger).toBeFocused();
+
+  await trigger.click();
+  await expect(field).toBeFocused();
+  await expect(views).toBeHidden();
+  await expect(create).toBeHidden();
+  await field.press("Escape");
+  await expect(trigger).toBeFocused();
+  await expect(views).toBeVisible();
+  await expect(create).toBeVisible();
+
+  await page.setViewportSize({ width: 940, height: 680 });
+  await expect(field).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 680 });
+  await expect(create).toBeHidden();
+  await field.press("Escape");
+  await expect(trigger).toBeFocused();
+  await trigger.press("Enter");
+  await expect(field).toBeFocused();
+  await heading.click();
+  await expect(trigger).toBeVisible();
+  await trigger.click();
+  await field.fill("Connected");
+  const outside = page.getByRole("button", { name: "Docs browser" });
+  await outside.focus();
+  await expect(field).toBeVisible();
+  await expect(create).toBeHidden();
+
+  await page.setViewportSize({ width: 940, height: 680 });
+  await expect(field).toHaveValue("Connected");
+  await expect(create).toBeVisible();
+  await expect(outside).toBeFocused();
+  await expect(views).toBeVisible();
+  for (const action of [
+    create,
+    views.getByRole("tab", { name: "Grid view" }),
+  ]) {
+    await action.focus();
     await page.setViewportSize({ width: 390, height: 680 });
-    await page.goto("/tests/fixtures/bundled-docs.html");
-    const trigger = page.getByRole("button", {
-      name: "Search docs",
-      exact: true,
-    });
-    const field = page.getByRole("searchbox", {
-      name: "Search docs",
-      exact: true,
-    });
-    const views = page.getByRole("tablist", { name: "Docs view" });
-    const create = page.getByRole("button", { name: "New doc" });
-    const heading = page.getByRole("heading", { name: "Docs", exact: true });
-
-    await page.getByRole("link", { name: "Connected docs plan" }).click();
-    await expect(
-      page.getByRole("article", { name: "Connected docs plan" }),
-    ).toBeVisible();
-    await backCrumb(page).click();
-    await expect(trigger).toBeFocused();
-
-    await trigger.click();
-    await expect(field).toBeFocused();
-    await expect(views).toBeHidden();
     await expect(create).toBeHidden();
-    await field.press("Escape");
-    await expect(trigger).toBeFocused();
-    await expect(views).toBeVisible();
-    await expect(create).toBeVisible();
-
-    await page.setViewportSize({ width: 940, height: 680 });
     await expect(field).toBeFocused();
-    await page.setViewportSize({ width: 390, height: 680 });
-    await expect(create).toBeHidden();
-    await field.press("Escape");
-    await expect(trigger).toBeFocused();
-    await trigger.press("Enter");
-    await expect(field).toBeFocused();
-    await heading.click();
-    await expect(trigger).toBeVisible();
-    await trigger.click();
-    await field.fill("Connected");
-    const outside = page.getByRole("button", { name: "Docs browser" });
-    await outside.focus();
-    await expect(field).toBeVisible();
-    await expect(create).toBeHidden();
-
-    await page.setViewportSize({ width: 940, height: 680 });
-    await expect(field).toHaveValue("Connected");
-    await expect(create).toBeVisible();
-    await expect(outside).toBeFocused();
-    await expect(views).toBeVisible();
-    for (const action of [
-      create,
-      views.getByRole("tab", { name: "Grid view" }),
-    ]) {
-      await action.focus();
-      await page.setViewportSize({ width: 390, height: 680 });
-      await expect(create).toBeHidden();
-      await expect(field).toBeFocused();
-      if (action === create) {
-        await page.emulateMedia({ reducedMotion: "reduce" });
-        await page.setViewportSize({ width: 940, height: 680 });
-      }
+    if (action === create) {
+      await page.emulateMedia({ reducedMotion: "reduce" });
+      await page.setViewportSize({ width: 940, height: 680 });
     }
-    await page.getByRole("button", { name: "Clear search docs" }).click();
-    await expect(field).toBeFocused();
-    await page.getByRole("button", { name: "Shared", exact: true }).click();
-    await expect(
-      page.getByRole("button", { name: "Search shared docs" }),
-    ).toBeFocused();
-    await expect(views).toBeVisible();
-  },
-);
+  }
+  await page.getByRole("button", { name: "Clear search docs" }).click();
+  await expect(field).toBeFocused();
+  await page.getByRole("button", { name: "Shared", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Search shared docs" }),
+  ).toBeFocused();
+  await expect(views).toBeVisible();
+});

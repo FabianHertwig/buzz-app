@@ -4,7 +4,7 @@ import { settle, wheel, keyScroll } from "./timeline.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
 import { writeFile } from "node:fs/promises";
 
-test.use({ video: "on", viewport: { width: 620, height: 720 } });
+test.use({ viewport: { width: 620, height: 720 } });
 
 const actionsFor = (row) =>
   row.getByRole("group", { name: "Message actions", includeHidden: true });
@@ -264,6 +264,148 @@ async function wheelDocument(page, deltaY) {
     await completion.dispose();
   }
 }
+
+for (const direction of ["ltr", "rtl"]) {
+  test(`${direction} reader consumes horizontal wheels over actions only when it can scroll`, async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/tests/fixtures/message-action-boundary.html");
+    const scroller = page.getByRole("main", { name: "Grouped reader" });
+    const row = page.locator('[data-message-id="example-8"]');
+    const bar = actionsFor(row);
+    await scroller.evaluate((node, direction) => {
+      node.dir = direction;
+      // Keep the message LTR and let a wider group set the reader's range.
+      const [first, second] = node.querySelectorAll("section");
+      first.dir = "ltr";
+      // Hovering the message must not scroll it back into view at either edge.
+      first.style.paddingInline = "80px";
+      second.style.width = "calc(100% + 80px)";
+    }, direction);
+    await place(page, scroller, row, page.getByTestId("group-heading-0"));
+    await expect
+      .poll(() =>
+        scroller.evaluate((node) => node.scrollWidth - node.clientWidth),
+      )
+      .toBeGreaterThan(1);
+    const step = direction === "rtl" ? -40 : 40;
+    const zoomPrevented = await bar.evaluate((node, deltaX) => {
+      const zoom = new WheelEvent("wheel", {
+        deltaX,
+        ctrlKey: true,
+        cancelable: true,
+      });
+      node.dispatchEvent(zoom);
+      return zoom.defaultPrevented;
+    }, step);
+    expect(zoomPrevented).toBe(false);
+
+    const scroll = async (deltaX, left, released = false) => {
+      await shown(bar);
+      const bounds = await bar.boundingBox();
+      expect(bounds).not.toBeNull();
+      await page.mouse.move(
+        bounds.x + bounds.width / 2,
+        bounds.y + bounds.height / 2,
+      );
+      await bar.evaluate((node) => {
+        window.actionWheel = null;
+        node.addEventListener(
+          "wheel",
+          (event) => {
+            window.actionWheel = {
+              deltaX: event.deltaX,
+              defaultPrevented: event.defaultPrevented,
+            };
+          },
+          { once: true },
+        );
+      });
+      await page.mouse.wheel(deltaX, 0);
+      await expect
+        .poll(() => page.evaluate(() => window.actionWheel?.deltaX))
+        .toBe(deltaX);
+      if (released) {
+        await expect
+          .poll(() => page.evaluate(() => window.actionWheel?.defaultPrevented))
+          .toBe(false);
+      }
+      await expect
+        .poll(() => scroller.evaluate((node) => node.scrollLeft))
+        .toBe(left);
+    };
+    await scroll(-step, 0, true);
+    await scroll(step, step);
+    await scroll(step, 2 * step);
+    await scroll(step, 2 * step, true);
+    await scroll(-step, step);
+    await scroll(-step, 0);
+    expect(errors.unexplained()).toEqual([]);
+  });
+}
+
+test("vertical wheels pass through at a vertical edge with horizontal overflow", async ({
+  page,
+}) => {
+  await page.goto("/tests/fixtures/message-action-boundary.html");
+  const scroller = page.getByRole("main", { name: "Grouped reader" });
+  const row = page.locator('[data-message-id="example-0"]');
+  const bar = actionsFor(row);
+  await scroller.evaluate((node) => {
+    node.dir = "ltr";
+    const [first, second] = node.querySelectorAll("section");
+    first.dir = "ltr";
+    first.style.paddingInline = "80px";
+    second.style.width = "calc(100% + 80px)";
+    node.scrollTop = 0;
+    node.scrollLeft = 0;
+  });
+  await expect
+    .poll(() =>
+      scroller.evaluate((node) => node.scrollWidth - node.clientWidth),
+    )
+    .toBeGreaterThan(1);
+  await hoverMessage(row);
+  await shown(bar);
+  const bounds = await bar.boundingBox();
+  expect(bounds).not.toBeNull();
+  await bar.evaluate((node) => {
+    window.expectedActionBar = node;
+  });
+  await page.evaluate(() => {
+    window.verticalWheel = null;
+    document.addEventListener(
+      "wheel",
+      (event) => {
+        window.verticalWheel = {
+          deltaX: event.deltaX,
+          deltaY: event.deltaY,
+          defaultPrevented: event.defaultPrevented,
+          overActions: window.expectedActionBar.contains(event.target),
+        };
+      },
+      { once: true },
+    );
+  });
+  await page.mouse.move(
+    bounds.x + bounds.width / 2,
+    bounds.y + bounds.height / 2,
+  );
+  expect(
+    await scroller.evaluate((node) => [node.scrollLeft, node.scrollTop]),
+  ).toEqual([0, 0]);
+  await page.mouse.wheel(0, -40);
+  await expect
+    .poll(() => page.evaluate(() => window.verticalWheel))
+    .toEqual({
+      deltaX: 0,
+      deltaY: -40,
+      defaultPrevented: false,
+      overActions: true,
+    });
+  expect(await scroller.evaluate((node) => node.scrollTop)).toBe(0);
+});
 
 test("horizontal clipping wrappers preserve wheel travel over floating actions", async ({
   page,

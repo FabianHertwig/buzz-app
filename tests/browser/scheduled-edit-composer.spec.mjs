@@ -5,7 +5,7 @@ import { openPage } from "./navigation.mjs";
 
 // Editing a scheduled message opens it in its conversation's composer, and
 // the draft set aside comes back once the edit is saved.
-test.use({ productionBroker: true, scheduledSends: 3, video: "on" });
+test.use({ productionBroker: true, scheduledSends: 3 });
 // The fixture schedules an hour from now. Put that near noon in the page's
 // zone so the time list always has later slots that day.
 const offset = 12 - new Date(Date.now() + 3_600_000).getUTCHours();

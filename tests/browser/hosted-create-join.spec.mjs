@@ -10,8 +10,7 @@ const button = (page, name) => page.getByRole("button", { name, exact: true });
 test("creating a hosted community joins it and lists it in the picker", async ({
   page,
   app,
-}, info) => {
-  const shot = (name) => page.screenshot({ path: info.outputPath(name) });
+}) => {
   const { viewer } = await (
     await page.request.get(`${app.origin}/api/relay/identity`)
   ).json();
@@ -77,7 +76,6 @@ test("creating a hosted community joins it and lists it in the picker", async ({
     picker.getByRole("button", { name: "Switch to Secondary", exact: true }),
   ).toHaveCount(0);
   await settleDialogMotion(picker);
-  await shot("1-picker-before.png");
   const address = page.getByPlaceholder("north-star");
   const create = page.getByRole("dialog", {
     name: "Create community",
@@ -126,7 +124,6 @@ test("creating a hosted community joins it and lists it in the picker", async ({
   await expect(address).toBeFocused();
   await address.fill("secondary");
   await expect(page.getByText("That address is available.")).toBeVisible();
-  await shot("2-create-form.png");
   await button(page, "Create community").click();
 
   // No Community URL step: the join dialog connects to the new community by
@@ -140,7 +137,6 @@ test("creating a hosted community joins it and lists it in the picker", async ({
     page.getByRole("textbox", { name: "Community URL", exact: true }),
   ).toHaveCount(0);
   await settleDialogMotion(setup);
-  await shot("3-join-profile.png");
 
   // Reload restores the join over Settings, not the Create form it came from.
   await page.reload();
@@ -215,5 +211,4 @@ test("creating a hosted community joins it and lists it in the picker", async ({
     after.getByRole("button", { name: "Switch to Secondary", exact: true }),
   ).toBeVisible();
   await settleDialogMotion(after);
-  await shot("4-picker-after.png");
 });

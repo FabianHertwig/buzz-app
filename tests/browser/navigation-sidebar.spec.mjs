@@ -368,7 +368,7 @@ test("channel sidebar resizes from the full gutter and persists", async ({
 const creationSidebar = test.extend({ channelWriteKinds: [9, 9007, 30315] });
 creationSidebar(
   "Channels opens the shared creation dialog",
-  async ({ page, app }, testInfo) => {
+  async ({ page, app }) => {
     await page.goto(app.origin);
     await openPage(page, "Messages");
     await expect(page.locator('[data-channel-id="alpha"]')).toBeVisible();
@@ -402,7 +402,7 @@ creationSidebar(
     await expect(dialog).toBeVisible();
     await expect(dialog.getByRole("textbox", { name: "Name" })).toBeFocused();
     await dialog.getByRole("radio", { name: /Temporary/ }).click();
-    await checkDurationConsumer(page, dialog, "create-duration", testInfo);
+    await checkDurationConsumer(page, dialog);
     await expect(
       dialog.getByRole("radio", { name: /Temporary/ }),
     ).toBeChecked();

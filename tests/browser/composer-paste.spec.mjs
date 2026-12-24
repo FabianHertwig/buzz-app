@@ -3,7 +3,7 @@ import { generateSecretKey, getPublicKey } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
 
-test.use({ productionBroker: true, video: "on" });
+test.use({ productionBroker: true });
 
 // The timeline shows a raw message link under its channel's name, but only an
 // authored label copies.

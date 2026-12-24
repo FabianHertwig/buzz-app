@@ -13,7 +13,6 @@ test.use({
   historyCounts: { alpha: 2, beta: 1 },
   agentMessageDeletion: true,
   viewport: { width: 1280, height: 720 },
-  video: "on",
 });
 
 test("the verified owner confirms a NIP-09 delete for an agent message", async ({

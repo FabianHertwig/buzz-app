@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { EventData } from "../../features/relay/events";
 import { turnPrompt } from "../claude-code/prompt";
 import { REQUEST_TIMEOUT_MS } from "./goose";
+import { PROCESS_LIMIT } from "../../features/host/service";
 import { type FakeSession, fakeSpawn } from "./goose-testing";
 import { standalonePrompt } from "./runtime";
 import { GooseHistory, marked } from "./transcript";
@@ -1258,6 +1259,30 @@ it("returns every session when no more goose processes can start", async () => {
   expect(sessions).toHaveLength(60);
 });
 
+it("makes room for the first goose process only", async () => {
+  const goose = fakeSpawn({
+    home: "/home/test",
+    history: many(60, "/home/test/.buzz"),
+    page: 30,
+  });
+  const asked: boolean[] = [];
+  const sessions = await usageOf(
+    new GooseHistory({
+      ...goose,
+      spawn: async (...args) => {
+        asked.push(!!args[1]?.makeRoom);
+        // Full: only the start that makes room, and no other, gets a place.
+        if (!args[1]?.makeRoom) throw PROCESS_LIMIT;
+        return goose.spawn(...args);
+      },
+    }),
+    true,
+  );
+  expect(sessions).toHaveLength(60);
+  expect(asked.filter(Boolean)).toHaveLength(1);
+  expect(asked.length).toBeGreaterThan(2);
+});
+
 it("shares three more goose processes between every listing, and gives them back", async () => {
   const agents = Array.from({ length: 8 }, (_, index) =>
     String(index).repeat(64),
@@ -1493,4 +1518,139 @@ it("counts a community lifetime first opened by an unaddressed wake", () => {
   ]);
   expect(session?.observations).toHaveLength(1);
   expect(session?.channelId).toBeUndefined();
+});
+
+/** A goose on a host at its process limit: only a start that makes room gets
+ * one. `hold`, when given, delays each refusal until it resolves. */
+function full(hold?: Promise<void>) {
+  const fake = fakeSpawn({
+    home: "/home/test",
+    history: [
+      {
+        sessionId: "mine",
+        title: "Grok · #general · mine",
+        cwd: "/home/test/.buzz",
+        updatedAt: "2026-06-15T08:00:00Z",
+        conversation: [user(ask()), reply(start + 1, tokens(1, 2, 3, 0.5))],
+      },
+    ],
+  });
+  const spawn = vi.fn(async (...args: Parameters<typeof fake.spawn>) => {
+    if (!args[1]?.makeRoom) {
+      await hold;
+      throw PROCESS_LIMIT;
+    }
+    return fake.spawn(...args);
+  });
+  return { spawn, history: new GooseHistory({ ...fake, spawn }) };
+}
+const usageOf = (history: GooseHistory, waiting?: boolean) =>
+  readUsage(
+    history,
+    agent,
+    "~/.buzz",
+    Date.parse("2026-06-01T00:00:00Z"),
+    new AbortController().signal,
+    [],
+    undefined,
+    undefined,
+    waiting,
+  );
+const ids = (sessions: readonly { id: string }[]) =>
+  sessions.map((session) => session.id);
+
+it("makes room at the process limit for a read someone waits on", async () => {
+  expect(ids(await usageOf(full().history, true))).toEqual(["mine"]);
+});
+
+it("never makes room for a read nobody waits on", async () => {
+  const goose = full();
+  await expect(usageOf(goose.history)).rejects.toBe(PROCESS_LIMIT);
+  expect(goose.spawn).toHaveBeenCalledTimes(1);
+});
+
+it("leaves its other listings once one of a waited read's fails", async () => {
+  const fake = fakeSpawn({ home: "/home/test", history: [] });
+  let starts = 0;
+  let room: AbortSignal | undefined;
+  const history = new GooseHistory({
+    ...fake,
+    spawn: async (...args: Parameters<typeof fake.spawn>) => {
+      const signal = args[1]?.makeRoom?.signal;
+      if (!signal) throw PROCESS_LIMIT;
+      // The shared listing waits for room; the folders' own one fails.
+      if (++starts > 1) throw new Error("spawn failed");
+      room = signal;
+      return new Promise<never>((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason)),
+      );
+    },
+  });
+  await expect(
+    readUsage(
+      history,
+      agent,
+      "~/.buzz",
+      Date.parse("2026-06-01T00:00:00Z"),
+      new AbortController().signal,
+      ["/elsewhere"],
+      undefined,
+      undefined,
+      true,
+    ),
+  ).rejects.toThrow("spawn failed");
+  expect(room?.aborted).toBe(true);
+});
+
+it("makes room for a waited read that joins a background listing", async () => {
+  let release = () => {};
+  const goose = full(
+    new Promise<void>((resolve) => {
+      release = resolve;
+    }),
+  );
+  const background = usageOf(goose.history);
+  await vi.waitFor(() => expect(goose.spawn).toHaveBeenCalled());
+  const waited = usageOf(goose.history, true);
+  await new Promise((resolve) => setTimeout(resolve));
+  release();
+  expect(ids(await waited)).toEqual(["mine"]);
+  expect(ids(await background)).toEqual(["mine"]);
+  expect(goose.spawn).toHaveBeenCalledTimes(2);
+});
+
+it("stops asking for room once its last waiting reader leaves", async () => {
+  const fake = fakeSpawn({ home: "/home/test", history: [] });
+  let room: AbortSignal | undefined;
+  const history = new GooseHistory({
+    ...fake,
+    spawn: async (...args: Parameters<typeof fake.spawn>) => {
+      const signal = args[1]?.makeRoom?.signal;
+      if (!signal) throw PROCESS_LIMIT;
+      room = signal;
+      return new Promise<never>((_, reject) =>
+        signal.addEventListener("abort", () => reject(signal.reason)),
+      );
+    },
+  });
+  const background = usageOf(history);
+  const refused = expect(background).rejects.toBe(PROCESS_LIMIT);
+  const page = new AbortController();
+  const waited = readUsage(
+    history,
+    agent,
+    "~/.buzz",
+    Date.parse("2026-06-01T00:00:00Z"),
+    page.signal,
+    [],
+    undefined,
+    undefined,
+    true,
+  );
+  const left = expect(waited).rejects.toThrow("left the page");
+  await vi.waitFor(() => expect(room).toBeDefined());
+  page.abort(new Error("left the page"));
+  expect(room?.aborted).toBe(true);
+  await left;
+  await refused;
 });

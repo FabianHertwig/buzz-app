@@ -18,6 +18,7 @@ import type {
   SessionUsage,
 } from "../../features/agents/service";
 import { purgeUsageCache } from "../../features/agents/session-usage";
+import { PROCESS_LIMIT } from "../../features/host/service";
 import type { RelaySnapshot } from "../../features/relay/service";
 import type { PluginModule } from "../../plugins/api";
 import { readView, writeView } from "../../shared/view-state";
@@ -423,6 +424,54 @@ it("tries a failed read once more before reporting it", async () => {
   ).toBeTruthy();
   expect(reads).toBe(2);
   expect(screen.queryByText(/Couldn’t read/)).toBeNull();
+});
+
+it("asks every read it starts to make room", async () => {
+  const waiting: (boolean | undefined)[] = [];
+  render(
+    <UsagePage
+      agents={host([agent("Pixel")], async (_, options) => {
+        waiting.push(options.waiting);
+        if (waiting.length <= 2) throw new Error("busy");
+        return [session("a", 250_000)];
+      })}
+      open={vi.fn()}
+    />,
+  );
+  // Opening, its retry, Try again and Refresh.
+  const user = userEvent.setup();
+  await user.click(
+    await screen.findByRole("button", { name: "Try again" }, { timeout: 2000 }),
+  );
+  await screen.findByText(summary("Pixel ran 1 session in the last 30 days."));
+  await user.click(screen.getByRole("button", { name: "Refresh usage" }));
+  await vi.waitFor(() => expect(waiting).toHaveLength(4));
+  expect(waiting).toEqual([true, true, true, true]);
+});
+
+it.each([
+  [
+    "says why once when every agent failed for that reason",
+    [PROCESS_LIMIT, PROCESS_LIMIT],
+    "Couldn’t read the sessions of Pixel, Relay: Buzz is running as many programs as it can. ",
+  ],
+  [
+    "gives no reason when agents failed for different ones",
+    [PROCESS_LIMIT, "no workspace"],
+    "Couldn’t read the sessions of Pixel, Relay. ",
+  ],
+])("%s", async (_, errors, notice) => {
+  render(
+    <UsagePage
+      agents={host([agent("Pixel"), agent("Relay")], async (target) => {
+        throw errors[target.name === "Pixel" ? 0 : 1];
+      })}
+      open={vi.fn()}
+    />,
+  );
+  expect(
+    (await screen.findByRole("status", {}, { timeout: 2000 })).textContent,
+  ).toContain(notice);
 });
 
 it("names the agents it could not read and reads them again", async () => {

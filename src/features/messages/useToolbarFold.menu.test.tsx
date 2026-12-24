@@ -17,6 +17,10 @@ import { type FoldSlot, useToolbarFold } from "./useToolbarFold";
 // jsdom lays nothing out, so each box is as wide as its `data-width`, the row
 // is as wide as `width`, and a resize is fired by hand.
 let width = 0;
+// What an ancestor's transform scales every box by, and how far it moves
+// between two reads of the row.
+let scale = 1;
+let growth = 0;
 const resizes = new Set<() => void>();
 const widthOf = (element: Element) =>
   Number(element.getAttribute("data-width") ?? 0);
@@ -36,7 +40,7 @@ beforeEach(() => {
   );
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
     function (this: HTMLElement) {
-      const right = widthOf(this);
+      const right = widthOf(this) * scale;
       return {
         left: 0,
         right,
@@ -45,9 +49,16 @@ beforeEach(() => {
       } as DOMRect;
     },
   );
+  vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(
+    function (this: HTMLElement) {
+      return widthOf(this);
+    },
+  );
 });
 afterEach(() => {
   cleanup();
+  scale = 1;
+  growth = 0;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   resizes.clear();
@@ -92,6 +103,7 @@ function Toolbar({ empty, tool }: { empty?: string; tool?: ReactNode }) {
     <>
       {tool && <input ref={draft} aria-label="Draft" />}
       <div
+        data-width={190}
         ref={(element) => {
           row.current = element;
           if (!element) return;
@@ -101,10 +113,12 @@ function Toolbar({ empty, tool }: { empty?: string; tool?: ReactNode }) {
           });
           Object.defineProperty(element, "scrollWidth", {
             configurable: true,
-            get: () =>
-              [...element.querySelectorAll("[data-width]")]
+            get: () => {
+              scale += growth;
+              return [...element.querySelectorAll("[data-width]")]
                 .filter((box) => !box.closest("[hidden]"))
-                .reduce((sum, box) => sum + widthOf(box), 0),
+                .reduce((sum, box) => sum + widthOf(box), 0);
+            },
           });
         }}
       >
@@ -187,6 +201,20 @@ it("keeps a control whose menu row draws nothing on the row when the menu comes 
   // Voice has nothing to offer in the menu, so it stays where it can be used.
   expect(screen.getByRole("button", { name: "voice" })).toBeTruthy();
   expect(screen.queryByRole("menuitem", { name: "voice" })).toBeNull();
+});
+
+it("settles while an opening sheet's transform scales the row", async () => {
+  scale = 0.95;
+  growth = 0.001;
+  width = 190;
+  render(<Toolbar />);
+  await act(async () => {});
+  for (const id of ["voice", "schedule", "emoji"])
+    expect(screen.getByRole("button", { name: id })).toBeTruthy();
+  // The menu button is read the same way.
+  resizeTo(175);
+  expect(screen.queryByRole("button", { name: "schedule" })).toBeNull();
+  expect(screen.getByRole("button", { name: "emoji" })).toBeTruthy();
 });
 
 it("recovers focus across two passes without taking over a modal dialog", async () => {

@@ -394,6 +394,11 @@ export interface UnreadCapability {
     channelId: string,
     messageIds: readonly string[],
   ): Promise<ReadMutationResult>;
+  /** Keep the relay anchors from the click across local save retries. */
+  prepareTimelineRead(
+    channelId: string,
+    messageIds: readonly string[],
+  ): () => Promise<ReadMutationResult>;
   markMessageRead(
     channelId: string,
     messageId: string,
@@ -4898,6 +4903,9 @@ export function createUnread({
             ),
           );
       });
+    },
+    prepareTimelineRead(channelId, messageIds) {
+      return () => capability.markTimelineRead(channelId, messageIds);
     },
     async markTimelineRead(channelId, messageIds) {
       const target = { kind: "channel" as const, channelId };

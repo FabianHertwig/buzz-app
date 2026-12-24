@@ -253,7 +253,7 @@ test("Solo shows removed model and effort fallbacks until Reset", async ({
 // A DOM emulator cannot catch the fill jumping ahead or the label moving backwards.
 test("entrance keeps the fill and delayed model button attached to the handle", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/composer-models.html");
   await holdPickerMotion(page);
@@ -327,9 +327,6 @@ test("entrance keeps the fill and delayed model button attached to the handle", 
     );
     expect(Math.abs(frame.labelCenter - attached)).toBeLessThan(1);
   }
-  await page
-    .getByRole("dialog")
-    .screenshot({ path: testInfo.outputPath("entrance.png") });
   // Keyboard input interrupts the entrance and immediately shows the selected value.
   await page.keyboard.press("ArrowRight");
   await expect(page.getByRole("slider")).toHaveAttribute(

@@ -1406,9 +1406,9 @@ it("decides the line once a hidden reader is shown, and again for each ordinary 
   ).toBeTruthy();
   expect(h.element.scrollTop).toBe(300);
 });
-it("keeps the day divider above a relayed group that starts a day, open or closed", () => {
-  setThreadTitlePresentation("scope", "channel", "rows");
+it("defaults Solo threads to compact rows and keeps the day divider above a relayed group, open or closed", () => {
   const h = messagesHarness();
+  Object.assign(h.props, { conversationKind: "solo", soloConversation: true });
   const { reply } = unreadReplies(h);
   const later = row.createdAt + 2 * 86_400;
   const relayed = ["a", "b"].map((name, index) => ({

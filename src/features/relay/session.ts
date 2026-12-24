@@ -197,6 +197,7 @@ import {
   type OutgoingEvent,
 } from "./outbox";
 import { relayPartition, transportPartition } from "./partition";
+import { readTeamMentions, taggedKeys } from "./team-mentions";
 import { communityGifs } from "./gifs";
 import { createThreadFollowSync } from "./follow-manager";
 import {
@@ -6125,6 +6126,12 @@ export function createRelaySession(
       store: relayActivity,
       follows: threadFollows,
       sentHere: (id) => localEvidence().has(id),
+      event: (id) =>
+        recent.peek(id)?.event ?? retainedEvent(id) ?? unread.event(id),
+      author: (id) => findEvidence(id)?.pubkey,
+      canParticipate: (id) => channels.canParticipate(id),
+      followed: (channelId, rootId) =>
+        threadFollows.read().get(`${channelId}:${rootId}`) === true,
       followerMuted: followerMutedPreference,
       source: {
         viewer: transport?.viewer ?? "",
@@ -6162,6 +6169,7 @@ export function createRelaySession(
         channels.queries.subscribeList(listener, { traffic: false }),
       subscribeMuted: (listener) =>
         sidebarPreferences.queries.subscribe(listener),
+      visibility: lifecycle.capability,
       relayAuthor: transport?.relayAuthor,
       follow: (filters, sink) => traffic?.followOwn?.(filters, sink),
     });
@@ -6716,6 +6724,7 @@ export function createRelaySession(
             event.kind === 40002 ? objectBody(event.content) : undefined;
           const content =
             typeof body?.content === "string" ? body.content : event.content;
+          const teamMentions = readTeamMentions(event.tags);
           return [
             Object.freeze({
               channelId: provenance.channelId as string,
@@ -6728,6 +6737,14 @@ export function createRelaySession(
                 ? detailsBrief(content)
                 : content
               ).slice(0, 4096),
+              ...(teamMentions.length
+                ? {
+                    teams: Object.freeze({
+                      mentions: taggedKeys(event.tags),
+                      teamMentions,
+                    }),
+                  }
+                : {}),
               ...(agentAudience(event) ? { audience: "agents" as const } : {}),
               ...(() => {
                 const sent = sentEvent(event, threadRoot);

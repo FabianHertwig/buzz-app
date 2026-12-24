@@ -412,7 +412,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     recommends: (candidate) => providerController.recommends(candidate),
     ...(spawn &&
       readFile && {
-        usage: async (agent, { since, signal }) => {
+        usage: async (agent, { since, signal, waiting }) => {
           if (await ctx.agents.inspectExecution(agent.key))
             throw new Error("Usage is unavailable for remote Codex agents.");
           return runtime.withLauncherSessionIds(
@@ -428,6 +428,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
               agent,
               since,
               signal,
+              waiting,
             ),
           );
         },

@@ -2,7 +2,6 @@ import { clickSidebarHeadingAction, openPage } from "./navigation.mjs";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
 import { holdReadingFocus, readJournal } from "./reading.mjs";
-import { animationsSettled } from "./animations.mjs";
 
 // Browser-only boundary: real shared-menu focus/dismissal, production broker,
 // IndexedDB reload and app-global preference startup. Policy matrices live in Vitest.
@@ -17,7 +16,7 @@ test.use({
 test("channel menu mute/read persist without selecting the row; failed mute remains retryable", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.addInitScript(() => {
     localStorage.setItem("buzz-appearance.v1", "dark");
   });
@@ -68,7 +67,6 @@ test("channel menu mute/read persist without selecting the row; failed mute rema
   await expect(
     sidebar.getByRole("button", { name: /More options/ }),
   ).toHaveCount(0);
-  await captureActions(page, menu, testInfo.outputPath("mute-read-menu.png"));
   let release, started;
   const gate = new Promise((resolve) => {
     release = resolve;
@@ -192,7 +190,6 @@ test("channel menu mute/read persist without selecting the row; failed mute rema
   await expect(
     menu.getByRole("menuitem", { name: "Mark as read", exact: true }),
   ).toHaveCount(0);
-  await captureActions(page, menu, testInfo.outputPath("mark-unread-menu.png"));
   await markUnread.click();
   await expect(menu).toHaveCount(0);
   await expect(beta).toBeFocused();
@@ -335,26 +332,6 @@ function holdResponse(page, pattern) {
     await route.continue();
   });
   return { ready, started: requested, release: () => release() };
-}
-
-// Capture the real built app menu, without unrelated conversation content.
-async function captureActions(page, menu, path) {
-  // Page screenshots do not wait for the menu's entrance transition to finish.
-  await animationsSettled(menu, { subtree: true });
-  const first = await menu.getByRole("menuitem").first().boundingBox();
-  const last = await menu
-    .getByRole("menuitem", { name: /^Mark as (read|unread)$/ })
-    .boundingBox();
-  if (!first || !last) throw new Error("Read/mute actions are not laid out");
-  await page.screenshot({
-    path,
-    clip: {
-      x: first.x - 4,
-      y: first.y - 4,
-      width: first.width + 8,
-      height: last.y + last.height - first.y + 8,
-    },
-  });
 }
 
 // Real pointer-down activates CSS :active; DOM click() skips that state.

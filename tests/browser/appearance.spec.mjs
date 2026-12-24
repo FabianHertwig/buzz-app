@@ -65,7 +65,7 @@ async function expectMode(page, mode, inSettings = false) {
 test("Appearance changes and restores both modes, shared keyboard controls, dialogs and narrow layout", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await expectMode(page, "light");
   await settings(page);
@@ -276,11 +276,6 @@ test("Appearance changes and restores both modes, shared keyboard controls, dial
     "background-color",
     pink,
   );
-  await page
-    .getByRole("region", { name: "Appearance", exact: true })
-    .screenshot({
-      path: testInfo.outputPath("appearance-pink-preview.png"),
-    });
   await chooseColorMode(page, "Dark");
   await page.reload();
   await expectMode(page, "dark", true);

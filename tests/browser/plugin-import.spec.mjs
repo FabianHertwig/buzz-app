@@ -1555,7 +1555,7 @@ test("manual Git release-ref guidance stays readable across scale and themes", a
 test("folder/Git preview selects the exact subfolder and preserves enabled state through updates", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.clock.install();
   await nativeImports(
     page,
@@ -1633,9 +1633,6 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
     "data-color-mode",
     "light",
   );
-  await page
-    .getByRole("dialog")
-    .screenshot({ path: info.outputPath("plugin-choose-light.png") });
   await button(page, "Continue").click();
   await expect(page.getByRole("dialog")).toHaveAccessibleName(
     /^Review .+ access$/,
@@ -1661,9 +1658,6 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
   await page.setViewportSize({ width: 480, height: 700 });
   await page.emulateMedia({ colorScheme: "dark" });
   await expect(page.locator("html")).toHaveAttribute("data-color-mode", "dark");
-  await page
-    .getByRole("dialog")
-    .screenshot({ path: info.outputPath("plugin-review-dark.png") });
   await page.setViewportSize({ width: 1440, height: 950 });
   await expect(
     page.getByRole("heading", { name: "Example two", level: 3 }),
@@ -1713,9 +1707,6 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
     "Review access",
     "Delete",
   ]);
-  await page
-    .getByRole("menu")
-    .screenshot({ path: info.outputPath("primary-update-menu.png") });
   await page.keyboard.press("Escape");
   await disable.click();
   await details.getByRole("button", { name: "Enable", exact: true }).click();
@@ -1771,9 +1762,6 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
     "Update Example two",
   );
   await expect(button(page, "View unchanged declarations")).toBeFocused();
-  await page
-    .getByRole("dialog")
-    .screenshot({ path: info.outputPath("plugin-update-review.png") });
   await button(page, "Update").click();
   await expectOnlyPluginsPage(page);
   await expect(
@@ -1841,9 +1829,6 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
     "Close",
   ).click();
   await expect(enabled).toHaveAccessibleName("Disable Example two");
-  await page
-    .getByRole("region", { name: "Installed plugins", exact: true })
-    .screenshot({ path: info.outputPath("plugin-row-update.png") });
   await button(page, "Add").click();
   await page.getByLabel("Git or GitHub repository").fill("example/plugins");
   await page.getByLabel("Branch or tag (optional)").fill("feature/plugins");
@@ -1990,7 +1975,7 @@ test("leaving Settings discards a late preview without installing", async ({
 test("checked-in local examples activate and work independently", async ({
   page,
   app,
-}, info) => {
+}) => {
   const samples = await Promise.all(
     ["counter", "notes"].map(async (name) => {
       const folder = new URL(
@@ -2019,9 +2004,6 @@ test("checked-in local examples activate and work independently", async ({
   await expect(
     page.getByRole("switch", { name: "Enable plugins" }),
   ).toBeChecked();
-  await page
-    .getByRole("dialog")
-    .screenshot({ path: info.outputPath("plugin-batch-review.png") });
   await button(page, "Install 2 plugins").click();
   await expectOnlyPluginsPage(page);
   for (const sample of samples) {
@@ -2114,7 +2096,7 @@ test("Retry recovers installed activation without installing or enabling again",
 test("Add keeps a rejected install reachable and retries the same preview", async ({
   page,
   app,
-}, info) => {
+}) => {
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await nativeImports(
     page,
@@ -2297,11 +2279,6 @@ test("Add keeps a rejected install reachable and retries the same preview", asyn
     await codeRegion.evaluate((node) => {
       node.scrollTop = 0;
     });
-    await details
-      .locator("xpath=ancestor::*[contains(@class, 'buzz-accordion-item')][1]")
-      .screenshot({
-        path: info.outputPath(`plugin-scope-details-${mode}.png`),
-      });
   }
   await details.press("Enter");
   await expect(details).toHaveAttribute("aria-expanded", "false");
@@ -5422,70 +5399,69 @@ test("document table paste observes the combined cell budget", async ({
   await expect(source).toHaveValue(`${table}\n\n${table}`);
 });
 
-const recordedTest = test.extend({ video: "on" });
 // With no distributor opt-in, a different revision still offers the policy pin.
-recordedTest(
-  "an advisory policy still governs installed updates by default",
-  async ({ page, app }) => {
-    await page.addInitScript(
-      ({ manifest, url }) => {
-        window.installedPlugins = [
-          {
-            manifest,
-            source: "external",
-            enabled: false,
-            revision: "b".repeat(64),
-            previous: null,
-            reloadable: true,
-            error: null,
-            updateSource: { url, sha256: "b".repeat(64) },
-          },
-        ];
-      },
-      { manifest: artifactPlugin[0].manifest, url: artifactUrl },
-    );
-    await recommendArtifact(page);
-    await servesArtifact(page);
-    await nativeImports(page, artifactPlugin, { warnings: [] });
-    await openRecommendedPlugins(page, app.origin);
-    await expect(
-      button(page, "View example.artifact recommendation"),
-    ).toBeVisible();
-    await openPluginView(page, "Installed plugins");
-    await button(page, "View Artifact details").click();
-    const details = page.getByRole("dialog", { name: "Plugin details" });
-    const reviewUpdate = button(details, "Update");
-    await expect(reviewUpdate).toBeVisible();
-    await expect(button(details, "Enable")).toBeVisible();
-    await button(
-      page.getByRole("dialog", { name: "Plugin details" }),
-      "Close",
-    ).click();
-    await button(page, "Update Artifact").click();
-    const review = page.getByRole("dialog", {
-      name: "Update Artifact",
-      exact: true,
-    });
-    await expect(review).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(review).toBeHidden();
-    await expect(reviewUpdate).toBeFocused();
-    await reviewUpdate.click();
-    await button(review, "Update").click();
-    await expect(review).toBeHidden();
-    await button(
-      page.getByRole("dialog", { name: "Plugin details" }),
-      "Close",
-    ).click();
-    await expect(
-      page.getByRole("tab", { name: "Installed", exact: true }),
-    ).toBeVisible();
-    await expect(button(page, "Update Artifact")).toHaveCount(0);
-    await expect(button(page, "View Artifact details")).toBeVisible();
-  },
-);
+test("an advisory policy still governs installed updates by default", async ({
+  page,
+  app,
+}) => {
+  await page.addInitScript(
+    ({ manifest, url }) => {
+      window.installedPlugins = [
+        {
+          manifest,
+          source: "external",
+          enabled: false,
+          revision: "b".repeat(64),
+          previous: null,
+          reloadable: true,
+          error: null,
+          updateSource: { url, sha256: "b".repeat(64) },
+        },
+      ];
+    },
+    { manifest: artifactPlugin[0].manifest, url: artifactUrl },
+  );
+  await recommendArtifact(page);
+  await servesArtifact(page);
+  await nativeImports(page, artifactPlugin, { warnings: [] });
+  await openRecommendedPlugins(page, app.origin);
+  await expect(
+    button(page, "View example.artifact recommendation"),
+  ).toBeVisible();
+  await openPluginView(page, "Installed plugins");
+  await button(page, "View Artifact details").click();
+  const details = page.getByRole("dialog", { name: "Plugin details" });
+  const reviewUpdate = button(details, "Update");
+  await expect(reviewUpdate).toBeVisible();
+  await expect(button(details, "Enable")).toBeVisible();
+  await button(
+    page.getByRole("dialog", { name: "Plugin details" }),
+    "Close",
+  ).click();
+  await button(page, "Update Artifact").click();
+  const review = page.getByRole("dialog", {
+    name: "Update Artifact",
+    exact: true,
+  });
+  await expect(review).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(review).toBeHidden();
+  await expect(reviewUpdate).toBeFocused();
+  await reviewUpdate.click();
+  await button(review, "Update").click();
+  await expect(review).toBeHidden();
+  await button(
+    page.getByRole("dialog", { name: "Plugin details" }),
+    "Close",
+  ).click();
+  await expect(
+    page.getByRole("tab", { name: "Installed", exact: true }),
+  ).toBeVisible();
+  await expect(button(page, "Update Artifact")).toHaveCount(0);
+  await expect(button(page, "View Artifact details")).toBeVisible();
+});
 
-const installOnlyTest = recordedTest.extend({
+const installOnlyTest = test.extend({
   installOnlyRecommendations: [
     [{ source: "Example Org", id: "example.artifact" }],
     { option: true, scope: "worker" },

@@ -1,4 +1,6 @@
 import { useState } from "react";
+import { conversationKindOf } from "../../features/conversation/conversation-kind";
+import type { ChannelSummary } from "../../features/relay/contracts";
 import {
   setThreadTitlePresentation,
   useThreadTitlePresentation,
@@ -14,14 +16,18 @@ import {
 /** Shared local per-channel choice for thread titles and verified agent relays. */
 export function ThreadTitlePresentationMenuItems({
   scope,
-  channelId,
+  channel,
   separator = false,
 }: {
   scope: string;
-  channelId: string;
+  channel: ChannelSummary;
   separator?: boolean;
 }) {
-  const presentation = useThreadTitlePresentation(scope, channelId);
+  const presentation = useThreadTitlePresentation(
+    scope,
+    channel.id,
+    conversationKindOf(channel.channelType),
+  );
   const [preferenceError, setPreferenceError] = useState(false);
   return (
     <>
@@ -32,7 +38,7 @@ export function ThreadTitlePresentationMenuItems({
           setPreferenceError(
             !setThreadTitlePresentation(
               scope,
-              channelId,
+              channel.id,
               value === "gutter" ? "gutter" : "rows",
             ),
           );

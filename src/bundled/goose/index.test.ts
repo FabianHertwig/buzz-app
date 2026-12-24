@@ -410,3 +410,48 @@ it("lists the recommended provider and model for a Recommended agent instead of 
     models: [{ id: "databricks-recommended" }, { id: "databricks-other" }],
   });
 });
+
+it("makes room for a usage read someone waits on", async () => {
+  vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  const fake = fakeSpawn({ home: "/home/test" });
+  const started: Parameters<Spawn>[1][] = [];
+  const spawn: Spawn = async (_, options) => {
+    started.push(options);
+    throw new Error("refused");
+  };
+  let type: AgentType | undefined;
+  apply({
+    pluginOwner: { id: "buzz.goose", revision: "r1" },
+    host: {
+      request: vi.fn(),
+      spawn,
+      resolveDirectory: fake.resolveDirectory,
+    },
+    agentProtection: { registerModels: vi.fn() },
+    agents: {
+      register: (registered: AgentType) => {
+        type = registered;
+      },
+      relay: () => undefined,
+      subscribe: () => () => {},
+      snapshot: () => ({ status: "loading" }),
+    },
+    effect: vi.fn(),
+  } as never);
+  started.length = 0;
+  await expect(
+    type?.usage?.(
+      {
+        key: "a".repeat(64),
+        pubkey: "a".repeat(64),
+        relay: "wss://relay.example.com",
+        owner: "f".repeat(64),
+        config: { workspace: "~/.buzz" },
+      } as never,
+      { since: 0, signal: new AbortController().signal, waiting: true },
+    ),
+  ).rejects.toThrow("refused");
+  expect(started).toEqual([
+    expect.objectContaining({ makeRoom: { signal: expect.any(AbortSignal) } }),
+  ]);
+});

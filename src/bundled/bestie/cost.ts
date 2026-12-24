@@ -40,7 +40,11 @@ export async function weekCost(
   // Usage's default window, not just the week: a harness that shares one read
   // between concurrent callers keeps only what the first one asked for.
   const [sessions] = await Promise.all([
-    read(agent, { since: since(lastDays(now, DEFAULT_DAYS)), signal }),
+    read(agent, {
+      since: since(lastDays(now, DEFAULT_DAYS)),
+      signal,
+      waiting: true,
+    }),
     loadPrices().catch(() => {}),
   ]);
   const week = stats(

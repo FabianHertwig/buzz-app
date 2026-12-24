@@ -473,7 +473,7 @@ it("a join reads again after a refusal for good", async () => {
 });
 
 /** A bound store whose relay has no follows. */
-function boundRelay(readStateSignal = false) {
+function boundRelay(readStateSignal = false, postWriteSyncDebounceMs = 0) {
   const relay = scriptedRelay({ followSync: true, readStateSignal });
   const server = { listDown: false, listTakes: 0, writeTakes: 0, wait: 0 };
   const after = (ms: number) =>
@@ -494,7 +494,12 @@ function boundRelay(readStateSignal = false) {
       ? new Response("{}", { status: 503 })
       : new Response(JSON.stringify(firstPage([])));
   };
-  const store = createTestStore({ host: relay.host, storage: memoryStorage() });
+  const store = createTestStore({
+    host: relay.host,
+    storage: memoryStorage(),
+    postWriteSyncDebounceMs,
+    random: () => 0.5,
+  });
   const channels: { id: string; dm: boolean; pending?: true }[] = [];
   const known = { confirmed: false };
   const own = new Map<string, FollowEntry>();
@@ -537,6 +542,9 @@ function boundRelay(readStateSignal = false) {
       return () => {};
     },
     sentHere: () => false,
+    author: () => undefined,
+    canParticipate: () => true,
+    followed: () => false,
     subscribeRoster: (listener) => {
       roster = listener;
       return () => {};
@@ -857,4 +865,234 @@ it("a join does not resend another channel's refusal, nor an invalid choice", as
     [intent("followed", 80)],
     [intent("unfollowed", 80, hex("1"))],
   ]);
+});
+
+it("reconnect clears network and 5xx backoff for reads and writes after the spread without undercutting Retry-After", async () => {
+  vi.setSystemTime(1_000_000);
+  const h = boundRelay();
+  h.store.setCarried(true);
+  h.store.setNipRsSettled(true);
+  h.channels.push({ id: CHANNEL, dm: false });
+  h.known.confirmed = true;
+  await h.settle();
+  expect(h.store.relayStatus).toBe("ready");
+
+  let readStatus: number | "offline" = 200;
+  let readRetryAfter: string | undefined;
+  let writeStatus: number | "offline" = 200;
+  let writeRetryAfter: string | undefined;
+  h.relay.host.request = async (path, body) => {
+    h.relay.sent.push({ path, body });
+    if (body !== undefined) {
+      if (writeStatus === "offline") throw new TypeError("offline");
+      if (writeStatus !== 200)
+        return new Response("{}", {
+          status: writeStatus,
+          headers: writeRetryAfter ? { "retry-after": writeRetryAfter } : {},
+        });
+      return new Response(JSON.stringify({ outcomes: ["applied"], rows: [] }));
+    }
+    if (path.startsWith("/me/follows"))
+      return new Response(JSON.stringify(page([], 3)));
+    if (readStatus === "offline") throw new TypeError("offline");
+    if (readStatus !== 200)
+      return new Response("{}", {
+        status: readStatus,
+        headers: readRetryAfter ? { "retry-after": readRetryAfter } : {},
+      });
+    return new Response(
+      JSON.stringify({ rows: [], totals: null, marker: "100.6" }),
+    );
+  };
+
+  // Drive reads and writes into deep backoff (8 failures -> ~64-128 s wait).
+  readStatus = 503;
+  writeStatus = "offline";
+  void h.store.sync();
+  void h.store.send([
+    {
+      type: "mark_through",
+      target: { channelId: CHANNEL },
+      messageId: hex("a"),
+    },
+  ]);
+  for (let i = 0; i < 8; i++) {
+    await vi.advanceTimersByTimeAsync(15_000);
+  }
+  expect(h.store.relayStatus).toBe("stale");
+  expect(h.store.heldCount).toBe(1);
+
+  // API returns and socket reconnects with a 5 s spread (0.5 * 10 s).
+  readStatus = 200;
+  writeStatus = 200;
+  h.server.wait = 0.5;
+  const readsBefore = h.relay
+    .reads()
+    .filter((r) => r.path.startsWith("/me/activity")).length;
+  const writesBefore = h.relay.writes().length;
+  h.bound.reconnect();
+
+  // Inside the 5 s reconnect spread, neither read nor write fires early.
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(
+    h.relay.reads().filter((r) => r.path.startsWith("/me/activity")).length,
+  ).toBe(readsBefore);
+  expect(h.relay.writes().length).toBe(writesBefore);
+  expect(h.store.relayStatus).toBe("stale");
+
+  // Once the 5 s spread elapses (well before the ~100 s backoff), both recover.
+  await vi.advanceTimersByTimeAsync(1_500);
+  await h.store.whenFlushed();
+  expect(h.store.relayStatus).toBe("ready");
+  expect(h.store.heldCount).toBe(0);
+
+  // A Retry-After floor (429 or 503) is never undercut by reconnect.
+  readStatus = 429;
+  readRetryAfter = "60";
+  writeStatus = 503;
+  writeRetryAfter = "60";
+  await h.store.sync();
+  await h.store.send([
+    {
+      type: "mark_through",
+      target: { channelId: CHANNEL },
+      messageId: hex("b"),
+    },
+  ]);
+  expect(h.store.relayStatus).toBe("stale");
+  expect(h.store.heldCount).toBe(1);
+
+  readStatus = 200;
+  readRetryAfter = undefined;
+  writeStatus = 200;
+  writeRetryAfter = undefined;
+  const readsAtRetryAfter = h.relay
+    .reads()
+    .filter((r) => r.path.startsWith("/me/activity")).length;
+  const writesAtRetryAfter = h.relay.writes().length;
+  h.bound.reconnect();
+
+  // Past the 5 s spread, still inside the 60 s Retry-After window: neither fires.
+  await vi.advanceTimersByTimeAsync(15_000);
+  expect(
+    h.relay.reads().filter((r) => r.path.startsWith("/me/activity")).length,
+  ).toBe(readsAtRetryAfter);
+  expect(h.relay.writes().length).toBe(writesAtRetryAfter);
+
+  // Once the 60 s Retry-After expires, both recover.
+  await vi.advanceTimersByTimeAsync(46_000);
+  await h.store.whenFlushed();
+  expect(h.store.relayStatus).toBe("ready");
+  expect(h.store.heldCount).toBe(0);
+
+  // A read that starts and fails during the reconnect spread (with its retry
+  // timer scheduled after the spread fires) must trigger a replacement read
+  // rather than cancelling the retry and leaving the list stale.
+  readStatus = 503;
+  h.bound.reconnect();
+  await vi.advanceTimersByTimeAsync(4_800);
+  await h.store.sync();
+  expect(h.store.relayStatus).toBe("stale");
+  readStatus = 200;
+  await vi.advanceTimersByTimeAsync(300);
+  await h.store.whenRead();
+  expect(h.store.relayStatus).toBe("ready");
+});
+
+it("leaving a channel triggers a since read that drops its row, threads, and unread and mention totals", async () => {
+  const h = boundRelay(false, 1_000);
+  let removed = false;
+  h.relay.host.request = async (path, body) => {
+    h.relay.sent.push({ path, body });
+    if (path.startsWith("/me/follows"))
+      return new Response(JSON.stringify(page([], 3)));
+    if (!removed)
+      return new Response(
+        JSON.stringify({
+          rows: [
+            {
+              kind: "channel",
+              id: CHANNEL,
+              channel_id: CHANNEL,
+              at: 1796742805,
+              preview: {
+                id: hex("a"),
+                pubkey: hex("6"),
+                created_at: 1796742805,
+              },
+              unread: true,
+              state: "default",
+            },
+            {
+              kind: "thread",
+              id: ROOT,
+              channel_id: CHANNEL,
+              root_id: ROOT,
+              at: 1796742805,
+              preview: {
+                id: hex("b"),
+                pubkey: hex("6"),
+                created_at: 1796742805,
+              },
+              unread: true,
+              state: "default",
+            },
+          ],
+          totals: { channel: 1, dm: 0, solo: 0, thread: 1, mention: 1 },
+          next: null,
+          marker: "100.5",
+        }),
+      );
+    return new Response(
+      JSON.stringify({
+        rows: [],
+        removed: [{ kind: "channel", id: CHANNEL }],
+        totals: { channel: 0, dm: 0, solo: 0, thread: 0, mention: 0 },
+        next: null,
+        marker: "100.6",
+      }),
+    );
+  };
+
+  h.channels.push({ id: CHANNEL, dm: false }, { id: DM, dm: true });
+  h.known.confirmed = true;
+  h.roster();
+  await h.settle();
+  expect(h.store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(true);
+  expect(h.store.snapshot().rows.has(`thread:${ROOT}`)).toBe(true);
+  expect(h.store.snapshot().totals).toEqual({
+    channel: 1,
+    dm: 0,
+    solo: 0,
+    thread: 1,
+    mention: 1,
+  });
+  const followReadsBefore = h.reads().length;
+
+  const activityReads = () =>
+    h.relay.reads().filter(({ path }) => path.startsWith("/me/activity"));
+  const before = activityReads().length;
+  removed = true;
+  h.channels.pop();
+  h.roster();
+  h.channels.pop();
+  h.roster();
+
+  // Both removals share the debounce and half the two-second spread.
+  await vi.advanceTimersByTimeAsync(1_999);
+  expect(activityReads()).toHaveLength(before);
+  await vi.advanceTimersByTimeAsync(1);
+  expect(activityReads()).toHaveLength(before + 1);
+  expect(activityReads().at(-1)?.path).toContain("since=100.5");
+
+  expect(h.store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(false);
+  expect(h.store.snapshot().rows.has(`thread:${ROOT}`)).toBe(false);
+  expect(h.store.snapshot().totals).toEqual({
+    channel: 0,
+    dm: 0,
+    solo: 0,
+    thread: 0,
+    mention: 0,
+  });
+  expect(h.reads()).toHaveLength(followReadsBefore);
 });

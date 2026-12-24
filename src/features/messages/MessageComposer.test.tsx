@@ -67,6 +67,7 @@ import type {
   ComposerCompletionProps,
   ComposerTool,
   ComposerToolProps,
+  OutgoingTitlePolicy,
   CompletionPending,
   CompletionResolution,
   CompletionResult,
@@ -92,6 +93,7 @@ import type { LocalAgents } from "../agents/local";
 import { localAgentsFixture } from "../agents/local-testing";
 import { UploadError, UPLOAD_FAILURES } from "../relay/attachments";
 import { requestScheduledEdit } from "./ScheduleSend";
+import { openScheduledInstruction } from "../relay/scheduled-sends";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import type { Outbox, OutgoingEvent } from "../relay/outbox";
 import { createMessages } from "../relay/messages";
@@ -2356,6 +2358,8 @@ async function mountUploadComposer(
     sourceRootId?: string;
     sourceMessages?: boolean;
     sourcePrivacy?: "private" | "dm" | "solo" | "public";
+    channelType?: "forum" | "stream";
+    scheduling?: boolean;
     destination?: string;
     mediaTimeSeconds?: number;
     mediaTargetUrl?: string;
@@ -2406,6 +2410,23 @@ async function mountUploadComposer(
       relayAuthor: relay.pubkey,
       scope: "https://relay.example.test",
       media: options.media ?? ((url) => url),
+      ...(options.scheduling
+        ? {
+            scheduledSends: {
+              limits: {
+                accepting: true,
+                relaySelf: relay.pubkey,
+                maxAhead: 86400,
+                maxPending: 100,
+                window: 900,
+                textRetention: 604800,
+                statusRetention: 2592000,
+                maxContentLen: 393216,
+                maxLimit: 200,
+              },
+            },
+          }
+        : {}),
       uploadAttachment(file, signal, progress) {
         const result = deferred<ReturnType<typeof uploadDescriptor>>();
         uploadCalls.push({ file, signal, progress, result });
@@ -2478,7 +2499,9 @@ async function mountUploadComposer(
                                     ["t", "stream"],
                                     ["t", "buzz.solo"],
                                   ]
-                                : [],
+                                : options.channelType
+                                  ? [["t", options.channelType]]
+                                  : [],
                         ),
                   ]
                 : [],
@@ -25067,6 +25090,211 @@ it("shows an annotator's marks in the composer and retires them with the destina
   );
 });
 
+function titleExtensions(
+  digest: OutgoingTitlePolicy["requestTitle"],
+  calendar: OutgoingTitlePolicy["requestTitle"] = () => false,
+) {
+  const entries = [
+    {
+      pluginId: "digest",
+      key: "digest/summary",
+      id: "summary",
+      revision: "1",
+      requestTitle: digest,
+    },
+    {
+      pluginId: "calendar",
+      key: "calendar/invite",
+      id: "invite",
+      revision: "1",
+      requestTitle: calendar,
+    },
+  ];
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  return {
+    tools: none,
+    inline: none,
+    outgoingTitlePolicies: { ...none, snapshot: () => entries },
+  };
+}
+
+it("counts repeated mentions once when a policy requests a title despite another failing", async () => {
+  const h = await mountUploadComposer({
+    channelType: "forum",
+    members: [first.pubkey],
+    extensions: {
+      ...titleExtensions(
+        ({ channelId, recipients }) =>
+          channelId === "channel" &&
+          recipients.length === 1 &&
+          recipients[0] === first.pubkey,
+        () => {
+          throw new Error("unavailable");
+        },
+      ),
+      tools: firstMentionTool,
+    },
+  });
+  h.fill("Daily summary ");
+  const mention = screen.getByRole("button", { name: "First Honey" });
+  fireEvent.click(mention);
+  fireEvent.click(mention);
+  expect(h.input()).toHaveValue("Daily summary @Honey @Honey ");
+  await waitFor(() => expect(h.send()).toBeEnabled());
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  const event = h.publish.mock.calls[0]?.[0];
+  expect(event?.content).toContain("Daily summary");
+  expect(event?.tags.filter(([name]) => name === "p")).toEqual([
+    ["p", first.pubkey],
+  ]);
+  expect(event?.tags.filter(([name]) => name === "thread-title")).toEqual([
+    ["thread-title", "1"],
+  ]);
+});
+
+it.each([true, false])(
+  "keeps a scheduled post's title decision (%s) through an edit without consulting policies again",
+  async (titled) => {
+    const policy = vi.fn(() => titled);
+    const laterPolicy = vi.fn(() => false);
+    const h = await mountUploadComposer({
+      channelType: "stream",
+      scheduling: true,
+      extensions: titleExtensions(laterPolicy, policy),
+    });
+    const user = userEvent.setup();
+    h.fill("For later");
+    await user.click(screen.getByRole("button", { name: "Schedule send" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: /^In 1 hour/ }),
+    );
+    const item = await waitFor(() => {
+      const scheduled = h.owner.session.scheduledSends?.snapshot().schedules[0];
+      if (!scheduled?.message) throw new Error("Missing scheduled post");
+      return scheduled;
+    });
+    const expected = titled ? [["thread-title", "1"]] : [];
+    // Only share the recipients with the next plugin if the first declined.
+    expect(laterPolicy).toHaveBeenCalledTimes(titled ? 0 : 1);
+    expect(item.message?.content).toBe("For later");
+    expect(
+      item.message?.tags.filter(([name]) => name === "thread-title"),
+    ).toEqual(expected);
+
+    policy.mockClear().mockReturnValue(!titled);
+    act(() => requestScheduledEdit(item));
+    h.fill("Corrected");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(h.publish).toHaveBeenCalledTimes(2));
+    const event = h.publish.mock.calls[1]?.[0];
+    if (!event) throw new Error("Missing schedule replacement");
+    const edited = openScheduledInstruction(event, event.pubkey);
+    expect(edited?.d).toBe(item.id);
+    expect(edited?.message?.content).toBe("Corrected");
+    expect(
+      edited?.message?.tags.filter(([name]) => name === "thread-title"),
+    ).toEqual(expected);
+    expect(policy).not.toHaveBeenCalled();
+  },
+);
+
+it("omits a held title when the channel list cannot confirm eligibility", async () => {
+  const h = await mountUploadComposer({ channelType: "stream" });
+  const session = h.owner.session;
+  // The relay accepts writes, but the releasing gate has no channel metadata yet.
+  await publishOutgoing(
+    {
+      ...session,
+      channels: {
+        ...session.channels,
+        list: () => ({ status: "loading", channels: [] }),
+      },
+    },
+    {
+      channelId: "channel",
+      threadTitle: true,
+      text: "Held",
+      recipients: [],
+      references: [],
+      attachments: [],
+      picks: {},
+    },
+  );
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  expect(h.publish.mock.calls[0]?.[0].tags).not.toContainEqual([
+    "thread-title",
+    "1",
+  ]);
+});
+
+it("preserves a competing draft written by a title policy", async () => {
+  const h = await mountUploadComposer({
+    channelType: "stream",
+    extensions: titleExtensions(() => {
+      writeView(h.scope, "draft:channel", "Changed elsewhere");
+      return true;
+    }),
+  });
+  h.fill("Original");
+  fireEvent.click(h.send());
+  expect(
+    await screen.findByRole("button", { name: "Load saved draft" }),
+  ).toBeEnabled();
+  expect(h.input()).toHaveValue("Original");
+  expect(readView(h.scope, "draft:channel", null)).toBe("Changed elsewhere");
+  expect(h.sign).not.toHaveBeenCalled();
+});
+
+it("accepts the draft immediately and ignores promises from untyped title policies", async () => {
+  const h = await mountUploadComposer({
+    channelType: "stream",
+    extensions: titleExtensions(
+      // @ts-expect-error JavaScript plugins can return an invalid result.
+      async () => true,
+      async () => {
+        throw new Error("offline");
+      },
+    ),
+  });
+  h.fill("Original");
+  fireEvent.click(h.send());
+  expect(h.input()).toHaveValue("");
+  expect(h.input().readOnly).toBe(false);
+  await userEvent.type(h.input(), "Next");
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  expect(h.publish.mock.calls[0]?.[0].content).toBe("Original");
+  expect(h.publish.mock.calls[0]?.[0].tags).not.toContainEqual([
+    "thread-title",
+    "1",
+  ]);
+  expect(h.input()).toHaveValue("Next");
+});
+
+it.each([
+  { sourcePrivacy: "dm" as const },
+  { sourcePrivacy: "solo" as const },
+  { huddle: true },
+])("leaves %o posts in full", async (destination) => {
+  const disclosed: string[] = [];
+  const h = await mountUploadComposer({
+    ...destination,
+    extensions: titleExtensions(({ channelId }) => {
+      disclosed.push(channelId);
+      return true;
+    }),
+  });
+  h.fill("In full");
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.publish).toHaveBeenCalledOnce());
+  expect(disclosed).toEqual([]);
+  expect(h.publish.mock.calls[0]?.[0].tags).not.toContainEqual([
+    "thread-title",
+    "1",
+  ]);
+});
+
 it.each(["channel", "thread", "task"])(
   "pastes a source locator, preserves the card while typing, and forwards into a %s, past a send gate",
   async (target) => {
@@ -25080,6 +25308,7 @@ it.each(["channel", "thread", "task"])(
     const gates = { ...none, snapshot: () => kept };
     const h = await mountUploadComposer({
       sourceMessages: true,
+      channelType: "stream",
       ...(target === "thread" ? { threadRootId: root } : {}),
       ...(target === "task"
         ? {
@@ -25093,6 +25322,8 @@ it.each(["channel", "thread", "task"])(
         inline: none,
         completions: none,
         sendGates: gates,
+        outgoingTitlePolicies: titleExtensions(() => true)
+          .outgoingTitlePolicies,
       },
     });
     const id = h.owner.session.messages.send("channel", "Original **message**");
@@ -25134,6 +25365,7 @@ it.each(["channel", "thread", "task"])(
       "Original **message**",
     );
     expect(event && readForward(event)?.note).toBe("My note");
+    expect(event?.tags).not.toContainEqual(["thread-title", "1"]);
     if (target === "thread")
       expect(event?.tags).toContainEqual(["e", root, "", "reply"]);
     if (target === "task")
@@ -25324,6 +25556,7 @@ it.each(heldReplies)("holds $name until release", async (testCase) => {
     },
   };
   const h = await mountUploadComposer({
+    channelType: "stream",
     threadRootId: parentId ?? root,
     ...(parentId ? { sourceRootId: root, replyParentId: parentId } : {}),
     allowChannelBroadcast: !subthread,
@@ -25333,6 +25566,7 @@ it.each(heldReplies)("holds $name until release", async (testCase) => {
       inline: none,
       completions: none,
       sendGates: { ...none, snapshot: () => [gate] },
+      outgoingTitlePolicies: titleExtensions(() => true).outgoingTitlePolicies,
     },
   });
   fireEvent.change(h.input(), { target: { value: "Held reply" } });
@@ -25343,6 +25577,7 @@ it.each(heldReplies)("holds $name until release", async (testCase) => {
   await waitFor(() => expect(h.send()).toBeEnabled());
   fireEvent.click(h.send());
   const { message, session } = await held.promise;
+  expect(message.threadTitle).toBeUndefined();
   expect(message).toMatchObject({
     channelId: "channel",
     threadRootId: root,
@@ -25394,8 +25629,16 @@ it("gives a later send gate the recipients and chips the composer prepared, what
   ];
   const h = await mountUploadComposer({
     members: [first.pubkey, second.pubkey],
+    channelType: "stream",
     publish: async (event) => published.resolve(event),
     extensions: {
+      ...titleExtensions(
+        ({ recipients }) => recipients.includes(first.pubkey),
+        ({ recipients }) => {
+          Reflect.set(recipients, 0, second.pubkey);
+          return false;
+        },
+      ),
       tools: firstMentionTool,
       inline: none,
       completions: chips.completions,
@@ -25412,8 +25655,10 @@ it("gives a later send gate the recipients and chips the composer prepared, what
     tokens: [folder],
   });
   expect(message.picks).toEqual({});
+  expect(h.publish).not.toHaveBeenCalled();
   await publishOutgoing(session, message);
   const event = await published.promise;
+  expect(event.tags).toContainEqual(["thread-title", "1"]);
   expect(event.tags.filter(([name]) => name === "p")).toEqual([
     ["p", first.pubkey],
   ]);

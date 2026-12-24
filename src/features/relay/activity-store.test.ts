@@ -416,11 +416,12 @@ const message = {
 };
 
 test("a live message follows the contract's rule for each row", async () => {
-  const { store } = loaded([
+  const { relay, store } = loaded([
     conversationRow(CHANNEL, { unread: false }),
     threadRow(ROOT, CHANNEL, { unread: false }),
   ]);
   await store.sync();
+  relay.read({ rows: [], totals: null, marker: "100.6" });
   // An agents-only reply moves neither its thread nor its conversation.
   store.observe({ ...message, rootId: ROOT, agents: true });
   expect(row(store, `thread:${ROOT}`)?.unread).toBe(false);
@@ -431,6 +432,8 @@ test("a live message follows the contract's rule for each row", async () => {
   const mine = { ...message, id: hex("e"), pubkey: ME, own: true };
   store.observe({ ...mine, sentHere: true });
   expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+  await store.whenRead();
+  expect(relay.reads()).toHaveLength(2);
 });
 
 test("a message you send leaves a row marked unread from a message unread until the relay says", async () => {
@@ -466,10 +469,18 @@ test("a message you send leaves a row marked unread from a message unread until 
     expect(unread(store)).toBe(kept);
   }
   // Sent while the read that brings another device's mark is under way.
-  const { relay, store } = loaded([
-    conversationRow(CHANNEL, { unread: false }),
-  ]);
+  vi.useFakeTimers();
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const store = createTestStore({
+    host: relay.host,
+    storage: memoryStorage(),
+    carried: true,
+    nipRsSettled: true,
+    postWriteSyncDebounceMs: POST_WRITE_SYNC_DEBOUNCE_MS,
+  });
   await store.sync();
+  const request = relay.host.request;
   const gate = holdReads(relay);
   relay.read({
     rows: [marked],
@@ -477,16 +488,91 @@ test("a message you send leaves a row marked unread from a message unread until 
     marker: "100.6",
   });
   relay.read(page(false));
-  void store.sync();
+  const reading = store.sync();
   await gate.arrived();
   store.observe(mine);
+  // The post's check is queued before the older response arrives.
+  await vi.advanceTimersByTimeAsync(POST_WRITE_SYNC_DEBOUNCE_MS + 1);
   gate.release();
   await gate.arrived();
   expect(unread(store)).toBe(true);
+  relay.host.request = request;
   gate.release();
-  await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(2));
+  await reading;
+  // Answer a redundant GET so a fixture error cannot add retries.
+  relay.read({ rows: [], totals: null, marker: "100.7" });
+  await vi.advanceTimersByTimeAsync(2 * POST_WRITE_SYNC_DEBOUNCE_MS);
+  expect(relay.reads().map((read) => read.path)).toEqual([
+    "/me/activity?limit=500",
+    "/me/activity?since=100.5",
+    "/me/activity?since=100.6",
+  ]);
   expect(unread(store)).toBe(false);
 });
+
+test.each([
+  { sentHere: false, delay: 750 },
+  { sentHere: true, delay: 750 },
+  { sentHere: false, delay: POST_WRITE_SYNC_DEBOUNCE_MS + 1 },
+  { sentHere: true, delay: POST_WRITE_SYNC_DEBOUNCE_MS + 1 },
+])(
+  "an unlisted thread reply needs one refresh when the older page arrives after $delay ms (sentHere=$sentHere)",
+  async ({ sentHere, delay }) => {
+    vi.useFakeTimers();
+    const relay = scriptedRelay();
+    relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+    const store = createTestStore({
+      host: relay.host,
+      storage: memoryStorage(),
+      carried: true,
+      nipRsSettled: true,
+      postWriteSyncDebounceMs: POST_WRITE_SYNC_DEBOUNCE_MS,
+    });
+    await store.sync();
+    const mine = { ...message, rootId: ROOT, pubkey: ME, own: true, sentHere };
+    relay.read({
+      rows: [threadRow(ROOT, CHANNEL)],
+      totals: totals({ thread: 1 }),
+      marker: "100.6",
+    });
+    relay.read({
+      rows: [
+        {
+          ...threadRow(ROOT, CHANNEL, { unread: false, preview: mine.id }),
+          preview: { id: mine.id, pubkey: ME, created_at: mine.createdAt },
+        },
+      ],
+      totals: totals(),
+      marker: "100.7",
+    });
+    // Let a redundant request succeed so retries cannot affect the count.
+    relay.read({ rows: [], totals: null, marker: "100.8" });
+    const request = relay.host.request;
+    const gate = holdReads(relay);
+    const reading = store.sync();
+    await gate.arrived();
+    store.observe(mine);
+    await vi.advanceTimersByTimeAsync(delay);
+    relay.host.request = request;
+    gate.release();
+    await reading;
+    // A queued check runs immediately. A pending one keeps its original deadline.
+    await vi.advanceTimersByTimeAsync(
+      Math.max(0, POST_WRITE_SYNC_DEBOUNCE_MS - delay),
+    );
+    expect(relay.reads().at(-1)?.path).toBe("/me/activity?since=100.6");
+    await vi.advanceTimersByTimeAsync(2 * POST_WRITE_SYNC_DEBOUNCE_MS);
+    expect(row(store, `thread:${ROOT}`)).toMatchObject({
+      unread: false,
+      preview: { id: mine.id },
+    });
+    expect(relay.reads().map((read) => read.path)).toEqual([
+      "/me/activity?limit=500",
+      "/me/activity?since=100.5",
+      "/me/activity?since=100.6",
+    ]);
+  },
+);
 
 test("your own message from elsewhere leaves its rows as they were, and the relay says whether it read them", async () => {
   const mine = { ...message, id: hex("e"), pubkey: ME, own: true };
@@ -515,15 +601,125 @@ test("your own message from elsewhere leaves its rows as they were, and the rela
     );
     expect(row(store, `thread:${ROOT}`)?.unread).toBe(unread);
   }
-  // Nothing unread before it: it is never unread for you, and asks nothing.
-  const { relay, store } = loaded([
+  // The preview can move locally without asking for another count.
+  const { store, relay } = loaded([
     conversationRow(CHANNEL, { unread: false }),
   ]);
   await store.sync();
   store.observe(mine);
+  await store.whenRead();
+  expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
+    unread: false,
+    preview: { id: mine.id },
+  });
+  expect(relay.reads().map((read) => read.path)).toEqual([
+    "/me/activity?limit=500",
+  ]);
+});
+
+test("your reply skips the check only when both rows are listed, read and unmuted", async () => {
+  const channel = conversationRow(CHANNEL, { unread: false });
+  const thread = threadRow(ROOT, CHANNEL, { unread: false });
+  for (const rows of [
+    [channel],
+    [thread],
+    [channel, threadRow(ROOT, CHANNEL)],
+    [conversationRow(CHANNEL, { unread: false, muted: true }), thread],
+  ]) {
+    const { relay, store } = loaded(rows);
+    await store.sync();
+    relay.read({ rows: [channel, thread], totals: totals(), marker: "100.6" });
+    store.observe({ ...message, rootId: ROOT, pubkey: ME, own: true });
+    await store.whenRead();
+    expect(relay.reads()).toHaveLength(2);
+    store.observe({
+      ...message,
+      id: hex("f"),
+      rootId: ROOT,
+      pubkey: ME,
+      own: true,
+    });
+    await store.whenRead();
+    expect(relay.reads()).toHaveLength(2);
+  }
+});
+
+test("a post corrects an older mention count arriving during a read", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  relay.read({ rows: [], totals: totals({ mention: 1 }), marker: "100.6" });
+  relay.read({ rows: [], totals: totals(), marker: "100.7" });
+  const reading = store.sync();
+  store.observe({ ...message, pubkey: ME, own: true });
+  await reading;
+  expect(relay.reads()).toHaveLength(3);
+  expect(store.snapshot().totals?.mention).toBe(0);
+});
+
+test.each([true, false])(
+  "your own message clears what else the relay reads with it (sent here: %s)",
+  async (sentHere) => {
+    const mine = { ...message, id: hex("e"), pubkey: ME, own: true, sentHere };
+    // Reading the latest broadcast in its thread can leave an earlier
+    // channel mention counted even on an unmuted, read row.
+    for (const muted of [true, false]) {
+      const tagged = scriptedRelay();
+      tagged.read({
+        ...firstPage([conversationRow(CHANNEL, { unread: false, muted })]),
+        totals: totals({ mention: 1 }),
+      });
+      tagged.read({ rows: [], totals: totals(), marker: "100.6" });
+      const store = createTestStore({
+        host: tagged.host,
+        storage: memoryStorage(),
+        carried: true,
+        nipRsSettled: true,
+      });
+      await store.sync();
+      expect(store.snapshot().totals?.mention).toBe(1);
+      store.observe(mine);
+      await vi.waitFor(() => expect(store.snapshot().totals?.mention).toBe(0));
+    }
+    // A reply also sent to the channel made it unread; its thread is unlisted.
+    const bold = loaded([conversationRow(CHANNEL, { unread: true })]);
+    bold.relay.read({
+      rows: [conversationRow(CHANNEL, { unread: false })],
+      totals: totals(),
+      marker: "100.6",
+    });
+    await bold.store.sync();
+    bold.store.observe({ ...mine, rootId: ROOT });
+    await vi.waitFor(() =>
+      expect(row(bold.store, `channel:${CHANNEL}`)?.unread).toBe(false),
+    );
+  },
+);
+
+test("a reply for people that lists its thread asks the relay only while it is unlisted", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  const reply = { ...message, rootId: ROOT, listsThread: true };
+  relay.read({
+    rows: [threadRow(ROOT, CHANNEL, { unread: true })],
+    totals: totals({ thread: 1 }),
+    marker: "100.6",
+  });
+  await store.sync();
+  store.observe({ ...reply, listsThread: false });
+  store.observe({ ...reply, agents: true });
   await Promise.resolve();
-  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
   expect(relay.reads()).toHaveLength(1);
+  store.observe(reply);
+  await vi.waitFor(() =>
+    expect(row(store, `thread:${ROOT}`)?.unread).toBe(true),
+  );
+  // Now that it is listed, the next reply asks nothing.
+  store.observe({ ...reply, id: hex("d") });
+  await store.whenRead();
+  expect(relay.reads()).toHaveLength(2);
 });
 
 test("a message sent here reads an unread row at once, then checks with the relay in case it was manually unread", async () => {
@@ -597,6 +793,105 @@ test("a live deletion of a row's preview asks the relay, while non-preview delet
     }),
   );
   expect(store.snapshot().totals?.channel).toBe(0);
+});
+
+test("a live deletion of a non-preview mention asks the relay only while totals.mention > 0", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: true, preview: hex("b") }),
+  ]);
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+    totals: totals({ channel: 1, mention: 1 }),
+    marker: "100.6",
+  });
+  await store.sync();
+  await store.sync();
+  expect(store.snapshot().totals?.mention).toBe(1);
+  expect(relay.reads()).toHaveLength(2);
+
+  // A known non-mention deletion that is not any row's preview schedules no read.
+  store.observeDeletions(new Set([hex("9")]), false);
+  await Promise.resolve();
+  expect(relay.reads()).toHaveLength(2);
+
+  // Deleting a non-preview message that could be an unread mention schedules a
+  // check and drops totals.mention (no limit=1 fallback when since includes
+  // fresh totals).
+  relay.read({
+    rows: [],
+    totals: totals({ channel: 1, mention: 0 }),
+    marker: "100.7",
+  });
+  store.observeDeletions(new Set([hex("a")]), true);
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(3));
+  await vi.waitFor(() => expect(store.snapshot().totals?.mention).toBe(0));
+
+  // With totals.mention back at 0, another non-preview deletion schedules no read.
+  store.observeDeletions(new Set([hex("8")]), true);
+  await Promise.resolve();
+  expect(relay.reads()).toHaveLength(3);
+
+  // Quiet-account case: when the mention deletion's since read returns
+  // totals: null (past the relay's 30 s overlap with no other changes), one
+  // page-one limit=1 read refreshes only totals.mention without adopting its
+  // marker or overwriting other totals. That page names no mentions, so only
+  // the deleted id leaves the cached ones.
+  relay.read({
+    rows: [],
+    totals: totals({ channel: 1, mention: 2 }),
+    unread_mentions: { ids: [hex("a"), hex("f")], after: 1 },
+    marker: "100.8",
+  });
+  await store.sync();
+  expect(store.snapshot().totals?.mention).toBe(2);
+
+  // Deleting a message that is not one of them keeps them all.
+  relay.read({
+    rows: [],
+    totals: null,
+    unread_mentions: null,
+    marker: "100.9",
+  });
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, preview: hex("0") })],
+    totals: totals({ channel: 9, mention: 2 }),
+    unread_mentions: null,
+    marker: "999.8",
+  });
+  store.observeDeletions(new Set([hex("b")]), true);
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(6));
+  expect(relay.reads()[4]?.path).toBe("/me/activity?since=100.8");
+  expect(relay.reads()[5]?.path).toBe("/me/activity?limit=1");
+  await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(4));
+  expect(store.snapshot().totals?.mention).toBe(2);
+  expect(store.snapshot().mentions).toEqual([hex("a"), hex("f")]);
+
+  relay.read({
+    rows: [],
+    totals: null,
+    unread_mentions: null,
+    marker: "100.10",
+  });
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false, preview: hex("0") })],
+    totals: totals({ channel: 9, mention: 1 }),
+    unread_mentions: null,
+    marker: "999.9",
+  });
+  store.observeDeletions(new Set([hex("a")]), true);
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(8));
+  expect(relay.reads()[6]?.path).toBe("/me/activity?since=100.9");
+  expect(relay.reads()[7]?.path).toBe("/me/activity?limit=1");
+  await vi.waitFor(() => expect(store.snapshot().totals?.mention).toBe(1));
+  expect(store.snapshot().mentions).toEqual([hex("f")]);
+  expect(store.snapshot().totals?.channel).toBe(1);
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(true);
+
+  // The next since read continues from the since marker (100.10), not the
+  // limit=1 page-one marker (999.9), so no pending row updates are skipped.
+  relay.read({ rows: [], totals: null, marker: "100.11" });
+  await store.sync();
+  expect(relay.reads()[8]?.path).toBe("/me/activity?since=100.10");
 });
 
 test("a live mention raises totals.mention via the relay, even in a muted channel or unlisted thread", async () => {
@@ -973,9 +1268,9 @@ test("a held mark still covers its row when your own message from elsewhere foll
   });
   store.observe(mine);
   expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
-  // The row shows read, so there is nothing to ask.
-  expect(relay.reads()).toHaveLength(1);
-  await store.sync();
+  await store.whenRead();
+  expect(relay.reads()).toHaveLength(2);
+  expect(store.snapshot().status).toBe("ready");
   expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
   // Someone else's message is new to read.
   store.observe(message);
@@ -1387,6 +1682,7 @@ test("a held since response preserves newer live updates and reconciles totals",
       own: true,
       sentHere: true,
     });
+    relay.read({ rows: [], totals: null, marker: "100.7" });
     gate.release();
     await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(1));
     expect(row(store, `channel:${CHANNEL}`)).toMatchObject({
@@ -1394,6 +1690,8 @@ test("a held since response preserves newer live updates and reconciles totals",
       preview: { id: hex("f") },
     });
     expect(store.snapshot().totals?.channel).toBe(0);
+    gate.release();
+    await store.whenRead();
   }
 
   // 3. A live message arrives in another channel omitted from the held response.
@@ -1614,6 +1912,197 @@ test("a held since response preserves newer live updates and reconciles totals",
       preview: { id: hex("2") },
     });
     expect(store.snapshot().totals?.channel).toBe(1);
+  }
+
+  // 4f. A non-preview mention deletion during an in-flight read schedules a
+  // follow-up check if the completing read still reports totals.mention > 0;
+  // a known non-mention deletion does not.
+  {
+    const { relay, store } = loaded([
+      conversationRow(CHANNEL, { unread: true, preview: hex("b") }),
+    ]);
+    await store.sync();
+    const gate = holdReads(relay);
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+      totals: totals({ channel: 1, mention: 1 }),
+      marker: "100.6",
+    });
+    void store.sync();
+    await gate.arrived();
+    store.observeDeletions(new Set([hex("9")]), false);
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(1));
+    await Promise.resolve();
+    expect(relay.reads()).toHaveLength(2);
+    expect(store.snapshot().totals?.mention).toBe(1);
+
+    // Now delete a possible mention while a stale read returning mention: 1 is
+    // in flight; the follow-up check drops totals.mention to 0.
+    relay.read({
+      rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+      totals: totals({ channel: 1, mention: 1 }),
+      marker: "100.7",
+    });
+    relay.read({
+      rows: [],
+      totals: totals({ channel: 1, mention: 0 }),
+      marker: "100.8",
+    });
+    void store.sync();
+    await gate.arrived();
+    store.observeDeletions(new Set([hex("a")]), true);
+    gate.release();
+    await gate.arrived();
+    gate.release();
+    await vi.waitFor(() => expect(store.sinceReadCompleted).toBe(3));
+    expect(store.snapshot().totals?.mention).toBe(0);
+
+    // If a mention deletion arrives while a read is in flight and that read
+    // fails, the backoff retry still falls back to limit=1 when since returns
+    // totals: null.
+    vi.useFakeTimers();
+    try {
+      const retryRelay = scriptedRelay();
+      const retryStore = createTestStore({
+        host: retryRelay.host,
+        storage: memoryStorage({
+          v: 2,
+          marker: "100.5",
+          rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+          totals: totals({ channel: 1, mention: 1 }),
+        }),
+      });
+      const retryGate = holdReads(retryRelay);
+      retryRelay.read({ error: {} }, { status: 500 });
+      retryRelay.read({ rows: [], totals: null, marker: "100.6" });
+      retryRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+        totals: totals({ channel: 1, mention: 0 }),
+        marker: "999.9",
+      });
+      void retryStore.sync();
+      await retryGate.arrived();
+      retryStore.observeDeletions(new Set([hex("a")]), true);
+      retryGate.release();
+      // Backoff retry runs since=100.5 (totals: null) then limit=1.
+      await vi.advanceTimersByTimeAsync(10_000);
+      await retryGate.arrived();
+      retryGate.release();
+      await retryGate.arrived();
+      retryGate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(retryStore.snapshot().totals?.mention).toBe(0);
+      expect(retryRelay.reads().map((r) => r.path)).toEqual([
+        "/me/activity?since=100.5",
+        "/me/activity?since=100.5",
+        "/me/activity?limit=1",
+      ]);
+
+      // If another refresh (e.g. focus) is already queued while a quiet
+      // mention-deletion `since` is in flight, carry the count check to that
+      // queued pass instead of delaying it behind `limit=1`.
+      const queuedRelay = scriptedRelay();
+      const queuedStore = createTestStore({
+        host: queuedRelay.host,
+        storage: memoryStorage({
+          v: 2,
+          marker: "100.5",
+          rows: [conversationRow(CHANNEL, { unread: true, preview: hex("b") })],
+          totals: totals({ channel: 1, mention: 1 }),
+        }),
+      });
+      const queuedGate = holdReads(queuedRelay);
+      queuedRelay.read({ rows: [], totals: null, marker: "100.6" });
+      queuedRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: false, preview: hex("b") })],
+        totals: totals({ channel: 0, mention: 0 }),
+        marker: "100.7",
+      });
+      queuedStore.observeDeletions(new Set([hex("a")]), true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await queuedGate.arrived();
+      const focusSync = queuedStore.sync();
+      queuedGate.release();
+      await queuedGate.arrived();
+      queuedGate.release();
+      await focusSync;
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(queuedRelay.reads().map((r) => r.path)).toEqual([
+        "/me/activity?since=100.5",
+        "/me/activity?since=100.6",
+      ]);
+      expect(queuedStore.snapshot().totals).toEqual(totals());
+
+      // With three unread mentions (A, B, C), deleting B while A's quiet
+      // `since` is in flight is covered by the upcoming `limit=1` recount (no
+      // redundant second delta/recount), while deleting C after `limit=1`
+      // starts still triggers a follow-up check.
+      const multiRelay = scriptedRelay();
+      const multiStore = createTestStore({
+        host: multiRelay.host,
+        storage: memoryStorage({
+          v: 2,
+          marker: "100.5",
+          rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+          totals: totals({ channel: 1, mention: 3 }),
+        }),
+      });
+      const multiGate = holdReads(multiRelay);
+      multiRelay.read({ rows: [], totals: null, marker: "100.6" });
+      multiRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+        totals: totals({ channel: 1, mention: 1 }),
+        marker: "999.9",
+      });
+      multiStore.observeDeletions(new Set([hex("a")]), true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await multiGate.arrived();
+      multiStore.observeDeletions(new Set([hex("b")]), true);
+      multiGate.release();
+      await multiGate.arrived();
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(10_000);
+      // A read held at the gate is not in `reads()` yet.
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(multiRelay.reads().map((r) => r.path)).toEqual([
+        "/me/activity?since=100.5",
+        "/me/activity?limit=1",
+      ]);
+      expect(multiStore.snapshot().totals?.mention).toBe(1);
+
+      // Deleting C while `limit=1` is already in flight DOES schedule a
+      // follow-up check once `limit=1` finishes with stale `mention: 1`.
+      multiRelay.read({ rows: [], totals: null, marker: "100.7" });
+      multiRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+        totals: totals({ channel: 1, mention: 1 }),
+        marker: "999.9",
+      });
+      multiRelay.read({ rows: [], totals: null, marker: "100.8" });
+      multiRelay.read({
+        rows: [conversationRow(CHANNEL, { unread: true, preview: hex("d") })],
+        totals: totals({ channel: 1, mention: 0 }),
+        marker: "999.9",
+      });
+      multiStore.observeDeletions(new Set([hex("9")]), true);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await multiGate.arrived();
+      multiGate.release();
+      await multiGate.arrived();
+      multiStore.observeDeletions(new Set([hex("c")]), true);
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(10_000);
+      await multiGate.arrived();
+      multiGate.release();
+      await multiGate.arrived();
+      multiGate.release();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(multiStore.snapshot().totals?.mention).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   }
 
   // 5. A write starting during a held own-message check drops that stale check
@@ -2300,7 +2789,7 @@ test("appending during an in-flight held flush at the 1,000 cap never drops unse
     return realRequest(path, body, signal);
   };
   relay.write(applied(100));
-  for (let b = 0; b < 9; b++) relay.write(applied(100));
+  for (let b = 1; b < MAX_HELD_INTENTS / 100; b++) relay.write(applied(100));
   relay.write(applied(1));
   relay.read({ rows: [], totals: null, marker: "100.6" });
   store.setNipRsSettled(true);
@@ -3141,4 +3630,221 @@ test("unread mentions follow the relay's totals and survive a restart", async ()
   since({ totals: totals({ mention: 2 }) });
   await restarted.sync();
   expect(restarted.snapshot().mentions).toBeUndefined();
+});
+
+test("network failures, 429, and 5xx never drop a mark on MAX_SEND_ATTEMPTS, while the open queue stays bounded", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(1_000_000);
+  const { relay, store } = loaded([
+    conversationRow(DM, { kind: "dm", unread: true, preview: hex("a") }),
+    conversationRow(CHANNEL, { unread: true, preview: hex("b") }),
+  ]);
+  await store.sync();
+
+  const realRequest = relay.host.request;
+  let networkDropsRemaining = 4;
+  relay.host.request = async (path, body, signal) => {
+    if (body !== undefined && networkDropsRemaining > 0) {
+      networkDropsRemaining--;
+      relay.sent.push({ path, body });
+      throw new TypeError("offline");
+    }
+    return realRequest(path, body, signal);
+  };
+  for (let i = 0; i < 4; i++)
+    relay.write({}, { status: 429, headers: { "retry-after": "2" } });
+  for (let i = 0; i < 4; i++) relay.write({}, { status: 503 });
+  relay.write(
+    applied(2, [
+      conversationRow(DM, { kind: "dm", unread: false, preview: hex("a") }),
+      conversationRow(CHANNEL, { unread: false, preview: hex("b") }),
+    ]),
+  );
+  relay.read({ rows: [], totals: null, marker: "100.6" });
+
+  await store.send([through(DM, hex("a")), through(CHANNEL, hex("b"))]);
+  for (let attempt = 0; attempt < MAX_SEND_ATTEMPTS + 4; attempt++) {
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    await store.whenFlushed();
+  }
+
+  expect(relay.writes()).toHaveLength(13);
+  expect(store.heldCount).toBe(0);
+  expect(store.healthSnapshot().writes.dropped).toBe(0);
+  expect(row(store, `dm:${DM}`)?.unread).toBe(false);
+  expect(row(store, `channel:${CHANNEL}`)?.unread).toBe(false);
+
+  // A full LIST_MAX_ROWS sweep sends every mark even if a batch hits a transient 429.
+  const sweepSize = MAX_HELD_INTENTS;
+  const batches = sweepSize / 100;
+  relay.write(applied(100));
+  relay.write({}, { status: 429, headers: { "retry-after": "2" } });
+  for (let b = 1; b < batches; b++) relay.write(applied(100));
+  relay.read({ rows: [], totals: null, marker: "100.7" });
+  const writesBeforeSweep = relay.writes().length;
+  await store.send(
+    Array.from({ length: sweepSize }, (_, i) =>
+      through(CHANNEL, i.toString(16).padStart(64, "0")),
+    ),
+  );
+  await vi.advanceTimersByTimeAsync(2_000);
+  await store.whenFlushed();
+  expect(relay.writes()).toHaveLength(writesBeforeSweep + batches + 1);
+  expect(store.heldCount).toBe(0);
+  expect(store.healthSnapshot().writes.dropped).toBe(0);
+
+  // While writes are retrying during an outage, the queue stays bounded at MAX_HELD_INTENTS.
+  relay.write({}, { status: 503 });
+  await store.send([through(DM, hex("c"))]);
+  const extra = Array.from({ length: MAX_HELD_INTENTS + 19 }, (_, i) =>
+    through(CHANNEL, i.toString(16).padStart(64, "0")),
+  );
+  await store.send(extra);
+  expect(store.heldCount).toBe(MAX_HELD_INTENTS);
+  expect(store.healthSnapshot().writes.dropped).toBe(20);
+});
+
+test("a live message arriving during an in-flight read merges onto a newly listed conversation or thread row", async () => {
+  const relay = scriptedRelay();
+  relay.read(
+    firstPage([conversationRow(CHANNEL)], { totals: totals({ channel: 1 }) }),
+  );
+  const store = createTestStore({
+    host: relay.host,
+    storage: memoryStorage(),
+    carried: true,
+    nipRsSettled: true,
+  });
+  await store.sync();
+  expect(row(store, `dm:${DM}`)).toBeUndefined();
+  expect(row(store, `thread:${ROOT}`)).toBeUndefined();
+
+  const realRequest = relay.host.request;
+  let releaseRead: (() => void) | undefined;
+  relay.host.request = async (path, body, signal) => {
+    if (body === undefined) {
+      await new Promise<void>((resolve) => {
+        releaseRead = resolve;
+      });
+    }
+    return realRequest(path, body, signal);
+  };
+  relay.read({
+    rows: [
+      conversationRow(DM, { kind: "dm", unread: false, preview: hex("1") }),
+      threadRow(ROOT, CHANNEL, { unread: false, preview: hex("3") }),
+    ],
+    totals: totals({ channel: 1, dm: 0, thread: 0 }),
+    marker: "100.6",
+  });
+
+  const syncing = store.sync();
+  await vi.waitFor(() => expect(releaseRead).toBeDefined());
+
+  store.observe({
+    channelId: DM,
+    id: hex("2"),
+    pubkey: OTHER,
+    createdAt: 1796742900,
+    broadcast: false,
+    agents: false,
+    own: false,
+  });
+  store.observe({
+    channelId: CHANNEL,
+    rootId: ROOT,
+    id: hex("4"),
+    pubkey: OTHER,
+    createdAt: 1796742901,
+    broadcast: false,
+    agents: false,
+    own: false,
+  });
+
+  releaseRead?.();
+  await syncing;
+
+  const rows = store.snapshot().rows;
+  expect(rows.get(`dm:${DM}`)?.preview?.id).toBe(hex("2"));
+  expect(rows.get(`dm:${DM}`)?.unread).toBe(true);
+  expect(rows.get(`thread:${ROOT}`)?.preview?.id).toBe(hex("4"));
+  expect(rows.get(`thread:${ROOT}`)?.unread).toBe(true);
+  expect(store.snapshot().totals).toEqual(
+    totals({ channel: 1, dm: 1, thread: 1 }),
+  );
+
+  // When a `since` response returns `totals: null` and introduces rows that
+  // were already unread outside the cached window, merging live updates must
+  // baseline off each returned row's unread state rather than `false`.
+  const DM2 = "33333333-3333-4333-8333-333333333333";
+  const DM3 = "44444444-4444-4444-8444-444444444444";
+  const nullRelay = scriptedRelay();
+  nullRelay.read(
+    firstPage([conversationRow(CHANNEL)], {
+      totals: totals({ channel: 1, dm: 2 }),
+    }),
+  );
+  const nullStore = createTestStore({
+    host: nullRelay.host,
+    storage: memoryStorage(),
+    carried: true,
+    nipRsSettled: true,
+  });
+  await nullStore.sync();
+
+  const realNullRequest = nullRelay.host.request;
+  let heldNullRead = false;
+  let releaseNullRead: (() => void) | undefined;
+  nullRelay.host.request = async (path, body, signal) => {
+    if (body === undefined && !heldNullRead) {
+      heldNullRead = true;
+      await new Promise<void>((resolve) => {
+        releaseNullRead = resolve;
+      });
+    }
+    return realNullRequest(path, body, signal);
+  };
+  nullRelay.read({
+    rows: [
+      conversationRow(DM2, { kind: "dm", unread: true, preview: hex("5") }),
+      conversationRow(DM3, { kind: "dm", unread: true, preview: hex("7") }),
+    ],
+    totals: null,
+    marker: "100.6",
+  });
+  nullRelay.read({ rows: [], totals: null, marker: "100.6" });
+
+  const nullSyncing = nullStore.sync();
+  await vi.waitFor(() => expect(releaseNullRead).toBeDefined());
+
+  // Other user's message keeps DM2 unread (delta 0); sentHere clears DM3 (delta -1).
+  nullStore.observe({
+    channelId: DM2,
+    id: hex("6"),
+    pubkey: OTHER,
+    createdAt: 1796742902,
+    broadcast: false,
+    agents: false,
+    own: false,
+  });
+  nullStore.observe({
+    channelId: DM3,
+    id: hex("8"),
+    pubkey: ME,
+    createdAt: 1796742903,
+    broadcast: false,
+    agents: false,
+    own: true,
+    sentHere: true,
+  });
+
+  releaseNullRead?.();
+  await nullSyncing;
+
+  const nullRows = nullStore.snapshot().rows;
+  expect(nullRows.get(`dm:${DM2}`)?.preview?.id).toBe(hex("6"));
+  expect(nullRows.get(`dm:${DM2}`)?.unread).toBe(true);
+  expect(nullRows.get(`dm:${DM3}`)?.preview?.id).toBe(hex("8"));
+  expect(nullRows.get(`dm:${DM3}`)?.unread).toBe(false);
+  expect(nullStore.snapshot().totals).toEqual(totals({ channel: 1, dm: 1 }));
 });

@@ -363,7 +363,7 @@ test("Solo chat Activity opens the agent's profile locally, restores per convers
 test("Solo sidebar shares working activity, keyboard preview and local panel navigation", async ({
   page,
   app,
-}, info) => {
+}) => {
   // Install before app timers exist so hover cleanup never mixes real/fake IDs.
   await page.clock.install();
   await page.goto(`${app.origin}/?solo-region-fixture&compose-workspaces`);
@@ -436,9 +436,6 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     "1",
   );
   await expectTrailingAlignment(alpha, badge);
-  await page
-    .locator(`[data-solo-menu-id="${id}"]`)
-    .screenshot({ path: info.outputPath("solo-working-selected.png") });
   const action = page.locator(
     `[data-solo-menu-id="${id}"] [data-solo-row-action]`,
   );
@@ -804,10 +801,7 @@ test.describe("personal recipients", () => {
 // Touch has no hover affordance: working must coexist with the permanent menu.
 test.describe("touch sidebar activity", () => {
   test.use({ hasTouch: true, isMobile: true });
-  test("working remains visible beside the row menu", async ({
-    page,
-    app,
-  }, info) => {
+  test("working remains visible beside the row menu", async ({ page, app }) => {
     await page.goto(`${app.origin}/?solo-region-fixture&compose-workspaces`);
     await newChat(page);
     await expect
@@ -869,9 +863,6 @@ test.describe("touch sidebar activity", () => {
       document.documentElement.dataset.fontSize = "larger";
     });
     await expectTrailingAlignment(row, badge, true);
-    await page
-      .locator(`[data-solo-menu-id="${id}"]`)
-      .screenshot({ path: info.outputPath("solo-touch-working.png") });
     await menu.focus();
     await expect(menu).toBeFocused();
     await expect(indicator).toHaveCSS("opacity", "1");

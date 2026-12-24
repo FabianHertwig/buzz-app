@@ -13,6 +13,7 @@ import type {
   SessionUsage,
 } from "../../features/agents/service";
 import { relayOrigin } from "../../features/communities/destination";
+import { PROCESS_LIMIT } from "../../features/host/service";
 import { ownerUsage } from "../../features/agents/owner-view";
 import { ownerReads } from "../../features/agents/reads";
 import { usageCacheGeneration } from "../../features/agents/session-usage";
@@ -367,6 +368,8 @@ function useUsage(
         ? read(agent, {
             since: from,
             signal: controller.signal,
+            // The page is open on these, so a start may stop an idle chat.
+            waiting: true,
             partial: (sessions) => void show(agent, owned(sessions)),
           })
         : Promise.reject(new Error("No usage"))
@@ -599,10 +602,15 @@ export function UsagePage({
       (harnessFilter === ALL || agent.type === harnessFilter),
   ).length;
   const failed = load?.failed ?? [];
+  // Said once when every failed read gave it.
+  const reasons = new Set(
+    failed.map((agent) => load?.reasons.get(keyOf(agent))),
+  );
+  const shared = reasons.size === 1 ? [...reasons][0] : undefined;
   const reason =
-    failed.length === 1 && failed[0]
-      ? load?.reasons.get(keyOf(failed[0]))
-      : undefined;
+    shared === PROCESS_LIMIT
+      ? "Buzz is running as many programs as it can"
+      : shared;
   const failure =
     failed.length || load?.unpriced ? (
       <p className={styles.notice} role="status">

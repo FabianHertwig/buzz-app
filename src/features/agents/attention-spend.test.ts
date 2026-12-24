@@ -268,6 +268,11 @@ it("costs the turns each watch ran on its own, under the watch they ran for", as
     new AbortController().signal,
     NOW,
   );
+  // Nobody waits on this read, so it never stops a chat to make room.
+  expect(usage).toHaveBeenCalledWith(
+    agent,
+    expect.not.objectContaining({ waiting: true }),
+  );
   expect(spend).toEqual({
     since: Math.floor(dayStart(NOW, 6) / 1000),
     // Wakes before the record began are unknown, not none.

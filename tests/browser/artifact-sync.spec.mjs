@@ -8,7 +8,6 @@ const test = base.extend({
     await use(`${sourceOrigin}/tests/fixtures/artifact-sync.html`);
   },
 });
-test.use({ video: "on" });
 async function open(page, url) {
   await page.goto(url);
   await page.waitForFunction(() => !!window.artifactSyncTest);

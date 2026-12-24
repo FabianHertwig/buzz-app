@@ -35,7 +35,7 @@ test("generated author package exposes shared messages, captured-read Undo, host
 import { createElement } from "react";
 import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, HostRetrieveFileRequest, HostRetrievedFile, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRowMenuGroup, SidebarRowMenuItem, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, ComposerRecipientSet, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
 import type { WorkflowPageViews } from "@buzz/author";
-import type { NavigationToolbar, MinimizationPolicy, MinimizedMessageContext, MinimizedMessagePresentation } from "@buzz/author";
+import type { NavigationToolbar, OutgoingTitlePolicy, MinimizationPolicy, MinimizedMessageContext, MinimizedMessagePresentation } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
@@ -124,6 +124,17 @@ export function apply(ctx: Context) {
   ctx.conversation.registerMinimizationPolicy(minimization);
   ctx.conversation.registerMinimizationPolicy?.(minimization);
   ctx.conversation.registerGutterMark?.({ id: "count", title: "Count", matches: () => true, badge: ({ message }) => createElement("span", null, message?.replyCount) });
+  const title: OutgoingTitlePolicy = {
+    id: "updates",
+    requestTitle: ({ channelId, recipients }) => channelId === "updates" && !recipients.length,
+  };
+  // @ts-expect-error Older hosts omit outgoing title policies.
+  ctx.conversation.registerOutgoingTitlePolicy(title);
+  ctx.conversation.registerOutgoingTitlePolicy?.(title);
+  // @ts-expect-error A title policy must decide synchronously.
+  ctx.conversation.registerOutgoingTitlePolicy?.({ id: "late", requestTitle: async () => true });
+  // @ts-expect-error A policy cannot rewrite a message.
+  ctx.conversation.registerOutgoingTitlePolicy?.({ id: "rewrite", requestTitle: () => ({ text: "changed" }) });
   const gate: SendGate = { id: "later", hold: (message: OutgoingMessage) => message.text === "Later" };
   ctx.conversation.registerSendGate(gate);
   const detailsPolicy: DetailsPolicy = { id: "solo", title: "Solo", opensByDefault: (_message, context: DetailsPolicyContext) => { const kind: ConversationKind | undefined = context.conversationKind; return kind === "solo" && !context.isLatest ? true : undefined; } };

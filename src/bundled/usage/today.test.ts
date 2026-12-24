@@ -143,6 +143,7 @@ it("drops sessions from before midnight on the first read of a new day", async (
 
 it("aborts a running read when disposed and shows nothing from it", async () => {
   let signal: AbortSignal | undefined;
+  let waiting: boolean | undefined;
   let release = () => {};
   const held = new Promise<void>((resolve) => {
     release = resolve;
@@ -150,6 +151,7 @@ it("aborts a running read when disposed and shows nothing from it", async () => 
   const store = todayStore(
     host([agent("Pixel")], async (_, options) => {
       signal = options.signal;
+      waiting = options.waiting;
       await held;
       return [session("s", noon, 1)];
     }),
@@ -157,6 +159,8 @@ it("aborts a running read when disposed and shows nothing from it", async () => 
   );
   const reading = store.refresh();
   await vi.waitFor(() => expect(signal).toBeDefined());
+  // Today's spend reads in the background, so it never stops a chat.
+  expect(waiting).toBeUndefined();
   store.dispose();
   expect(signal?.aborted).toBe(true);
   release();

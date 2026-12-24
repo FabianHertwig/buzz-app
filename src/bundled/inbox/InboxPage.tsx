@@ -1393,19 +1393,20 @@ function InboxList({
       );
     };
     // Prepare once per click, not once per Retry: later arrivals are a new intent.
-    let readChannel: (() => Promise<unknown>) | undefined;
+    let readItem: (() => Promise<unknown>) | undefined;
     let readSteps: readonly (() => Promise<unknown>)[] | undefined;
     const work = async () => {
       if (unread) await session.unread.markUnreadLocal(item.target);
-      else if (item.target.kind === "channel") {
-        readChannel ??= session.unread.prepareChannelRead(
-          item.channelId,
-          threadId,
-        );
-        await readChannel();
-      } else if (item.timeline)
-        await session.unread.markTimelineRead(item.channelId, item.messageIds);
-      else {
+      else if (item.target.kind === "channel" || item.timeline) {
+        readItem ??=
+          item.target.kind === "channel"
+            ? session.unread.prepareChannelRead(item.channelId, threadId)
+            : session.unread.prepareTimelineRead(
+                item.channelId,
+                item.messageIds,
+              );
+        await readItem();
+      } else {
         // One cut for every step and Retry: a newer Mark as unread stops it.
         readSteps ??= session.unread.prepareReadThrough(item.readThrough);
         while (remaining.length) {

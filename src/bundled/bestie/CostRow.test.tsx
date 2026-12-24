@@ -99,6 +99,8 @@ it("adds the last seven days up and ignores older requests", async () => {
   expect(usage).toHaveBeenCalledWith(agent, {
     since: since(lastDays(NOW, DEFAULT_DAYS)),
     signal: expect.any(AbortSignal),
+    // The tab is open: at the process limit an idle chat makes way.
+    waiting: true,
   });
 });
 

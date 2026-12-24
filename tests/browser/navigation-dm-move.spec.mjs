@@ -8,7 +8,6 @@ test.use({
   dmMembers: { "dm-move": [0] },
   historyCounts: { alpha: 1, beta: 1 },
   viewport: { width: 1280, height: 720 },
-  video: "on",
 });
 
 // The browser boundary here is real menu focus/portal interaction plus signed,

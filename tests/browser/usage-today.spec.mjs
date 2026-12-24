@@ -15,7 +15,7 @@ test.use({
 test("today's agent spend shows beside Send and opens Usage", async ({
   page,
   app,
-}, info) => {
+}) => {
   await open(page, app);
   await page.waitForFunction(
     (key) => !!window.localAgentFixture?.services().agents.find(key),
@@ -28,7 +28,6 @@ test("today's agent spend shows beside Send and opens Usage", async ({
     exact: true,
   });
   await expect(spend).toBeVisible();
-  await page.screenshot({ path: info.outputPath("composer.png") });
 
   await spend.click();
   const agents = page.getByRole("list", { name: "By agent", exact: true });
@@ -36,7 +35,6 @@ test("today's agent spend shows beside Send and opens Usage", async ({
   await expect(
     agents.getByRole("listitem", { name: "Local tester, $1.74" }),
   ).toBeVisible();
-  await page.screenshot({ path: info.outputPath("popover.png") });
 
   await page.getByRole("button", { name: "Open Usage", exact: true }).click();
   await expect(

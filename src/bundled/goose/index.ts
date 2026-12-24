@@ -269,7 +269,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
       subscribe: (listener) => runtime.subscribe(listener),
     },
     ...(desktop && {
-      usage: async (agent, { since, signal, partial }) => {
+      usage: async (agent, { since, signal, partial, waiting }) => {
         const filled = async (sessions: readonly SessionUsage[]) =>
           runtime.withLauncherSessionIds(
             agent.key,
@@ -286,6 +286,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
             usageCache(agent),
             partial &&
               ((sessions) => void filled(sessions).then(partial, () => {})),
+            waiting,
           ),
         );
       },
